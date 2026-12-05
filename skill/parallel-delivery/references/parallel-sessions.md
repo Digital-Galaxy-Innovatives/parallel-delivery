@@ -56,7 +56,12 @@ other open pull requests merge as they are, without rerunning their checks.
 
 ## Tools
 
+The coordinator chooses the tool, model and effort for each build, review and check, and names them in the brief
+(`references/choosing-models.md`). The tools below are examples; any agent tool that can work in a worktree will do.
+
 - **Claude Code (desktop)**: start a session per story with its own worktree, or a subagent for a piece whose result you
   need now. Reviews go to a fresh subagent given the diff.
 - **Codex**: `codex exec` in the story's worktree, with the brief as its prompt; a second `codex exec` reviews the diff.
-- **Neither available**: build the stories one after another in the same order; everything else is unchanged.
+- **Others** (Gemini CLI, OpenCode, Cursor and the like): the same pattern: one session per story in its worktree, the
+  brief as its prompt, a separate session for the review.
+- **None available**: build the stories one after another in the same order; everything else is unchanged.

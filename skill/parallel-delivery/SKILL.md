@@ -71,8 +71,9 @@ Do the stage the request needs; a request like "build these stories" runs 2 to 6
 
 Claude Code in the desktop app can start sessions and subagents; Codex can run `codex exec` in another worktree. Use
 them for stories that passed the split test in stage 2, give each a brief that stands alone (the issue, the branch,
-the shared files it may touch, the check command, what done looks like), and stay the coordinator: you review, merge
-and deploy. Where no parallel sessions are available, do the stories one after another; the stages and rules are the
+the shared files it may touch, the check command, what done looks like, and the agent tool, model and effort you chose
+for it), and stay the coordinator: you review, merge and deploy. You choose the tool, model and effort for every build,
+review and check, from what the tools offer today: read `references/choosing-models.md` before writing a brief. Where no parallel sessions are available, do the stories one after another; the stages and rules are the
 same.
 
 While sessions run, and before a status report, check them with the agent monitor (`~/.agent-monitor`, one per

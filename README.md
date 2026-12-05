@@ -11,7 +11,7 @@ It is instructions, templates and two small scripts. No service, no account, not
 | Path | What |
 |---|---|
 | `skill/parallel-delivery/SKILL.md` | The playbook: the rules that always apply and the seven stages |
-| `skill/parallel-delivery/references/` | Planning, parallel sessions, review, merge and deploy, reporting, guardrails |
+| `skill/parallel-delivery/references/` | Planning, parallel sessions, choosing the agent and model for each job, review, merge and deploy, reporting, guardrails |
 | `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks |
 | `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
 | `skill/parallel-delivery/scripts/` | `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
