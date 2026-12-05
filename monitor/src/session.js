@@ -1,0 +1,322 @@
+'use strict';
+const { PlanTracker } = require('./plan');
+const { classifyCommand, parseTestOutput } = require('./testparse');
+const { clip } = require('./util');
+
+const CAPS = { timeline: 150, milestones: 100, tests: 30, blockers: 30, pending: 200, files: 200 };
+
+// Tools that finish instantly when allowed; if one stays unanswered it is most likely waiting for approval.
+const QUICK_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'Read', 'Glob', 'Grep', 'NotebookEdit', 'LS']);
+// Tools whose whole point is to wait for the human.
+const QUESTION_TOOLS = /^(AskUserQuestion|ExitPlanMode|request_user_input\w*|ask_user\w*)$/i;
+
+const PERMISSION_RE = /access is denied|permission denied|EACCES|EPERM|operation not permitted|doesn't want to proceed|user rejected|was denied|requires approval|not allowed to|blocked by (?:policy|hook)/i;
+const RATE_LIMIT_RE = /rate.?limit|usage limit|quota exceeded|too many requests|overloaded|\b429\b/i;
+
+class SessionState {
+  constructor(agent, id) {
+    this.agent = agent;
+    this.id = id;
+    this.key = `${agent}:${id}`;
+    // identity
+    this.pid = null;
+    this.pidConfidence = null; // 'exact' | 'best-effort' | null
+    this.alive = null; // true | false | null (unknown)
+    this.name = null;
+    this.task = null;
+    this.lastPrompt = null;
+    this.cwd = null;
+    this.logBranch = null;
+    this.model = null;
+    this.version = null;
+    this.kind = null; // interactive | headless | ...
+    this.entrypoint = null;
+    this.permissionMode = null;
+    this.headless = false;
+    this.file = null;
+    // timing
+    this.startedAt = null;
+    this.lastActivityAt = null;
+    this.fileMtime = null;
+    this.endedAt = null;
+    // turn state
+    this.turnOpen = false;
+    this.turnEnd = null; // 'completed' | 'failed' | 'aborted'
+    this.finalMessage = null;
+    this.lastAssistantText = null;
+    this.registryStatus = null;
+    this.registryUpdatedAt = null;
+    // derived
+    this.activity = { text: '', kind: 'none', ts: null };
+    this.plan = new PlanTracker();
+    this.milestones = [];
+    this.tests = [];
+    this.blockers = [];
+    this.timeline = [];
+    this.files = new Set();
+    this.counts = { tools: 0, errors: 0, turns: 0 };
+    this.consecutiveErrors = 0;
+    this.tokens = { input: 0, output: 0, cacheRead: 0, contextUsed: null, contextWindow: null, rateUsedPct: null };
+    this.pending = new Map();
+    this.skippedBytes = 0;
+    this.ready = false;
+  }
+
+  timelineAdd(ts, kind, text) {
+    this.timeline.push({ ts, kind, text: clip(text, 300, { oneLine: true }) });
+    if (this.timeline.length > CAPS.timeline) this.timeline.splice(0, this.timeline.length - CAPS.timeline);
+  }
+
+  milestone(ts, kind, text) {
+    const t = clip(text, 200, { oneLine: true });
+    const last = this.milestones[this.milestones.length - 1];
+    if (last && last.kind === kind && last.text === t) return;
+    this.milestones.push({ ts, kind, text: t });
+    if (this.milestones.length > CAPS.milestones) this.milestones.splice(0, this.milestones.length - CAPS.milestones);
+  }
+
+  setActivity(ts, kind, text) {
+    this.activity = { ts, kind, text: clip(text, 200, { oneLine: true }) };
+  }
+
+  /**
+   * After the head window of a huge transcript only identity (task, name, cwd, model…) is trusted: the
+   * records in between were skipped, so any tool call, plan or blocker seen in the head may have been
+   * resolved off-screen. Drop the dynamic state before applying the tail.
+   */
+  resetDynamic() {
+    this.pending.clear();
+    this.blockers = [];
+    this.tests = [];
+    this.milestones = this.milestones.filter((m) => m.kind === 'start' || m.kind === 'session');
+    this.timeline = [];
+    this.plan = new PlanTracker();
+    this.files = new Set();
+    this.counts = { tools: 0, errors: 0, turns: 0 };
+    this.consecutiveErrors = 0;
+    this.turnOpen = false;
+    this.turnEnd = null;
+    this.finalMessage = null;
+    this.lastAssistantText = null;
+    this.activity = { text: '', kind: 'none', ts: null };
+  }
+
+  /** A new prompt starts a fresh attempt: earlier transient problems no longer describe the session. */
+  newTurn() {
+    this.closeBlockers((b) => b.kind === 'error' || b.kind === 'permission' || b.kind === 'rate-limit' || b.kind === 'api-error' || b.kind === 'turn-error');
+  }
+
+  touch(ts) {
+    if (ts && (!this.lastActivityAt || ts > this.lastActivityAt)) this.lastActivityAt = ts;
+    if (ts && (!this.startedAt || ts < this.startedAt)) this.startedAt = ts;
+  }
+
+  openBlocker(ts, kind, severity, text, tool = null) {
+    const t = clip(text, 240, { oneLine: true });
+    const dup = this.blockers.find((b) => b.open && b.kind === kind && b.text === t);
+    if (dup) return dup;
+    const b = { ts, kind, severity, text: t, tool, open: true };
+    this.blockers.push(b);
+    if (this.blockers.length > CAPS.blockers) this.blockers.splice(0, this.blockers.length - CAPS.blockers);
+    return b;
+  }
+
+  closeBlockers(pred) {
+    for (const b of this.blockers) if (b.open && pred(b)) b.open = false;
+  }
+
+  addFile(p) {
+    if (this.files.size < CAPS.files) this.files.add(p);
+  }
+
+  pendingSet(id, entry) {
+    this.pending.set(id, entry);
+    if (this.pending.size > CAPS.pending) this.pending.delete(this.pending.keys().next().value);
+  }
+}
+
+// ---- tool lifecycle (shared by both agents) -------------------------------------------------
+
+function onToolStart(s, { id, ts, name, command, summary, track = true }) {
+  if (track) s.counts.tools++;
+  s.pendingSet(id, { name, ts, command: command || null, summary: summary || name, track });
+  if (QUESTION_TOOLS.test(name)) {
+    s.openBlocker(ts, 'question', 'blocking', `Waiting for your answer: ${summary || name}`, name);
+  }
+  s.setActivity(ts, 'tool', summary || name);
+  s.timelineAdd(ts, 'tool', summary || name);
+}
+
+/** @param {{id:string, ts:number, output?:string, failed?:boolean}} r */
+const JUNK_LINE = /^(?:script (?:error|failed)|wall time|output)\s*:?\s*\S{0,12}$/i;
+
+function onToolResult(s, { id, ts, output = '', failed = false, durationMs = null }) {
+  const p = s.pending.get(id);
+  s.pending.delete(id);
+  const name = (p && p.name) || 'tool';
+  const text = String(output || '');
+
+  if (QUESTION_TOOLS.test(name)) s.closeBlockers((b) => b.kind === 'question');
+
+  if (failed) {
+    s.counts.errors++;
+    s.consecutiveErrors++;
+    const msg = clip(text.split('\n').find((l) => l.trim() && !JUNK_LINE.test(l.trim())) || 'failed', 200, { oneLine: true });
+    if (PERMISSION_RE.test(text)) s.openBlocker(ts, 'permission', 'blocking', `${name}: ${msg}`, name);
+    else if (RATE_LIMIT_RE.test(text)) s.openBlocker(ts, 'rate-limit', 'blocking', `${name}: ${msg}`, name);
+    else s.openBlocker(ts, 'error', s.consecutiveErrors >= 3 ? 'blocking' : 'warning', `${name}: ${msg}`, name);
+    s.timelineAdd(ts, 'error', `${name} failed: ${msg}`);
+  } else if (p) {
+    s.consecutiveErrors = 0;
+    // Any later success means the agent got past it (retried, took another route, or was unblocked).
+    s.closeBlockers((b) => b.kind === 'error' || b.kind === 'permission' || b.kind === 'rate-limit' || b.kind === 'api-error');
+  }
+
+  if (!p || !p.command) return;
+  const cmd = p.command;
+
+  const kind = classifyCommand(cmd);
+  if (kind) {
+    const r = parseTestOutput(text, !!failed);
+    if (failed && r.status === 'failed' && !r.failed && r.total != null) r.summary += ' (command exited non-zero)';
+    const prev = [...s.tests].reverse().find((t) => t.kind === kind);
+    const dur = durationMs != null ? durationMs : p.ts ? Math.max(0, ts - p.ts) : null;
+    s.tests.push({ ts, kind, command: clip(cmd, 160, { oneLine: true }), status: r.status, passed: r.passed, failed: r.failed, total: r.total, skipped: r.skipped, summary: r.summary, durationMs: dur });
+    if (s.tests.length > CAPS.tests) s.tests.splice(0, s.tests.length - CAPS.tests);
+    s.timelineAdd(ts, 'test', `${kind} ${r.status}: ${r.summary}`);
+    if (!prev || prev.status !== r.status) s.milestone(ts, r.status === 'passed' ? 'tests-passed' : r.status === 'failed' ? 'tests-failed' : 'tests-run', `${kind} ${r.status}: ${r.summary}`);
+    if (r.status === 'failed') s.openBlocker(ts, 'test-failure', 'warning', `${kind} failed: ${r.summary}`, kind);
+    else if (r.status === 'passed') s.closeBlockers((b) => b.kind === 'test-failure' && b.tool === kind);
+  }
+
+  if (failed) return;
+  if (/\bgit\s+commit\b/.test(cmd)) {
+    const m = /^\[([^\]\n]+?)\s+([0-9a-f]{7,40})\]\s+(.+)$/m.exec(text);
+    s.milestone(ts, 'commit', m ? `${m[3]} (${m[2].slice(0, 7)})` : 'Committed changes');
+  } else if (/\bgit\s+push\b/.test(cmd)) {
+    s.milestone(ts, 'push', 'Pushed to remote');
+  } else if (/\bgh\s+pr\s+create\b/.test(cmd)) {
+    const m = /https:\/\/\S+\/pull\/\d+/.exec(text);
+    s.milestone(ts, 'pr', m ? `Opened PR ${m[0]}` : 'Opened a pull request');
+  } else if (/\bgh\s+pr\s+merge\b/.test(cmd)) {
+    s.milestone(ts, 'merge', 'Merged pull request');
+  }
+}
+
+// ---- status derivation -----------------------------------------------------------------------
+
+/**
+ * Combines three weak signals — what the agent's own state file says, whether the process is
+ * alive, and how recently the transcript moved — because each one alone lies sometimes
+ * (registry "busy" can be stale for hours; a quiet transcript can be one long test run).
+ */
+function deriveStatus(s, now, cfg) {
+  const last = Math.max(s.lastActivityAt || 0, s.fileMtime || 0) || null;
+  const age = last ? now - last : Infinity;
+
+  const open = s.blockers.find((b) => b.open && b.kind === 'question');
+  if (open && s.alive !== false) return { status: 'waiting', reason: open.text };
+
+  let hint = null;
+  for (const p of s.pending.values()) {
+    if (QUICK_TOOLS.has(p.name) && now - p.ts > cfg.approvalHintSeconds * 1000 && s.alive !== false && age < cfg.stallMs) {
+      hint = `${p.summary} has been pending ${Math.round((now - p.ts) / 1000)}s — probably waiting for approval`;
+      break;
+    }
+  }
+  if (hint) return { status: 'waiting', reason: hint };
+
+  const unknownButQuiet = s.alive == null && age > 5 * 60000;
+  const dead = s.alive === false || unknownButQuiet;
+  if (dead) {
+    if (s.turnEnd === 'completed') return { status: 'completed', reason: 'Finished its last turn' };
+    if (s.turnEnd === 'failed') return { status: 'failed', reason: 'Last turn ended with an error' };
+    if (s.turnEnd === 'aborted') return { status: 'failed', reason: 'Last turn was aborted' };
+    if (s.turnOpen && s.alive === false) return { status: 'interrupted', reason: 'Process exited in the middle of a turn' };
+    return { status: 'ended', reason: s.alive === false ? 'Process is no longer running' : 'No recent activity' };
+  }
+
+  const busy = s.turnOpen || s.registryStatus === 'busy';
+  if (s.headless && !busy && s.turnEnd) {
+    return s.turnEnd === 'completed' ? { status: 'completed', reason: 'Headless run finished' } : { status: 'failed', reason: 'Headless run ended with an error' };
+  }
+  if (busy) {
+    if (age > cfg.stallMs) return { status: 'stalled', reason: `No transcript activity for ${Math.round(age / 60000)} min while marked busy` };
+    return { status: 'running', reason: null };
+  }
+  return { status: 'idle', reason: 'Waiting for the next prompt' };
+}
+
+// ---- serialisation ---------------------------------------------------------------------------
+
+function toSummary(s, ctx) {
+  const { now, cfg, git } = ctx;
+  const st = deriveStatus(s, now, cfg);
+  const planSum = s.plan.summary();
+  // Leftover blockers on a finished session are history, not a current problem: keep them in the
+  // detail view, but do not flag the card as blocked.
+  const finished = st.status === 'completed' || st.status === 'ended';
+  const allOpen = s.blockers.filter((b) => b.open);
+  const openBlockers = finished ? [] : allOpen;
+  const blocked = openBlockers.some((b) => b.severity === 'blocking') || st.status === 'failed' || st.status === 'interrupted';
+  const lastTest = s.tests[s.tests.length - 1] || null;
+  const branch = (git && git.branch) || s.logBranch || null;
+  const inFlight = [...s.pending.values()].filter((p) => p.track !== false).length;
+  return {
+    key: s.key,
+    agent: s.agent,
+    id: s.id,
+    name: s.name,
+    task: s.task,
+    lastPrompt: s.lastPrompt && s.lastPrompt !== s.task ? s.lastPrompt : null,
+    status: st.status,
+    statusReason: st.reason,
+    blocked,
+    pid: s.pid,
+    pidConfidence: s.pidConfidence,
+    alive: s.alive,
+    kind: s.kind,
+    headless: s.headless,
+    entrypoint: s.entrypoint,
+    permissionMode: s.permissionMode,
+    model: s.model,
+    version: s.version,
+    cwd: s.cwd,
+    project: (git && git.repoName) || null,
+    repoRoot: (git && git.repoRoot) || null,
+    worktree: (git && git.worktreeName) || null,
+    isWorktree: !!(git && git.isWorktree),
+    cwdExists: git ? git.exists : null,
+    branch,
+    detached: !!(git && git.detached),
+    startedAt: s.startedAt,
+    lastActivityAt: Math.max(s.lastActivityAt || 0, 0) || null,
+    activity: { ...s.activity, inFlight },
+    plan: { total: planSum.total, done: planSum.done, active: planSum.active, items: planSum.items },
+    milestones: s.milestones.slice(-12),
+    tests: s.tests.slice(-6),
+    lastTest,
+    blockers: openBlockers.slice(-6),
+    unresolvedAtEnd: finished ? allOpen.length : 0,
+    counts: { ...s.counts, files: s.files.size },
+    tokens: { ...s.tokens },
+    finalMessage: s.finalMessage,
+    historyTruncated: s.skippedBytes > 0,
+  };
+}
+
+function toDetail(s, ctx) {
+  const sum = toSummary(s, ctx);
+  return {
+    ...sum,
+    milestones: s.milestones.slice(),
+    tests: s.tests.slice(),
+    blockers: s.blockers.slice(-30),
+    timeline: s.timeline.slice(),
+    files: [...s.files].slice(0, 100),
+    source: s.file,
+    lastAssistantText: s.lastAssistantText,
+  };
+}
+
+module.exports = { SessionState, onToolStart, onToolResult, deriveStatus, toSummary, toDetail, QUICK_TOOLS, QUESTION_TOOLS };

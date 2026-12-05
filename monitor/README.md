@@ -1,0 +1,111 @@
+# Agent Monitor
+
+A local, **read-only** dashboard for watching parallel **Claude Code** and **Codex** sessions across
+many Git worktrees and projects. It finds sessions on its own, tails their logs, and shows what each
+one is doing live in a browser.
+
+It lives outside every project repository and has **no dependencies** (Node 22+; developed on Node 24).
+
+```powershell
+node src/index.js            # then open http://127.0.0.1:4317
+node src/index.js --once     # print a JSON snapshot and exit
+npm test                     # 37 tests, no network, no real session data
+```
+
+## What you see
+
+Per session: agent, status, name/task, project → worktree → **branch**, **PID**, current activity,
+plan progress (the agent's own todo/plan list), last test/lint/build result, open blockers, token/context
+use, last activity. Click a card for the full plan, milestones, tests, blockers, changed files and a
+timeline. Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
+
+Statuses: **running**, **waiting** (needs you: a question is open, or an edit/read has been pending
+long enough to look like an approval prompt), **stalled** (a turn is open but the transcript has been
+silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupted** (process died mid-turn), **ended**.
+
+## Where the data comes from
+
+| Agent | Discovery | Detail |
+|---|---|---|
+| Claude Code | `~/.claude/sessions/<pid>.json` (PID, name, busy/idle, start time) and `~/.claude/projects/*/<id>.jsonl`; transcripts with no registry entry (e.g. headless runs) are found by modification time | PID + `procStart` is checked against the live process table, so a reused PID is not mistaken for a live session |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Codex records no PID. A running `codex exec` process is matched to its rollout by start time and shown as `~pid` (**best effort**). Desktop/app-server threads have no process of their own, so their liveness is unknown and inferred from log activity |
+| Git | `.git/HEAD`, following a worktree's `.git` file and `commondir` | `git` is never run |
+| Processes | Windows: one long-lived PowerShell helper answering WMI queries (~150 ms CPU per scan, every 15 s, plus a free `kill(pid, 0)` existence probe in between); elsewhere `ps` | Only used for liveness and Codex PID matching. Claude removes its registry file when a session exits, so a vanished entry whose PID is gone reads as dead (or *interrupted* if it died mid-turn) |
+
+Derived fields: **tasks** (first prompt), **plan/milestones** (`TodoWrite`, `update_plan`; commits,
+pushes, PRs, finished plan steps), **test results** (npm/node/pytest/jest/vitest/go/cargo/… commands, with
+counts parsed from the output, falling back to exit status), **blockers** (permission denials, rate limits,
+failed tool calls, open questions, failing tests, failed turns; they clear when the agent gets past them),
+**completion** (turn end + process liveness).
+
+Status deliberately combines three weak signals, because each lies sometimes: the agent's own
+`busy/idle`, whether the process is alive, and how recently the transcript moved.
+
+## Read-only guarantee
+
+* Files are opened with `'r'` only; the source contains no filesystem write call (a test enforces this).
+* It never runs `claude` or `codex`, never signals a process, never touches Claude's message pipes, and
+  never opens Codex's live SQLite/WAL databases.
+* Git state is read from files, so it cannot take an index lock in a worktree an agent is using.
+* The HTTP API accepts `GET` only. Nothing in the UI can send input to or stop a session.
+* A test runs the monitor over fixture trees and asserts every byte and mtime is unchanged afterwards.
+
+## Security
+
+Transcripts contain whatever the agent saw, including `.env` files and tokens.
+
+* Binds to `127.0.0.1` only; a non-loopback `--host` is refused unless you pass `--allow-remote`.
+* Requests whose `Host` is not a loopback name get `403` (DNS-rebinding guard); no CORS headers.
+* Strict CSP (`default-src 'none'`, scripts/styles from self); the UI renders with `textContent`, never `innerHTML`.
+* Everything extracted from logs is truncated and run through a redactor (API keys, bearer tokens, JWTs,
+  `password=`/`token=` pairs, credentialed connection strings) before it is stored or served. Redaction is
+  best-effort pattern matching, not a guarantee: treat the dashboard as sensitive.
+
+## Configuration
+
+Flags, environment variables, or `agent-monitor.config.json` (in that order of precedence).
+
+| Flag | Env | Default |
+|---|---|---|
+| `--port` | `AMD_PORT` | `4317` |
+| `--host` | `AMD_HOST` | `127.0.0.1` |
+| `--claude-home` | `AMD_CLAUDE_HOME` | `~/.claude` |
+| `--codex-home` | `AMD_CODEX_HOME` | `~/.codex` |
+| `--history-hours` | `AMD_HISTORY_HOURS` | `24` (older sessions are not tracked) |
+| `--stall-minutes` | `AMD_STALL_MINUTES` | `10` |
+| `--no-claude`, `--no-codex` | `AMD_DISABLE_CLAUDE/CODEX` | both on |
+
+Config-file only: `pollMs`, `idlePollMs`, `discoverMs`, `processMs`, `approvalHintSeconds`, `initialWindowMB`.
+
+Very large transcripts are not read whole: the first 256 KB (for the original task) and the last
+`initialWindowMB` (default 8) are parsed, and appended bytes are read incrementally after that.
+
+## Layout
+
+```
+src/index.js          CLI
+src/store.js          tracked sessions; discover / tail / process-scan clocks; emits upsert/remove
+src/server.js         HTTP, SSE, static files, security headers
+src/adapters/         claude.js, codex.js — log records → common session state
+src/session.js        session state, tool lifecycle, blockers/tests/milestones, status derivation
+src/{tail,git,procs,plan,testparse,util,config}.js
+public/               index.html, app.js, style.css (no build step)
+test/                 node:test suites over synthetic fixtures
+```
+
+API: `GET /api/sessions`, `GET /api/sessions/<key>`, `GET /api/events` (SSE: `snapshot`, `session`, `remove`, `meta`), `GET /api/health`.
+
+## Known limits
+
+* Codex PIDs are heuristic; Codex desktop sessions have no per-session process, so "running" there is inferred from log activity.
+* "Waiting for approval" is a hint (a quick tool pending too long), not a fact: the logs do not record approval prompts.
+* The log formats are those of the installed Claude Code 2.1.x and Codex 0.15x–0.17x. They are undocumented, so
+  unknown record types are ignored rather than fatal; a format change degrades fields, not the whole dashboard.
+* Claude subagent transcripts (`<id>/subagents/`) are not shown separately; the parent only sees the subagent tool call.
+* Tested against Windows. The `ps` path for macOS/Linux is implemented but has only been unit-tested (etime parsing).
+* Headless Claude runs (`claude -p`) were not available to observe. They are discovered through their transcript like any other, but get no PID unless the command line names the session id, and their liveness is inferred from log activity.
+* Codex PID matching was verified against real process start times and unit tests, not against a live `codex exec` run during development.
+
+## Next (not built)
+
+Controls (stop/message a session) are intentionally out of scope for this read-only phase.

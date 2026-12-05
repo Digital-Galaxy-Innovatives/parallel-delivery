@@ -67,6 +67,16 @@ the shared files it may touch, the check command, what done looks like), and sta
 and deploy. Where no parallel sessions are available, do the stories one after another; the stages and rules are the
 same.
 
+While sessions run, and before a status report, check them with the agent monitor (`~/.agent-monitor`, one per
+machine): it shows which are waiting for an answer, stalled, failed or done. Read `references/monitoring.md` the first
+time you use it.
+
+## Cleaning up after a merge
+
+When a story's pull request is merged, its worktree has done its job: check it holds no uncommitted change or new file,
+then `git worktree remove <folder>` and delete its local branch. Ask the user before removing worktrees you did not
+create.
+
 ## Guardrails in full
 
 `references/guardrails.md`: what needs the user's yes, what an agent never does, and how real data and secrets are

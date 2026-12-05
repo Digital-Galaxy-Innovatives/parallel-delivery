@@ -16,6 +16,8 @@ It is instructions, templates and two small scripts. No service, no account, not
 | `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
 | `skill/parallel-delivery/scripts/` | `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
 | `install.sh`, `install.ps1` | Install or update the skill in a project |
+| `monitor/` | The agent monitor: a read-only local dashboard of every Claude Code and Codex session on the machine |
+| `install-monitor.sh`, `install-monitor.ps1` | Install or update the monitor once per machine, in `~/.agent-monitor` |
 
 ## Install in a project
 
@@ -41,6 +43,19 @@ The installer:
 Then fill in `delivery.yml` and commit the five paths. Run the installer again to update: it replaces the two skill
 folders and the `AGENTS.md` section, and never touches `delivery.yml` or the rest of `AGENTS.md`. Do not edit the
 installed skill folders in a project; change this repository and reinstall.
+
+## Install the agent monitor (once per machine)
+
+```powershell
+.\install-monitor.ps1
+node $HOME\.agent-monitor\src\index.js     # then open http://127.0.0.1:4317
+```
+
+It watches every Claude Code and Codex session on the machine, for every project: status (running, waiting,
+stalled, failed, completed), branch, plan progress, last test result and blockers. It only reads, listens on
+127.0.0.1 only, and needs Node 22 or later and nothing else. The skill's coordinator uses its `--once` snapshot to
+see which sessions need attention (`skill/parallel-delivery/references/monitoring.md`). Its own README is
+`monitor/README.md`; its tests run with `npm test` in `monitor/`.
 
 ## Use
 

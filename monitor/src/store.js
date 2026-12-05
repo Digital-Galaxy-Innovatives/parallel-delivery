@@ -1,0 +1,199 @@
+'use strict';
+const { EventEmitter } = require('node:events');
+const claude = require('./adapters/claude');
+const codex = require('./adapters/codex');
+const { GitCache } = require('./git');
+const { ProcessTable } = require('./procs');
+const { toSummary, toDetail } = require('./session');
+
+/**
+ * Owns the set of tracked sessions. Three independent clocks:
+ *   discover  – look for new/expired sessions (cheap directory scans)
+ *   tail      – read newly appended transcript bytes for each session
+ *   procs     – refresh the OS process table (liveness, Codex PID matching)
+ * Emits 'upsert' (summary) and 'remove' ({key}) only when something visible changed.
+ */
+class Store extends EventEmitter {
+  constructor(cfg, { procs, now = Date.now } = {}) {
+    super();
+    this.cfg = cfg;
+    this.now = now;
+    this.procs = procs || new ProcessTable();
+    this.git = new GitCache(3000, now);
+    this.adapters = [];
+    if (cfg.enableClaude) this.adapters.push(claude);
+    if (cfg.enableCodex) this.adapters.push(codex);
+    this.sessions = new Map(); // key -> {state, adapter, desc, lastJson, nextPollAt, summary}
+    this.timers = [];
+    this.lastDiscoverAt = 0;
+    this.stats = { scans: 0, discoverMs: 0, tailMs: 0, errors: [] };
+  }
+
+  // ---- discovery ----
+  discover() {
+    const t0 = Date.now();
+    const now = this.now();
+    const seen = new Set();
+    for (const adapter of this.adapters) {
+      let found = [];
+      try {
+        found = adapter.discover(this.cfg, now, this.procs);
+      } catch (e) {
+        this._err(`${adapter.name} discover: ${e.message}`);
+      }
+      for (const desc of found) {
+        const key = `${desc.agent}:${desc.id}`;
+        seen.add(key);
+        let rec = this.sessions.get(key);
+        if (!rec) {
+          rec = { state: adapter.create(desc, this.cfg), adapter, desc, lastJson: null, nextPollAt: 0, summary: null };
+          this.sessions.set(key, rec);
+          if (this.stats.scans > 0) this._wantProcs = true; // a new session: refresh the process table soon
+        }
+        rec.desc = desc;
+        if (adapter.refreshIdentity) adapter.refreshIdentity(rec.state, desc, this.procs);
+      }
+    }
+    for (const [key, rec] of this.sessions) {
+      if (!seen.has(key) && this.adapters.includes(rec.adapter)) {
+        this.sessions.delete(key);
+        this.emit('remove', { key });
+      }
+    }
+    this._bindCodex(now);
+    this.lastDiscoverAt = now;
+    this.stats.discoverMs = Date.now() - t0;
+  }
+
+  _bindCodex(now) {
+    if (!this.cfg.enableCodex) return;
+    const cs = [...this.sessions.values()].filter((r) => r.adapter === codex).map((r) => r.state);
+    if (cs.length) codex.bindProcesses(cs, this.procs, now);
+  }
+
+  // ---- tailing ----
+  tick({ force = false } = {}) {
+    const t0 = Date.now();
+    const now = this.now();
+    const due = [];
+    for (const [key, rec] of this.sessions) {
+      const s = rec.state;
+      const dormant = s.ready && s.alive === false && now - (s.fileMtime || 0) > 60000;
+      if (!force && now < rec.nextPollAt) continue;
+      rec.nextPollAt = now + (dormant ? this.cfg.idlePollMs : this.cfg.pollMs);
+      try {
+        this._ingest(rec);
+      } catch (e) {
+        this._err(`${key}: ${e.stack || e.message}`);
+      }
+      due.push([key, rec]);
+    }
+    // Codex "headless" is only known once session_meta has been read, so bind processes after ingesting.
+    if (due.length) this._bindCodex(now);
+    for (const [key, rec] of due) this._publish(key, rec, now);
+    this.stats.tailMs = Date.now() - t0;
+    this.stats.scans++;
+  }
+
+  _ingest(rec) {
+    const { state: s, adapter } = rec;
+    const r = s.tailer.poll();
+    if (r.missing) return;
+    if (r.reset) this._resetState(rec);
+    s.fileMtime = r.mtimeMs;
+    s.skippedBytes = r.skippedBytes || s.skippedBytes;
+    const apply = (line) => {
+      const o = adapter.parseLine(line);
+      if (o) adapter.applyRecord(s, o);
+    };
+    for (const l of r.head) apply(l);
+    if (r.head.length) s.resetDynamic();
+    for (const l of r.lines) apply(l);
+    s.ready = true;
+  }
+
+  _resetState(rec) {
+    const fresh = rec.adapter.create(rec.desc, this.cfg);
+    fresh.tailer = rec.state.tailer;
+    rec.state = fresh;
+    if (rec.adapter.refreshIdentity) rec.adapter.refreshIdentity(fresh, rec.desc, this.procs);
+  }
+
+  _publish(key, rec, now) {
+    const git = this.git.get(rec.state.cwd);
+    const summary = toSummary(rec.state, { now, cfg: this.cfg, git });
+    const json = JSON.stringify(summary);
+    if (json === rec.lastJson) return;
+    rec.lastJson = json;
+    rec.summary = summary;
+    this.emit('upsert', summary);
+  }
+
+  // ---- queries ----
+  list() {
+    return [...this.sessions.values()].map((r) => r.summary).filter(Boolean);
+  }
+
+  detail(key) {
+    const rec = this.sessions.get(key);
+    if (!rec) return null;
+    const now = this.now();
+    return toDetail(rec.state, { now, cfg: this.cfg, git: this.git.get(rec.state.cwd) });
+  }
+
+  meta() {
+    return {
+      now: this.now(),
+      host: this.cfg.host,
+      historyHours: this.cfg.historyHours,
+      stallMinutes: this.cfg.stallMinutes,
+      adapters: this.adapters.map((a) => a.name),
+      processScan: { ok: this.procs.ok, error: this.procs.error, updatedAt: this.procs.updatedAt },
+      sessions: this.sessions.size,
+      stats: { ...this.stats, errors: this.stats.errors.slice(-5) },
+    };
+  }
+
+  _err(msg) {
+    this.stats.errors.push(`${new Date().toISOString()} ${msg}`.slice(0, 500));
+    if (this.stats.errors.length > 20) this.stats.errors.shift();
+  }
+
+  // ---- lifecycle ----
+  async prime() {
+    await this.procs.refresh();
+    this.discover();
+    this.tick({ force: true });
+  }
+
+  start() {
+    const every = (ms, fn) => {
+      const t = setInterval(fn, ms);
+      t.unref?.();
+      this.timers.push(t);
+    };
+    every(this.cfg.processMs, () => this.procs.refresh());
+    every(2000, () => {
+      if (this._wantProcs) {
+        this._wantProcs = false;
+        this.procs.refresh();
+      }
+    });
+    every(this.cfg.discoverMs, () => {
+      try {
+        this.discover();
+      } catch (e) {
+        this._err(e.message);
+      }
+    });
+    every(Math.min(this.cfg.pollMs, 1000), () => this.tick());
+  }
+
+  stop() {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+    this.procs.close?.();
+  }
+}
+
+module.exports = { Store };

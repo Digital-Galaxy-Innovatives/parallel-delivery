@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 (5 December 2026)
+
+- The agent monitor joins the repository (`monitor/`): a read-only local dashboard of every Claude Code and Codex
+  session on the machine. `install-monitor.ps1` and `install-monitor.sh` install it once per machine in
+  `~/.agent-monitor`.
+- The skill uses it: `references/monitoring.md` says how the person watches sessions and how the coordinating
+  agent reads a `--once` snapshot (statuses only) before reports and merges, and keeps it private.
+- `SKILL.md`: removing a story's worktree once its pull request is merged.
+
 ## 0.1.3 (5 December 2026)
 
 - The installers say plainly when the project folder does not exist, with an example, instead of a raw error.
