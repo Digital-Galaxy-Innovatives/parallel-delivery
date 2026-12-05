@@ -1,0 +1,58 @@
+# Running stories in parallel
+
+## The split test
+
+Two stories may be built at the same time only when all of these hold:
+
+- neither needs the other's result (code, table, endpoint) to be finished;
+- they change different files, or the shared files they need are claimed by one of them only;
+- they use different migration numbers;
+- neither must land in the same pull request as the other.
+
+If a story fails the test, it waits for the one it depends on to merge. Never start two writers on the same files.
+
+## Claim before you start
+
+Comment on the issue before the first change:
+
+> Starting on branch `feature/<initials>-<issue>-<slug>`. Shared files I will change: `README.md`. Migration: 0012.
+
+A claim lasts until the pull request merges or closes. Needing a shared file you did not claim: say so on the issue
+first and check that nobody else holds it. Migration numbers are reserved in the order the project's migrations folder
+says; a story uses only its own number.
+
+## One story, one branch, one worktree, one session
+
+```
+git fetch origin
+git worktree add ../<repo>-<issue> -b feature/<initials>-<issue>-<slug> origin/<working branch>
+```
+
+The branch name follows `branch_pattern` in `delivery.yml`. Each session works only in its own worktree. Ports,
+databases and other local resources that two sessions could share get a separate value per worktree where the project
+allows it, or the sessions run their database tests one at a time.
+
+## The brief for a session you start
+
+A session you start knows only what you give it. Its brief names:
+
+1. the issue (number and link) and that it builds that story only;
+2. the branch and worktree to use, cut from the working branch;
+3. the shared files and migration number it may use, and that anything else goes to a new issue;
+4. the check command, and that the pull request goes into the working branch with the pull request template;
+5. that it does not merge, and that it reports what it ran, what passed and what it did not verify.
+
+Write the brief in your own words from what you know; do not tell it to "follow the findings above".
+
+## The coordinator
+
+One session stays the coordinator: it keeps the board, starts sessions, reviews or has reviewed each pull request,
+merges, deploys and reports. It does not build stories itself while sessions it started are working on the same
+files. A session's report is a claim, not proof: the coordinator reads the diff and the checks before merging.
+
+## Tools
+
+- **Claude Code (desktop)**: start a session per story with its own worktree, or a subagent for a piece whose result you
+  need now. Reviews go to a fresh subagent given the diff.
+- **Codex**: `codex exec` in the story's worktree, with the brief as its prompt; a second `codex exec` reviews the diff.
+- **Neither available**: build the stories one after another in the same order; everything else is unchanged.

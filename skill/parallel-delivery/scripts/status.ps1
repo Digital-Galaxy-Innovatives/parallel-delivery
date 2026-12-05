@@ -1,0 +1,31 @@
+# The state of the work, for a status report: open pull requests, open issues by label, the latest merges on the
+# working branch, and the test server's health. Reads delivery.yml at the repository root. Needs git and gh.
+param([int]$Merges = 10, [switch]$Help)
+$ErrorActionPreference = 'Stop'
+if ($Help) { 'Usage: status.ps1 [-Merges N]   (default 10 latest merges on the working branch)'; exit 0 }
+
+$root = (git rev-parse --show-toplevel).Trim()
+$cfg = Join-Path $root 'delivery.yml'
+function Get-Setting([string]$Key) {
+  if (-not (Test-Path $cfg)) { return '' }
+  $line = Get-Content $cfg | Where-Object { $_ -match "^$Key\s*:" } | Select-Object -First 1
+  if (-not $line) { return '' }
+  return (($line -replace "^$Key\s*:\s*", '') -replace '\s+#.*$', '').Trim()
+}
+$working = Get-Setting 'working_branch'; if (-not $working) { $working = 'dev' }
+$health = Get-Setting 'health_url'
+
+'== Open pull requests'
+gh pr list --state open --json number,title,headRefName,baseRefName --jq '.[] | "#\(.number) \(.title)  [\(.headRefName) -> \(.baseRefName)]"'
+''
+'== Open issues by label'
+gh issue list --state open --limit 300 --json number,title,labels --jq 'map({l: ([.labels[].name] | sort | join(",") | if . == "" then "(no label)" else . end), n: .number, t: .title}) | sort_by(.l, .n) | .[] | "[\(.l)] #\(.n) \(.t)"'
+''
+"== Latest merges on $working"
+git -C $root fetch -q origin $working
+git -C $root log --oneline -n $Merges "origin/$working"
+''
+if ($health) {
+  try { $code = (Invoke-WebRequest -Uri $health -TimeoutSec 15 -UseBasicParsing -SkipHttpErrorCheck).StatusCode } catch { $code = 'no answer' }
+  "== Test server health: $code ($health)"
+} else { '== Test server: no health_url in delivery.yml' }

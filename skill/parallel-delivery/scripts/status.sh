@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# The state of the work, for a status report: open pull requests, open issues by label, the latest merges on the
+# working branch, and the test server's health. Reads delivery.yml at the repository root. Needs git and gh.
+set -euo pipefail
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  echo "Usage: status.sh [--merges N]   (default 10 latest merges on the working branch)"
+  exit 0
+fi
+merges=10
+[ "${1:-}" = "--merges" ] && merges="${2:-10}"
+
+root=$(git rev-parse --show-toplevel)
+cfg="$root/delivery.yml"
+get() { [ -f "$cfg" ] && sed -n "s/^$1:[[:space:]]*//p" "$cfg" | sed 's/[[:space:]]\{1,\}#.*$//' | head -1 || true; }
+working=$(get working_branch); working=${working:-dev}
+health=$(get health_url)
+
+echo "== Open pull requests"
+gh pr list --state open --json number,title,headRefName,baseRefName \
+  --jq '.[] | "#\(.number) \(.title)  [\(.headRefName) -> \(.baseRefName)]"'
+
+echo
+echo "== Open issues by label"
+gh issue list --state open --limit 300 --json number,title,labels \
+  --jq 'map({l: ([.labels[].name] | sort | join(",") | if . == "" then "(no label)" else . end), n: .number, t: .title})
+        | sort_by(.l, .n) | .[] | "[\(.l)] #\(.n) \(.t)"'
+
+echo
+echo "== Latest merges on $working"
+git -C "$root" fetch -q origin "$working" && git -C "$root" log --oneline -n "$merges" "origin/$working"
+
+echo
+if [ -n "$health" ]; then
+  code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$health" || echo "no answer")
+  echo "== Test server health: $code ($health)"
+else
+  echo "== Test server: no health_url in delivery.yml"
+fi

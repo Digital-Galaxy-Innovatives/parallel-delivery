@@ -1,0 +1,54 @@
+# parallel-delivery
+
+A skill for coding agents (Claude Code and Codex) that runs a project the way DataAccurly Field reached its UAT:
+small stories, built in parallel on their own branches, each reviewed by someone who did not write it, merged only
+when its checks pass, deployed to the test server after each merge, and reported in plain language.
+
+It is instructions, templates and two small scripts. No service, no account, nothing to pay for.
+
+## What is in it
+
+| Path | What |
+|---|---|
+| `skill/parallel-delivery/SKILL.md` | The playbook: the rules that always apply and the seven stages |
+| `skill/parallel-delivery/references/` | Planning, parallel sessions, review, merge and deploy, reporting, guardrails |
+| `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks |
+| `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
+| `skill/parallel-delivery/scripts/` | `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
+| `install.sh`, `install.ps1` | Install or update the skill in a project |
+
+## Install in a project
+
+From a clone of this repository:
+
+```powershell
+.\install.ps1 -Target C:\path\to\project
+```
+
+```bash
+./install.sh /path/to/project
+```
+
+The installer:
+
+1. copies the skill to `.agents/skills/parallel-delivery/` (Codex and tools that read the shared skills folder) and
+   `.claude/skills/parallel-delivery/` (Claude Code);
+2. adds a short "Parallel delivery" section to `AGENTS.md`, between markers, so every agent that reads `AGENTS.md`
+   finds the skill;
+3. creates `delivery.yml` from the example if the project has none;
+4. adds `*.sh text eol=lf` to `.gitattributes`, so the bash scripts work after a Windows checkout.
+
+Then fill in `delivery.yml` and commit the five paths. Run the installer again to update: it replaces the two skill
+folders and the `AGENTS.md` section, and never touches `delivery.yml` or the rest of `AGENTS.md`. Do not edit the
+installed skill folders in a project; change this repository and reinstall.
+
+## Use
+
+Ask the agent in plain words: "plan these features as stories", "start the ready stories in parallel", "review and
+merge PR 12", "redeploy the test server", "how much is done, what is left?", "write a message for the testers". The
+skill's description makes Claude Code load it for these; Codex is pointed to it by `AGENTS.md`. Other assistants can
+be given `SKILL.md` and the page it names as instructions.
+
+## Versions
+
+`VERSION` holds the version; `CHANGELOG.md` says what changed. Each installed copy carries its version in `VERSION`.
