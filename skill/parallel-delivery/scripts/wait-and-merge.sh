@@ -11,6 +11,11 @@ Usage: wait-and-merge.sh <pr-number> [--deploy] [--no-wait]
   --deploy   after the merge, run deploy_command from delivery.yml and check health_url
   --no-wait  do not wait: merge only if every check has already passed
 
+After every merge it names the open pull requests that change the same files (only those need bringing up to date),
+then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the working branch fails its checks,
+4 merged but the working branch was not checked, so nothing was deployed.
+
 Merge only after the pull request has been reviewed. Never use this for the release branch.
 EOF
 }
@@ -63,17 +68,59 @@ case "$line" in BAD\ *|BAD) ;; *) die "Could not read the checks of #$pr: not me
 bad=${line#BAD}; bad=${bad# }
 [ -z "$bad" ] || die "Not merging #$pr: $bad"
 
-now=$(gh pr view "$pr" --json headRefOid,mergeable --jq '"\(.headRefOid) \(.mergeable)"') || die "Could not read #$pr."
-read -r now_head mergeable <<<"$now"
+now=$(gh pr view "$pr" --json headRefOid,mergeable,mergeStateStatus --jq '"\(.headRefOid) \(.mergeable) \(.mergeStateStatus)"') ||
+  die "Could not read #$pr."
+read -r now_head mergeable merge_state <<<"$now"
 [ "$now_head" = "$head" ] || die "A new commit was pushed to #$pr while waiting: run this again for it."
-[ "$mergeable" != "CONFLICTING" ] || die "#$pr conflicts with $working: bring the branch up to date first."
+[ "$mergeable" != "CONFLICTING" ] || die "#$pr conflicts with $working: bring the branch up to date first, then run this again."
+[ "$merge_state" != "BEHIND" ] || die "#$pr is behind $working and GitHub requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
+
+# The files this pull request changes, to name the open pull requests that change the same ones after the merge.
+merged_files=$(gh pr view "$pr" --json files --jq '.files[].path') || die "Could not read #$pr."
 
 # --match-head-commit: GitHub refuses the merge if the branch moved after these checks.
 gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head"
 echo "Merged #$pr into $working."
-if [ "$(git -C "$root" branch --show-current)" = "$working" ]; then git -C "$root" pull -q --ff-only; fi
+
+# Only the open pull requests that change a file this one changed need bringing up to date; the rest merge as they are.
+if open=$(gh pr list --base "$working" --state open --limit 100 --json number,files \
+    --jq '.[] | .number as $n | .files[] | "\($n)\t\(.path)"'); then
+  overlap=$(printf '%s\n' "$open" | awk -F'\t' '
+    NR == FNR { if ($0 != "") changed[$0] = 1; next }
+    ($2 in changed) { if (!($1 in paths)) order[++n] = $1; paths[$1] = ($1 in paths) ? paths[$1] ", " $2 : $2 }
+    END { for (i = 1; i <= n; i++) print "  #" order[i] " " paths[order[i]] }
+  ' <(printf '%s\n' "$merged_files") -)
+  if [ -n "$overlap" ]; then
+    echo "Bring these up to date before merging them (they change files #$pr changed):"
+    printf '%s\n' "$overlap"
+  else
+    echo "No open pull request into $working changes the files #$pr changed: the others merge as they are."
+  fi
+else
+  echo "Could not list the open pull requests into $working: check by hand which ones change the files #$pr changed." >&2
+fi
+
+# Check the working branch itself: what two stories break only together shows here, before the test server runs it.
+checked=0
+check=$(get check_command)
+if [ -z "$check" ]; then
+  echo "Did not check $working: no check_command in delivery.yml."
+elif [ "$(git -C "$root" branch --show-current)" = "$working" ] && [ -z "$(git -C "$root" status --porcelain)" ] &&
+   git -C "$root" pull -q --ff-only; then
+  echo "Checking $working: $check"
+  if (cd "$root" && bash -c "$check"); then
+    echo "$working passes its checks after #$pr."
+    checked=1
+  else
+    echo "$working fails its checks after #$pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." >&2
+    exit 3
+  fi
+else
+  echo "Did not check $working: the main checkout is not on $working, has uncommitted changes, or could not be pulled."
+fi
 
 if [ "$deploy" = 1 ]; then
+  [ "$checked" = 1 ] || { echo "Not deploying a branch that was not checked." >&2; exit 4; }
   cmd=$(get deploy_command)
   [ -n "$cmd" ] || die "No deploy_command in delivery.yml."
   echo "Deploying: $cmd"

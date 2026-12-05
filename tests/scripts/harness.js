@@ -33,7 +33,7 @@ function findBash() {
   throw new Error('No Git for Windows bash found next to git: set HARNESS_BASH.');
 }
 
-function makeProject({ deliveryExtra = '' } = {}) {
+function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wam-'));
   const remote = path.join(tmp, 'remote.git');
   const root = path.join(tmp, 'project');
@@ -49,7 +49,7 @@ function makeProject({ deliveryExtra = '' } = {}) {
       'working_branch: dev',
       'release_branch: main',
       'release_branch_by: product owner',
-      'check_command: node check.js',
+      `check_command: ${checkCommand}`,
       'deploy_command: node deploy.js',
       'health_url:',
       deliveryExtra,
