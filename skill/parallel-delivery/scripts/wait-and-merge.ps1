@@ -10,6 +10,11 @@ Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait]
   -Deploy   after the merge, run deploy_command from delivery.yml and check health_url
   -NoWait   do not wait: merge only if every check has already passed
 
+After every merge it names the open pull requests that change the same files (only those need bringing up to date),
+then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the working branch fails its checks,
+4 merged but the working branch was not checked, so nothing was deployed.
+
 Merge only after the pull request has been reviewed. Never use this for the release branch.
 '@
   if ($Help) { exit 0 } else { exit 1 }
@@ -60,17 +65,61 @@ $line = Get-Checks '"BAD " + ([.[] | select(.bucket != "pass" and .bucket != "sk
 if ($line -notmatch '^BAD ?(.*)$') { Stop-With "Could not read the checks of #${Pr}: not merging." }
 if ($Matches[1]) { Stop-With "Not merging #${Pr}: $($Matches[1])" }
 
-$now = Invoke-Gh pr view $Pr --json headRefOid,mergeable | ConvertFrom-Json
+$now = Invoke-Gh pr view $Pr --json headRefOid,mergeable,mergeStateStatus | ConvertFrom-Json
 if ($now.headRefOid -ne $head) { Stop-With "A new commit was pushed to #$Pr while waiting: run this again for it." }
-if ($now.mergeable -eq 'CONFLICTING') { Stop-With "#$Pr conflicts with ${working}: bring the branch up to date first." }
+if ($now.mergeable -eq 'CONFLICTING') { Stop-With "#$Pr conflicts with ${working}: bring the branch up to date first, then run this again." }
+if ($now.mergeStateStatus -eq 'BEHIND') {
+  Stop-With "#$Pr is behind $working and GitHub requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
+}
+
+# The files this pull request changes, to name the open pull requests that change the same ones after the merge.
+$mergedFiles = @((Invoke-Gh pr view $Pr --json files | ConvertFrom-Json).files | ForEach-Object { $_.path })
 
 # --match-head-commit: GitHub refuses the merge if the branch moved after these checks.
 & gh pr merge $Pr --squash --delete-branch --match-head-commit $head
 if ($LASTEXITCODE -ne 0) { Stop-With "The merge of #$Pr failed (exit $LASTEXITCODE)." }
 "Merged #$Pr into $working."
-if ((git -C $root branch --show-current).Trim() -eq $working) { git -C $root pull -q --ff-only }
+
+# Only the open pull requests that change a file this one changed need bringing up to date; the rest merge as they are.
+$open = & gh pr list --base $working --state open --limit 100 --json number,files 2>$null
+if ($LASTEXITCODE -ne 0) {
+  [Console]::Error.WriteLine("Could not list the open pull requests into ${working}: check by hand which ones change the files #$Pr changed.")
+} else {
+  $overlap = foreach ($p in @(($open -join "`n") | ConvertFrom-Json)) {
+    $shared = @($p.files | ForEach-Object { $_.path } | Where-Object { $mergedFiles -ccontains $_ })
+    if ($shared.Count) { "  #$($p.number) $($shared -join ', ')" }
+  }
+  if ($overlap) {
+    "Bring these up to date before merging them (they change files #$Pr changed):"
+    $overlap
+  } else {
+    "No open pull request into $working changes the files #$Pr changed: the others merge as they are."
+  }
+}
+
+# Check the working branch itself: what two stories break only together shows here, before the test server runs it.
+$checked = $false
+$check = Get-Setting 'check_command'
+$ready = (git -C $root branch --show-current).Trim() -eq $working -and -not (git -C $root status --porcelain)
+if ($check -and $ready) { git -C $root pull -q --ff-only *> $null; $ready = $LASTEXITCODE -eq 0 }
+if (-not $check) {
+  "Did not check ${working}: no check_command in delivery.yml."
+} elseif ($ready) {
+  "Checking ${working}: $check"
+  $global:LASTEXITCODE = 0
+  Push-Location $root
+  try { Invoke-Expression $check; $code = $LASTEXITCODE } catch { $code = 1 } finally { Pop-Location }
+  if ($code -ne 0) {
+    Stop-With "$working fails its checks after #$Pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." 3
+  }
+  "$working passes its checks after #$Pr."
+  $checked = $true
+} else {
+  "Did not check ${working}: the main checkout is not on $working, has uncommitted changes, or could not be pulled."
+}
 
 if ($Deploy) {
+  if (-not $checked) { Stop-With 'Not deploying a branch that was not checked.' 4 }
   $cmd = Get-Setting 'deploy_command'
   if (-not $cmd) { Stop-With 'No deploy_command in delivery.yml.' }
   "Deploying: $cmd"
