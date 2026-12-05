@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 (5 December 2026)
+
+Merging without bringing every branch up to date after each merge, which made every open pull request run its checks
+again though nothing in it had changed:
+
+- `wait-and-merge` merges a pull request on its own green checks, then names the open pull requests that change the
+  same files (only those need updating), runs `check_command` on the working branch, and deploys only when that
+  passes. It exits 3 when the working branch is red after the merge, and 4 when it could not check it and so did not
+  deploy.
+- It stops with a plain explanation when GitHub refuses a branch for being behind: the "Require branches to be up to
+  date before merging" rule is what brings the reruns back, and turning it off is the user's choice.
+- `SKILL.md`, `references/merge-and-deploy.md` and `references/parallel-sessions.md` say when a branch is brought up
+  to date, and what to do when the working branch is red after a merge.
+- Tests for both versions of `wait-and-merge`, with a fake `gh`, in `tests/scripts/` (`npm test` there).
+
 ## 0.3.1 (5 December 2026)
 
 - `install-tester.ps1`: when it downloads the skill, it reads `gh`'s output as UTF-8 and keeps the final newline, so

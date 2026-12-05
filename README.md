@@ -71,6 +71,11 @@ merge PR 12", "redeploy the test server", "how much is done, what is left?", "wr
 skill's description makes Claude Code load it for these; Codex is pointed to it by `AGENTS.md`. Other assistants can
 be given `SKILL.md` and the page it names as instructions.
 
+## Tests
+
+The script tests run both versions of `wait-and-merge` against a throwaway git project with a fake `gh`: `npm test`
+in `tests/scripts/` (Node 22 or later, bash and PowerShell 7). They are not installed into projects.
+
 ## Versions
 
 `VERSION` holds the version; `CHANGELOG.md` says what changed. Each installed copy carries its version in `VERSION`.
