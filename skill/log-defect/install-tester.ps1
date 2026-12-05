@@ -21,7 +21,9 @@ if ($LASTEXITCODE -ne 0) { throw "Cannot read $Form in $Repo. Check the reposito
 
 $skill = Get-Content -Raw -Encoding utf8 -ErrorAction SilentlyContinue (Join-Path $PSScriptRoot 'SKILL.md')
 if (-not $skill) {
-  $skill = (& gh api "repos/$Repo/contents/.agents/skills/log-defect/SKILL.md" -H 'Accept: application/vnd.github.raw') -join "`n"
+  # gh writes UTF-8; Windows PowerShell 5.1 would read it in the console's code page and drop the last newline.
+  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+  $skill = ((& gh api "repos/$Repo/contents/.agents/skills/log-defect/SKILL.md" -H 'Accept: application/vnd.github.raw') -join "`n") + "`n"
   if ($LASTEXITCODE -ne 0) { throw "$Repo has no .agents/skills/log-defect/SKILL.md. Ask its owner to install parallel-delivery 0.3.0 or later." }
 }
 $line = "$Repo $Form $Guide".TrimEnd()

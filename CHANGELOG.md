@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 (5 December 2026)
+
+- `install-tester.ps1`: when it downloads the skill, it reads `gh`'s output as UTF-8 and keeps the final newline, so
+  Windows PowerShell 5.1 installs the same file as the bash installer.
+
 ## 0.3.0 (5 December 2026)
 
 - A second skill, `log-defect`, for testers: they describe a problem to their own Claude Code or Codex, which reads
