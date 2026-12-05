@@ -62,4 +62,8 @@ if (-not ((Test-Path $attributes) -and ((Get-Content $attributes) -contains $rul
   Add-Content -Path $attributes -Value $rule
   "Added '$rule' to .gitattributes (shell scripts keep LF line endings on Windows)"
 }
+git -C $target check-ignore -q .claude/skills/parallel-delivery/SKILL.md
+if ($LASTEXITCODE -eq 0) {
+  "WARNING: .gitignore ignores .claude/skills, so Claude Code's copy will not be committed. Ignore '.claude/*' instead of '.claude/' and add the line '!.claude/skills/'."
+}
 'Done. Commit .agents/skills, .claude/skills, AGENTS.md, delivery.yml and .gitattributes.'

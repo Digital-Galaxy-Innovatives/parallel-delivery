@@ -61,4 +61,8 @@ if ! { [ -f "$attributes" ] && grep -qxF "$rule" "$attributes"; }; then
   printf '%s\n' "$rule" >> "$attributes"
   echo "Added '$rule' to .gitattributes (shell scripts keep LF line endings on Windows)"
 fi
+if git -C "$target" check-ignore -q .claude/skills/parallel-delivery/SKILL.md; then
+  echo "WARNING: .gitignore ignores .claude/skills, so Claude Code's copy will not be committed. Ignore '.claude/*'" \
+       "instead of '.claude/' and add the line '!.claude/skills/'."
+fi
 echo "Done. Commit .agents/skills, .claude/skills, AGENTS.md, delivery.yml and .gitattributes."
