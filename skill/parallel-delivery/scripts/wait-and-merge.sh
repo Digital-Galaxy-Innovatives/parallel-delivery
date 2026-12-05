@@ -73,18 +73,22 @@ now=$(gh pr view "$pr" --json headRefOid,mergeable,mergeStateStatus --jq '"\(.he
 read -r now_head mergeable merge_state <<<"$now"
 [ "$now_head" = "$head" ] || die "A new commit was pushed to #$pr while waiting: run this again for it."
 [ "$mergeable" != "CONFLICTING" ] || die "#$pr conflicts with $working: bring the branch up to date first, then run this again."
-[ "$merge_state" != "BEHIND" ] || die "#$pr is behind $working and GitHub requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
 
 # The files this pull request changes, to name the open pull requests that change the same ones after the merge.
 merged_files=$(gh pr view "$pr" --json files --jq '.files[].path') || die "Could not read #$pr."
 
-# --match-head-commit: GitHub refuses the merge if the branch moved after these checks.
-gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head"
+# --match-head-commit: GitHub refuses the merge if the branch moved after these checks. A branch that is only behind
+# merges, unless the repository requires branches to be up to date: only then is it refused, and that is explained.
+gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head" || {
+  code=$?
+  [ "$merge_state" != "BEHIND" ] || die "GitHub refused #$pr: it is behind $working and the repository requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
+  die "The merge of #$pr failed (exit $code)."
+}
 echo "Merged #$pr into $working."
 
 # Only the open pull requests that change a file this one changed need bringing up to date; the rest merge as they are.
 if open=$(gh pr list --base "$working" --state open --limit 100 --json number,files \
-    --jq '.[] | .number as $n | .files[] | "\($n)\t\(.path)"'); then
+    --jq '.[] | .number as $n | .files[] | "\($n)\t\(.path)"' 2>/dev/null); then
   overlap=$(printf '%s\n' "$open" | awk -F'\t' '
     NR == FNR { if ($0 != "") changed[$0] = 1; next }
     ($2 in changed) { if (!($1 in paths)) order[++n] = $1; paths[$1] = ($1 in paths) ? paths[$1] ", " $2 : $2 }
@@ -103,10 +107,20 @@ fi
 # Check the working branch itself: what two stories break only together shows here, before the test server runs it.
 checked=0
 check=$(get check_command)
+branch=$(git -C "$root" branch --show-current)
+# Untracked files do not stop the check (a worktree folder inside the repository is one): git pull --ff-only already
+# refuses to overwrite one.
+changes=$(git -C "$root" status --porcelain --untracked-files=no)
 if [ -z "$check" ]; then
   echo "Did not check $working: no check_command in delivery.yml."
-elif [ "$(git -C "$root" branch --show-current)" = "$working" ] && [ -z "$(git -C "$root" status --porcelain)" ] &&
-   git -C "$root" pull -q --ff-only; then
+elif [ "$branch" != "$working" ]; then
+  echo "Did not check $working: the main checkout is on ${branch:-a detached HEAD}, not $working. Switch to $working, pull it and run check_command by hand."
+elif [ -n "$changes" ]; then
+  paths=$(printf '%s\n' "$changes" | awk 'NR <= 3 { printf "%s%s", (NR > 1 ? ", " : ""), substr($0, 4) }')
+  echo "Did not check $working: the main checkout has uncommitted changes ($paths). Deal with them, then pull $working and run check_command by hand."
+elif ! git -C "$root" pull -q --ff-only 2>/dev/null; then
+  echo "Did not check $working: git pull --ff-only failed. Pull $working by hand and run check_command."
+else
   echo "Checking $working: $check"
   if (cd "$root" && bash -c "$check"); then
     echo "$working passes its checks after #$pr."
@@ -115,8 +129,6 @@ elif [ "$(git -C "$root" branch --show-current)" = "$working" ] && [ -z "$(git -
     echo "$working fails its checks after #$pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." >&2
     exit 3
   fi
-else
-  echo "Did not check $working: the main checkout is not on $working, has uncommitted changes, or could not be pulled."
 fi
 
 if [ "$deploy" = 1 ]; then

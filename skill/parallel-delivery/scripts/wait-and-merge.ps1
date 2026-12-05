@@ -37,7 +37,7 @@ function Get-Setting([string]$Key) {
 }
 $working = Get-Setting 'working_branch'; $release = Get-Setting 'release_branch'
 
-$view = Invoke-Gh pr view $Pr --json state,baseRefName,headRefOid | ConvertFrom-Json
+$view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid' | ConvertFrom-Json
 $head = $view.headRefOid
 if ($view.state -ne 'OPEN') { Stop-With "#$Pr is $($view.state), not open." }
 if ($view.baseRefName -eq $release) { Stop-With "#$Pr goes into the release branch ${release}: only $(Get-Setting 'release_branch_by') merges that." }
@@ -45,7 +45,7 @@ if ($view.baseRefName -ne $working) { Stop-With "#$Pr goes into $($view.baseRefN
 
 # gh pr checks exits non-zero while a check is pending or after one failed, so its answer is read from a tagged line,
 # and a missing tag means gh itself failed.
-function Get-Checks([string]$Jq) { ((& gh pr checks $Pr --json name,bucket --jq $Jq 2>$null) | Select-Object -First 1) }
+function Get-Checks([string]$Jq) { ((& gh pr checks $Pr --json 'name,bucket' --jq $Jq 2>$null) | Select-Object -First 1) }
 
 # Checks can take a moment to appear after a push.
 $count = 0
@@ -65,23 +65,27 @@ $line = Get-Checks '"BAD " + ([.[] | select(.bucket != "pass" and .bucket != "sk
 if ($line -notmatch '^BAD ?(.*)$') { Stop-With "Could not read the checks of #${Pr}: not merging." }
 if ($Matches[1]) { Stop-With "Not merging #${Pr}: $($Matches[1])" }
 
-$now = Invoke-Gh pr view $Pr --json headRefOid,mergeable,mergeStateStatus | ConvertFrom-Json
+$now = Invoke-Gh pr view $Pr --json 'headRefOid,mergeable,mergeStateStatus' | ConvertFrom-Json
 if ($now.headRefOid -ne $head) { Stop-With "A new commit was pushed to #$Pr while waiting: run this again for it." }
 if ($now.mergeable -eq 'CONFLICTING') { Stop-With "#$Pr conflicts with ${working}: bring the branch up to date first, then run this again." }
-if ($now.mergeStateStatus -eq 'BEHIND') {
-  Stop-With "#$Pr is behind $working and GitHub requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
-}
 
 # The files this pull request changes, to name the open pull requests that change the same ones after the merge.
 $mergedFiles = @((Invoke-Gh pr view $Pr --json files | ConvertFrom-Json).files | ForEach-Object { $_.path })
 
-# --match-head-commit: GitHub refuses the merge if the branch moved after these checks.
+# --match-head-commit: GitHub refuses the merge if the branch moved after these checks. A branch that is only behind
+# merges, unless the repository requires branches to be up to date: only then is it refused, and that is explained.
 & gh pr merge $Pr --squash --delete-branch --match-head-commit $head
-if ($LASTEXITCODE -ne 0) { Stop-With "The merge of #$Pr failed (exit $LASTEXITCODE)." }
+if ($LASTEXITCODE -ne 0) {
+  $code = $LASTEXITCODE
+  if ($now.mergeStateStatus -eq 'BEHIND') {
+    Stop-With "GitHub refused #${Pr}: it is behind $working and the repository requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
+  }
+  Stop-With "The merge of #$Pr failed (exit $code)."
+}
 "Merged #$Pr into $working."
 
 # Only the open pull requests that change a file this one changed need bringing up to date; the rest merge as they are.
-$open = & gh pr list --base $working --state open --limit 100 --json number,files 2>$null
+$open = & gh pr list --base $working --state open --limit 100 --json 'number,files' 2>$null
 if ($LASTEXITCODE -ne 0) {
   [Console]::Error.WriteLine("Could not list the open pull requests into ${working}: check by hand which ones change the files #$Pr changed.")
 } else {
@@ -100,11 +104,23 @@ if ($LASTEXITCODE -ne 0) {
 # Check the working branch itself: what two stories break only together shows here, before the test server runs it.
 $checked = $false
 $check = Get-Setting 'check_command'
-$ready = (git -C $root branch --show-current).Trim() -eq $working -and -not (git -C $root status --porcelain)
-if ($check -and $ready) { git -C $root pull -q --ff-only *> $null; $ready = $LASTEXITCODE -eq 0 }
+$branch = "$(git -C $root branch --show-current)".Trim()
+# Untracked files do not stop the check (a worktree folder inside the repository is one): git pull --ff-only already
+# refuses to overwrite one.
+$changes = @(git -C $root status --porcelain --untracked-files=no)
+$pulled = $false
+if ($check -and $branch -eq $working -and -not $changes) { git -C $root pull -q --ff-only *> $null; $pulled = $LASTEXITCODE -eq 0 }
 if (-not $check) {
   "Did not check ${working}: no check_command in delivery.yml."
-} elseif ($ready) {
+} elseif ($branch -ne $working) {
+  $on = if ($branch) { $branch } else { 'a detached HEAD' }
+  "Did not check ${working}: the main checkout is on $on, not $working. Switch to $working, pull it and run check_command by hand."
+} elseif ($changes) {
+  $paths = ($changes | Select-Object -First 3 | ForEach-Object { $_.Substring(3) }) -join ', '
+  "Did not check ${working}: the main checkout has uncommitted changes ($paths). Deal with them, then pull $working and run check_command by hand."
+} elseif (-not $pulled) {
+  "Did not check ${working}: git pull --ff-only failed. Pull $working by hand and run check_command."
+} else {
   "Checking ${working}: $check"
   $global:LASTEXITCODE = 0
   Push-Location $root
@@ -114,8 +130,6 @@ if (-not $check) {
   }
   "$working passes its checks after #$Pr."
   $checked = $true
-} else {
-  "Did not check ${working}: the main checkout is not on $working, has uncommitted changes, or could not be pulled."
 }
 
 if ($Deploy) {

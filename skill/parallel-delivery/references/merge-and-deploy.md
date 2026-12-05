@@ -6,16 +6,18 @@
 
 1. refuses a pull request whose base is not the working branch;
 2. waits for every check, and stops if one fails or none ran;
-3. stops if a new commit was pushed while it waited, if GitHub says the branch conflicts, or if GitHub says it is
-   behind and the repository requires branches to be up to date (see below);
-4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch;
+3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts;
+4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch. A branch that
+   is only behind merges as it is; if GitHub refuses it because the repository requires branches to be up to date,
+   the script says so (see below);
 5. names the open pull requests into the working branch that change a file this one changed: only those need
    bringing up to date;
 6. pulls the working branch in the main checkout and runs `check_command` on it;
 7. with `--deploy`, runs the deploy command and checks the health address, only if that check passed.
 
-Run it from the main checkout, on the working branch, with nothing uncommitted: otherwise it cannot check the working
-branch, says so, and refuses to deploy. Merge only after review. If a merge adds a migration, run it before relying
+Run it from the main checkout, on the working branch, with no uncommitted change to a tracked file (untracked files,
+such as a worktree folder inside the repository, do not matter). Otherwise it cannot check the working branch: it
+says why and what to do by hand (switch, pull, run `check_command`), and refuses to deploy. Merge only after review. If a merge adds a migration, run it before relying
 on it locally and on the test server.
 
 Exit codes: `0` done; `1` refused or failed, as the message says; `2` the health check failed after the deploy; `3`

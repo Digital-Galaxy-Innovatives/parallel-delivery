@@ -57,7 +57,7 @@ function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}
       '',
     ].join('\n'),
     'check.js': `const fs = require('fs'); const o = ${o};\n` +
-      `fs.appendFileSync(o + '/check-log', 'ran\\n');\n` +
+      `fs.appendFileSync(o + '/check-log', fs.existsSync('merged.txt') ? 'ran on merged\\n' : 'ran\\n');\n` +
       `const f = o + '/check-exit'; process.exit(fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0);\n`,
     'deploy.js': `require('fs').appendFileSync(${o} + '/deploy-log', 'deployed\\n');\n`,
     'README.md': '# Test\n',
@@ -73,6 +73,15 @@ function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}
     git: (...args) => git(root, ...args),
     read: (name) => (fs.existsSync(path.join(outside, name)) ? fs.readFileSync(path.join(outside, name), 'utf8') : ''),
     write: (name, text) => fs.writeFileSync(path.join(outside, name), text),
+    // Another clone pushes a commit to the remote's dev, as a merge on GitHub would.
+    advanceRemote: (file) => {
+      const other = fs.mkdtempSync(path.join(tmp, 'other-'));
+      git(tmp, 'clone', '-q', '-b', 'dev', remote, other);
+      fs.writeFileSync(path.join(other, file), 'x\n');
+      git(other, 'add', file);
+      git(other, 'commit', '-q', '-m', `add ${file}`);
+      git(other, 'push', '-q', 'origin', 'dev');
+    },
     cleanup: () => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }),
   };
 }
@@ -93,9 +102,10 @@ if (rule.out) process.stdout.write(rule.out.endsWith('\\n') ? rule.out : rule.ou
 process.exit(rule.code);
 `);
   fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nexec node "${posix(js)}" "$@"\n`, { mode: 0o755 });
-  // PowerShell passes an array argument (state,baseRefName) to a native gh.exe joined by commas: do the same.
+  // Splatted to a native gh.exe, an array argument (an unquoted state,baseRefName) becomes separate arguments: do the
+  // same, so a script that relies on it fails here as it would against the real gh.
   fs.writeFileSync(path.join(bin, 'gh.ps1'),
-    `$flat = foreach ($a in $args) { if ($a -is [array]) { $a -join ',' } else { "$a" } }\n` +
+    `$flat = foreach ($a in $args) { foreach ($x in @($a)) { "$x" } }\n` +
     `& node "${js}" @flat\nexit $LASTEXITCODE\n`);
   return bin;
 }
@@ -117,7 +127,7 @@ function opt(kind, name) {
 // One scenario, answered the way each script asks: the bash script reads gh --jq lines, the PowerShell script JSON.
 function rulesFor(kind, s) {
   const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc', checks: 'green', mergeable: 'MERGEABLE',
-    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, ...s };
+    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, ...s };
   const pr = sc.pr;
   const sh = kind === 'sh';
   const bad = sc.checks === 'green' ? 'BAD ' : 'BAD lint: fail';
@@ -134,7 +144,7 @@ function rulesFor(kind, s) {
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },
-    { match: new RegExp(`^pr merge ${pr} `) },
+    { match: new RegExp(`^pr merge ${pr} `), code: sc.mergeFails ? 1 : 0 },
     { match: /^pr list /, code: sc.listFails ? 1 : 0,
       out: sc.listFails ? '' : sh
         ? sc.open.flatMap((p) => p.files.map((f) => `${p.number}\t${f}`)).join('\n')
