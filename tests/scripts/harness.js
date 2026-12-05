@@ -8,9 +8,10 @@ const { spawnSync } = require('node:child_process');
 const scripts = path.resolve(__dirname, '../../skill/parallel-delivery/scripts');
 const posix = (p) => p.replace(/\\/g, '/');
 
+// No stdin, and a time limit, so a command that waits for input fails the test instead of hanging the run.
 function run(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', ...opts });
-  if (r.error) throw r.error;
+  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, ...opts });
+  if (r.error) throw new Error(`${cmd} ${args.join(' ')}: ${r.error.message}`);
   return r;
 }
 function git(cwd, ...args) {
