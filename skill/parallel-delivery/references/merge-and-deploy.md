@@ -7,18 +7,51 @@
 1. refuses a pull request whose base is not the working branch;
 2. waits for every check, and stops if one fails or none ran;
 3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts;
-4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch;
-5. with `--deploy`, runs the deploy command and checks the health address.
+4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch. A branch that
+   is only behind merges as it is; if GitHub refuses it because the repository requires branches to be up to date,
+   the script says so (see below);
+5. names the open pull requests into the working branch that change a file this one changed: only those need
+   bringing up to date;
+6. pulls the working branch in the main checkout and runs `check_command` on it;
+7. with `--deploy`, runs the deploy command and checks the health address, only if that check passed.
 
-Merge only after review. After a merge, pull the working branch in the main checkout. If a merge adds a migration,
-run it before relying on it locally and on the test server.
+Run it from the main checkout, on the working branch, with no uncommitted change to a tracked file (untracked files,
+such as a worktree folder inside the repository, do not matter). Otherwise it cannot check the working branch: it
+says why and what to do by hand (switch, pull, run `check_command`), and refuses to deploy. Merge only after review. If a merge adds a migration, run it before relying
+on it locally and on the test server.
+
+Exit codes: `0` done; `1` refused or failed, as the message says; `2` the health check failed after the deploy; `3`
+merged, but the working branch fails its checks; `4` merged, but the working branch was not checked, so nothing was
+deployed.
 
 An agent merges into the working branch only when `merge_working_branch_by` in `delivery.yml` says agents may. Nobody but
 `release_branch_by` merges into the release branch; when asked, open that pull request and leave it to them.
 
+### Why there is no rebase after each merge
+
+Every pull request was checked on its own, and the working branch is checked again after each merge. Bringing every
+open branch up to date after each merge would rerun all their checks though nothing in them changed: with five stories
+open, that is ten extra full runs before the last one lands. The split test keeps parallel stories to different files
+and migrations, so what two of them break only together is rare, and the working-branch check catches it before the
+test server runs it. A branch is brought up to date only when GitHub says it conflicts, or when `wait-and-merge` names
+it because it changes a file the merge just changed.
+
+### When the working branch is red after a merge
+
+Stop: merge nothing else and deploy nothing until it is green. Tell the user which merge it followed. Make it green
+through a pull request, never a push to the working branch: a revert of that merge, or a fix. The coordinator picks
+which, says why, and the pull request goes through review and `wait-and-merge` like any other.
+
+### GitHub's "up to date" rule
+
+If the working branch's protection has "Require branches to be up to date before merging" turned on, GitHub refuses
+every pull request that is behind, which brings back the rerun after every merge. `wait-and-merge` stops and says so.
+Turning that setting off for the working branch is the user's choice; an agent explains the trade-off and never
+changes it.
+
 ## Deploy to the test server
 
-The test server runs the working branch. After each merge:
+The test server runs the working branch. After each merge whose working-branch check passed:
 
 1. run `deploy_command` (it pulls, builds, migrates, restarts);
 2. check `health_url`;

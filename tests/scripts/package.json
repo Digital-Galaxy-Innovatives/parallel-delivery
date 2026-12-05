@@ -1,0 +1,9 @@
+{
+  "name": "parallel-delivery-script-tests",
+  "private": true,
+  "description": "Tests for the skill's scripts, run against a throwaway git project with a fake gh.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test \"*.test.js\""
+  }
+}

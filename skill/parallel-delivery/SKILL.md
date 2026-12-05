@@ -44,16 +44,20 @@ Do the stage the request needs; a request like "build these stories" runs 2 to 6
    shared files and migration numbers on the issue before starting. Read `references/parallel-sessions.md` before
    starting more than one story.
 3. **Build.** One story per session, on its own branch and worktree, cut from the working branch. Tests come with the
-   change. Run `check_command` until it passes, bring the branch up to date, open a pull request into the working
-   branch with `templates/pull-request.md`.
+   change. Run `check_command` until it passes, open a pull request into the working branch with
+   `templates/pull-request.md`. Bring a branch up to date only when it conflicts or `wait-and-merge` names it, not
+   after every merge.
 4. **Review.** Before merge, someone who did not write it reviews the diff: another agent session given the diff and the
    story, not the builder's summary, or a person. Real defects are fixed on the branch and checked again. Read
    `references/review.md` when reviewing.
 5. **Merge.** When every check passes and review is done: squash-merge into the working branch and delete the branch
-   (`scripts/wait-and-merge`). Then pull the working branch.
-6. **Deploy and verify.** After each merge, redeploy the test server with `deploy_command`, check
-   `health_url`, and check the changed behaviour itself where it can be seen. Run a new migration before
-   relying on it. Read `references/merge-and-deploy.md` the first time on a project and when a deploy fails.
+   (`scripts/wait-and-merge`). The script then names the open pull requests that change the same files, and runs
+   `check_command` on the working branch. If that fails, nothing else merges or deploys until a pull request (a
+   revert or a fix) makes it green again.
+6. **Deploy and verify.** After each merge whose working-branch check passed, redeploy the test server with
+   `deploy_command`, check `health_url`, and check the changed behaviour itself where it can be seen. Run a new
+   migration before relying on it. Read `references/merge-and-deploy.md` the first time on a project, when a deploy
+   fails, and when the working branch is red after a merge.
 7. **Report.** Asked "how much is done, what is left?": answer with `templates/status-report.md`, built from the board
    and the repository (`scripts/status`), not from memory. Messages for testers and task lists for teammates use
    `templates/tester-message.md` and `templates/teammate-tasks.md`. Read `references/reporting.md` when writing any of

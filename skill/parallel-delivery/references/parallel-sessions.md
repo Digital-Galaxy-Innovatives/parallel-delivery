@@ -50,6 +50,10 @@ One session stays the coordinator: it keeps the board, starts sessions, reviews 
 merges, deploys and reports. It does not build stories itself while sessions it started are working on the same
 files. A session's report is a claim, not proof: the coordinator reads the diff and the checks before merging.
 
+After each merge the coordinator brings up to date only the branches `wait-and-merge` names (they change a file the
+merge changed) and any that conflict; it asks a story's session to do it while that session is still running. The
+other open pull requests merge as they are, without rerunning their checks.
+
 ## Tools
 
 - **Claude Code (desktop)**: start a session per story with its own worktree, or a subagent for a piece whose result you
