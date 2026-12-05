@@ -1,7 +1,7 @@
 # Install or update the parallel-delivery skill in a project.
 #   .\install.ps1 [-Target <path to the project>]        (default: the current folder)
-# Copies the skill to .agents/skills/ (Codex and tools that read the shared skills folder) and .claude/skills/
-# (Claude Code), adds a section to AGENTS.md, and creates delivery.yml from the example if it is missing.
+# Copies the skills parallel-delivery and log-defect to .agents/skills/ (Codex and tools that read the shared skills
+# folder) and .claude/skills/ (Claude Code), adds a section to AGENTS.md, and creates delivery.yml if it is missing.
 # Running it again updates the skill; delivery.yml and the rest of AGENTS.md are never overwritten.
 param([string]$Target = '.', [switch]$Help)
 $ErrorActionPreference = 'Stop'
@@ -15,16 +15,21 @@ if (-not (Test-Path -PathType Container $Target)) {
 $target = (Resolve-Path $Target).Path
 $src = Join-Path $here 'skill/parallel-delivery'
 $version = (Get-Content (Join-Path $here 'VERSION') -Raw).Trim()
-if (-not (Test-Path (Join-Path $src 'SKILL.md'))) { throw "The skill is missing from $src." }
+foreach ($name in 'parallel-delivery', 'log-defect') {
+  if (-not (Test-Path (Join-Path $here "skill/$name/SKILL.md"))) { throw "The skill is missing from $(Join-Path $here "skill/$name")." }
+}
 git -C $target rev-parse --show-toplevel *> $null
 if ($LASTEXITCODE -ne 0) { throw "$target is not a git repository." }
 
-foreach ($dest in @((Join-Path $target '.agents/skills/parallel-delivery'), (Join-Path $target '.claude/skills/parallel-delivery'))) {
-  if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-  New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-  Copy-Item -Recurse $src $dest
-  Set-Content -NoNewline -Path (Join-Path $dest 'VERSION') -Value "$version`n"
-  "Installed $dest ($version)"
+foreach ($name in 'parallel-delivery', 'log-defect') {
+  foreach ($root in '.agents/skills', '.claude/skills') {
+    $dest = Join-Path $target "$root/$name"
+    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+    New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+    Copy-Item -Recurse (Join-Path $here "skill/$name") $dest
+    Set-Content -NoNewline -Path (Join-Path $dest 'VERSION') -Value "$version`n"
+    "Installed $dest ($version)"
+  }
 }
 
 $settings = Join-Path $target 'delivery.yml'
@@ -41,7 +46,8 @@ This project runs its work with the parallel-delivery skill ($version): stories 
 their own branches, reviewed, merged only when their checks pass, deployed to the test server, and reported plainly.
 Read ``.agents/skills/parallel-delivery/SKILL.md`` before planning work, starting or splitting stories, reviewing or
 merging a pull request, redeploying the test server, or answering what is done and what is left. The project's
-settings for it are in ``delivery.yml``. The rules in this file come first.
+settings for it are in ``delivery.yml``. A tester's request to log a problem found while testing follows
+``.agents/skills/log-defect/SKILL.md``: the problem becomes an issue, never a fix. The rules in this file come first.
 <!-- parallel-delivery:end -->
 "@ -replace "`r`n", "`n"
 

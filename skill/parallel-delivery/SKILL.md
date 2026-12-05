@@ -58,6 +58,10 @@ Do the stage the request needs; a request like "build these stories" runs 2 to 6
    and the repository (`scripts/status`), not from memory. Messages for testers and task lists for teammates use
    `templates/tester-message.md` and `templates/teammate-tasks.md`. Read `references/reporting.md` when writing any of
    them.
+8. **Defects.** Testers log problems through their own agent with the `log-defect` skill, into the project's defect
+   form (`defect_form` in `delivery.yml`, from `templates/defect-form.yml`). Before a status report and before planning,
+   read the new defects; each real one becomes a story or joins one. Read `references/reporting.md`, "Defects from
+   testers", when setting this up or triaging.
 
 ## When the agent can start other sessions
 

@@ -15,6 +15,7 @@ It is instructions, templates and two small scripts. No service, no account, not
 | `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks |
 | `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
 | `skill/parallel-delivery/scripts/` | `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
+| `skill/log-defect/` | A second skill, for testers: their Claude Code or Codex logs a problem as a GitHub issue in the project's defect form. `install-tester` installs it on a tester's own computer, no clone needed |
 | `install.sh`, `install.ps1` | Install or update the skill in a project |
 | `monitor/` | The agent monitor: a read-only local dashboard of every Claude Code and Codex session on the machine |
 | `install-monitor.sh`, `install-monitor.ps1` | Install or update the monitor once per machine, in `~/.agent-monitor` |
@@ -33,8 +34,8 @@ From a clone of this repository:
 
 The installer:
 
-1. copies the skill to `.agents/skills/parallel-delivery/` (Codex and tools that read the shared skills folder) and
-   `.claude/skills/parallel-delivery/` (Claude Code);
+1. copies the skills `parallel-delivery` and `log-defect` to `.agents/skills/` (Codex and tools that read the shared
+   skills folder) and `.claude/skills/` (Claude Code);
 2. adds a short "Parallel delivery" section to `AGENTS.md`, between markers, so every agent that reads `AGENTS.md`
    finds the skill;
 3. creates `delivery.yml` from the example if the project has none;
@@ -43,6 +44,12 @@ The installer:
 Then fill in `delivery.yml` and commit the five paths. Run the installer again to update: it replaces the two skill
 folders and the `AGENTS.md` section, and never touches `delivery.yml` or the rest of `AGENTS.md`. Do not edit the
 installed skill folders in a project; change this repository and reinstall.
+
+## Testers: log defects through their own agent
+
+A tester needs no clone, no server access and no code: the GitHub CLI signed in, and the `log-defect` skill installed
+once from the project's copy. The commands, and how a project sets up its defect form, are in
+`skill/parallel-delivery/references/reporting.md`, "Defects from testers".
 
 ## Install the agent monitor (once per machine)
 

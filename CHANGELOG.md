@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 (5 December 2026)
+
+- A second skill, `log-defect`, for testers: they describe a problem to their own Claude Code or Codex, which reads
+  the project's defect form from GitHub, asks for what is missing, keeps real data out, checks for an open duplicate,
+  shows the draft and files the issue on their yes. It never fixes anything.
+- `install-tester.ps1` and `install-tester.sh` install it on a tester's own computer from the project's copy, for
+  Claude Code and Codex, with no clone; the project installers now install `log-defect` beside `parallel-delivery`.
+- `templates/defect-form.yml`, the `defect_form` and `defect_guide` settings, stage 8 "Defects" in `SKILL.md`, and
+  "Defects from testers" in `references/reporting.md` (set-up and triage). The tester message points to it.
+
 ## 0.2.0 (5 December 2026)
 
 - The agent monitor joins the repository (`monitor/`): a read-only local dashboard of every Claude Code and Codex

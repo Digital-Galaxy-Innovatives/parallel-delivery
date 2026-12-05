@@ -1,0 +1,99 @@
+# Defect form for testers. Copy to .github/ISSUE_TEMPLATE/defect.yml (the path in delivery.yml, defect_form), then
+# change the roles, the places and the examples to the project's. The log-defect skill reads this file from GitHub and
+# writes an issue with the same headings, in the same order, so a defect looks the same whoever files it.
+# Create each label in `labels` on GitHub first.
+name: Defect
+description: Something does not work as the test script says it should.
+title: "Defect: "
+labels: ["bug", "defect"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One problem per issue. Describe it in words. Never paste real client or personal data (names, identity numbers, phone numbers, addresses, bank details), a screenshot that shows it, a password or a sign-in link.
+  - type: dropdown
+    id: role
+    attributes:
+      label: Role
+      description: The role you were signed in as.
+      options:
+        - <Role one>
+        - <Role two>
+    validations:
+      required: true
+  - type: input
+    id: script-step
+    attributes:
+      label: Test script step
+      description: The page and step of the test script, or the screen if it is not in the script.
+      placeholder: docs/testing/coordinator.md, step 7
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Browser on a computer
+        - Browser on a phone
+        - App installed on a phone
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Browser or phone
+      placeholder: Chrome on Windows, or a phone model and its Android or iOS version
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered, from signing in. Use the test data of the script.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Quote any message on the screen word for word.
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: How bad
+      options:
+        - Blocks testing (I cannot go on)
+        - Wrong result or wrong data
+        - Looks wrong or confusing
+    validations:
+      required: true
+  - type: textarea
+    id: when
+    attributes:
+      label: When and what was selected
+      description: Date and time, and what you had chosen on the screen.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything else. A screenshot only if it shows test data alone.
+    validations:
+      required: false
+  - type: checkboxes
+    id: data-check
+    attributes:
+      label: Data check
+      options:
+        - label: This issue and its attachments contain no real client or personal data, and no password.
+          required: true

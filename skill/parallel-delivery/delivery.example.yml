@@ -50,3 +50,7 @@ deploy_command: ssh test-server 'cd /srv/my-project && scripts/deploy.sh'   # mu
 health_url: https://test.example.com/api/health
 do_not_touch: other applications on the same server
 tester_logins: given one to one by the product owner; never in a group or an issue
+
+# Defects found by testers: the log-defect skill files them as issues through this form (templates/defect-form.yml)
+defect_form: .github/ISSUE_TEMPLATE/defect.yml
+defect_guide:                       # optional: a page of the project's own rules for logging a defect
