@@ -8,6 +8,10 @@ $ErrorActionPreference = 'Stop'
 if ($Help) { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 4 | ForEach-Object { $_ -replace '^# ?', '' }; exit 0 }
 
 $here = $PSScriptRoot
+if (-not (Test-Path -PathType Container $Target)) {
+  [Console]::Error.WriteLine("No folder at '$Target'. Give the folder of your project (a git repository), for example: .\install.ps1 -Target C:\Users\you\Git\my-project")
+  exit 1
+}
 $target = (Resolve-Path $Target).Path
 $src = Join-Path $here 'skill/parallel-delivery'
 $version = (Get-Content (Join-Path $here 'VERSION') -Raw).Trim()

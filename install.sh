@@ -8,6 +8,7 @@ set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
 here=$(cd "$(dirname "$0")" && pwd)
+[ -d "${1:-.}" ] || { echo "No folder at '${1:-.}'. Give the folder of your project (a git repository), for example: ./install.sh ~/git/my-project" >&2; exit 1; }
 target=$(cd "${1:-.}" && pwd)
 src="$here/skill/parallel-delivery"
 version=$(cat "$here/VERSION")

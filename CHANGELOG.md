@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 (5 December 2026)
+
+- The installers say plainly when the project folder does not exist, with an example, instead of a raw error.
+
 ## 0.1.2 (5 December 2026)
 
 From the first end-to-end test, a Codex review of the install in DataAccurly Field:
