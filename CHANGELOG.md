@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0 (5 December 2026)
+
+Choosing the agent and model for each job, for any agent tool (Claude Code, Codex, Gemini CLI, OpenCode, Cursor and
+others), instead of one model for everything:
+
+- New `references/choosing-models.md`: the coordinator chooses the agent tool, model and effort for every build,
+  review and check, from what the tools offer today, and names them in the brief with a reason. Small checks get the
+  everyday model at low effort; the most capable model is kept for hard reviews (security, permissions, migrations,
+  `owner_reviews` areas). The skill names no model.
+- When a model is refused, check that the tool is up to date first (with the user's yes to update); when a tool is out
+  of credits or quota, the step moves to another tool or a fresh session and the pull request says so.
+- `SKILL.md`, `references/parallel-sessions.md` ("Tools") and `references/review.md` point to it. "Tools" now covers
+  agent tools other than Claude Code and Codex.
+
 ## 0.4.0 (5 December 2026)
 
 Merging without bringing every branch up to date after each merge, which made every open pull request run its checks

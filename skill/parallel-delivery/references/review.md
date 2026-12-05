@@ -6,6 +6,9 @@ Someone who did not write the change: a fresh agent session or a person. Give th
 project rules; do not give it the builder's explanation or your own conclusion, so its reading is its own. Stories in
 the product owner's areas (`owner_reviews` in `delivery.yml`) also go to the product owner.
 
+The coordinator chooses the reviewer's tool, model and effort to fit the change (`references/choosing-models.md`): a
+small check does not need the most capable model; security, permissions and migrations do.
+
 ## What to look for, in order
 
 1. **Does it do the story?** Each "done when" line is met and tested. Nothing outside the story's limits changed.
