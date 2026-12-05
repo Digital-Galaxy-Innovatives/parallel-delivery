@@ -46,7 +46,7 @@ data_rules: No real client data in the repository, tests, fixtures, logs, issues
 
 # Test server (leave the values empty if there is none yet)
 test_server_url: https://test.example.com
-deploy_command: ssh test-server 'cd /srv/my-project && scripts/deploy.sh'
+deploy_command: ssh test-server 'cd /srv/my-project && scripts/deploy.sh'   # must exit non-zero when the deploy fails: no | tail at the end
 health_url: https://test.example.com/api/health
 do_not_touch: other applications on the same server
 tester_logins: given one to one by the product owner; never in a group or an issue

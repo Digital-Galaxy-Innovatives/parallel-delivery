@@ -6,8 +6,8 @@
 
 1. refuses a pull request whose base is not the working branch;
 2. waits for every check, and stops if one fails or none ran;
-3. stops if GitHub says the branch conflicts or is behind in a way it cannot merge;
-4. squash-merges and deletes the branch;
+3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts;
+4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch;
 5. with `--deploy`, runs the deploy command and checks the health address.
 
 Merge only after review. After a merge, pull the working branch in the main checkout. If a merge adds a migration,
