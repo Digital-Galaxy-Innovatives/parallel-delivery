@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 (7 December 2026)
+
+- The agent monitor shows background commands: Bash and PowerShell commands run with `run_in_background`, and Monitor
+  watches. Each session's or subagent's card says how many are running (and how many failed) and lists up to three
+  running ones with their age and last output line. Its detail lists them all with status, exit code and duration.
+  The card's own status is unchanged by them, so a dev server left running does not keep a session "running".
+- A command ends with its `<task-notification>`, or with the `[exited with code N]` / `[killed]` line at the end of
+  its output file. A subagent's notifications arrive in its parent's transcript and are routed back to the subagent.
+  A background test, lint or build run now reports its real result, read from its output file.
+- Fixed: a background task's notification was counted as a new prompt (shown as "Prompt: <task-notification>…"),
+  and starting a background test run recorded a bogus "test no errors reported" result.
+- `references/monitoring.md`: the snapshot's `background` field.
+
 ## 0.6.0 (7 December 2026)
 
 - The agent monitor shows Claude subagents. Each one (Agent tool, background or not, and workflow agents) gets its own

@@ -24,13 +24,16 @@ node ~/.agent-monitor/src/index.js --once     # JSON: { sessions: [...], meta }
 ```
 
 Read only these fields of each session: `agent`, `status`, `statusReason`, `blocked`, `project`, `worktree`, `branch`,
-`lastActivityAt`, `lastTest`, `blockers`, and for a subagent `parentKey` and `subagent` (its parent session's `key`;
-`null` for a session). Then:
+`lastActivityAt`, `lastTest`, `blockers`, `background` (`running` and `failed` counts of its background commands, and
+`items`: `description`, `status`, `exitCode`, `lastLine`), and for a subagent `parentKey` and `subagent` (its parent
+session's `key`; `null` for a session). Then:
 
 - **waiting**: tell the user which session waits and on what (`statusReason`); do not answer for them.
 - **stalled**, **failed**, **interrupted**: say so in the report; do not merge that branch until its session or a
   person has looked at it.
 - **completed**: check its pull request and the checks yourself; a finished session is a claim, not proof.
+- A background command with `status` **failed**: name it and its exit code in the report. One still **running** in an
+  idle session is usually a server or a watch: not a reason to wait for that session.
 
 If `~/.agent-monitor` is not there, say the monitor is not installed and carry on from the board and `scripts/status`.
 
