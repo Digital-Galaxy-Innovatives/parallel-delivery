@@ -68,9 +68,16 @@ case "$line" in BAD\ *|BAD) ;; *) die "Could not read the checks of #$pr: not me
 bad=${line#BAD}; bad=${bad# }
 [ -z "$bad" ] || die "Not merging #$pr: $bad"
 
-now=$(gh pr view "$pr" --json headRefOid,mergeable,mergeStateStatus --jq '"\(.headRefOid) \(.mergeable) \(.mergeStateStatus)"') ||
-  die "Could not read #$pr."
-read -r now_head mergeable merge_state <<<"$now"
+# Just after another merge GitHub answers UNKNOWN for a while, until it has worked out whether this branch conflicts or
+# is behind. Wait up to 15 seconds for its answer; after that the merge goes ahead and GitHub's own refusal decides.
+for try in 1 2 3 4 5 6; do
+  now=$(gh pr view "$pr" --json headRefOid,mergeable,mergeStateStatus --jq '"\(.headRefOid) \(.mergeable) \(.mergeStateStatus)"') ||
+    die "Could not read #$pr."
+  read -r now_head mergeable merge_state <<<"$now"
+  [ "$mergeable" = "UNKNOWN" ] && [ "$try" -lt 6 ] || break
+  [ "$try" -gt 1 ] || echo "GitHub is still working out whether #$pr conflicts with $working: waiting."
+  sleep 3
+done
 [ "$now_head" = "$head" ] || die "A new commit was pushed to #$pr while waiting: run this again for it."
 [ "$mergeable" != "CONFLICTING" ] || die "#$pr conflicts with $working: bring the branch up to date first, then run this again."
 

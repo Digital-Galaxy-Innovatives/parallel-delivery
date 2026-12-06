@@ -6,7 +6,8 @@
 
 1. refuses a pull request whose base is not the working branch;
 2. waits for every check, and stops if one fails or none ran;
-3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts;
+3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts. Just after another merge,
+   GitHub takes a few seconds to work that out: the script waits up to 15 seconds for its answer;
 4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch. A branch that
    is only behind merges as it is; if GitHub refuses it because the repository requires branches to be up to date,
    the script says so (see below);
@@ -47,7 +48,8 @@ which, says why, and the pull request goes through review and `wait-and-merge` l
 If the working branch's protection has "Require branches to be up to date before merging" turned on, GitHub refuses
 every pull request that is behind, which brings back the rerun after every merge. `wait-and-merge` stops and says so.
 Turning that setting off for the working branch is the user's choice; an agent explains the trade-off and never
-changes it.
+changes it. GitHub's own refusal suggests `--admin` to merge anyway: an agent never uses it, nor any other way around
+the working branch's protection.
 
 ## Deploy to the test server
 

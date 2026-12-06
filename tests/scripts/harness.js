@@ -92,13 +92,20 @@ function fakeGh(outside, rules) {
   fs.writeFileSync(path.join(outside, 'gh-rules.json'),
     JSON.stringify(rules.map((r) => ({ source: r.match.source, flags: r.match.flags, out: r.out ?? '', code: r.code ?? 0 }))));
   const js = path.join(bin, 'gh.js');
+  // A rule's out may be a list: successive calls get its answers in turn, and the last one repeats.
   fs.writeFileSync(js, `const fs = require('fs'); const o = ${JSON.stringify(posix(outside))};
 const line = process.argv.slice(2).join(' ');
 fs.appendFileSync(o + '/gh-log', line + '\\n');
 const rules = JSON.parse(fs.readFileSync(o + '/gh-rules.json', 'utf8'));
-const rule = rules.find((r) => new RegExp(r.source, r.flags).test(line));
-if (!rule) { process.stderr.write('fake gh: no rule for: ' + line + '\\n'); process.exit(1); }
-if (rule.out) process.stdout.write(rule.out.endsWith('\\n') ? rule.out : rule.out + '\\n');
+const i = rules.findIndex((r) => new RegExp(r.source, r.flags).test(line));
+if (i < 0) { process.stderr.write('fake gh: no rule for: ' + line + '\\n'); process.exit(1); }
+const rule = rules[i];
+let out = rule.out;
+if (Array.isArray(out)) {
+  const f = o + '/gh-calls-' + i; const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0;
+  fs.writeFileSync(f, String(n + 1)); out = out[Math.min(n, out.length - 1)];
+}
+if (out) process.stdout.write(out.endsWith('\\n') ? out : out + '\\n');
 process.exit(rule.code);
 `);
   fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nexec node "${posix(js)}" "$@"\n`, { mode: 0o755 });
@@ -137,9 +144,12 @@ function rulesFor(kind, s) {
     { match: new RegExp(`^pr checks ${pr} .*COUNT`), out: 'COUNT 1' },
     { match: new RegExp(`^pr checks ${pr} .*BAD`), out: bad },
     { match: new RegExp(`^pr checks ${pr} --watch`), code: sc.checks === 'green' ? 0 : 1 },
+    // mergeable and mergeState may be lists, one entry per read, as GitHub answers UNKNOWN until it has worked it out.
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable,mergeStateStatus`),
-      out: sh ? `${sc.head} ${sc.mergeable} ${sc.mergeState}`
-        : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable, mergeStateStatus: sc.mergeState }) },
+      out: [].concat(sc.mergeable).map((m, i) => {
+        const st = [].concat(sc.mergeState); const ms = st[Math.min(i, st.length - 1)];
+        return sh ? `${sc.head} ${m} ${ms}` : JSON.stringify({ headRefOid: sc.head, mergeable: m, mergeStateStatus: ms });
+      }) },
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable`),
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
