@@ -75,6 +75,33 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(r.stderr.includes('#7 conflicts with dev: bring the branch up to date first, then run this again.'), r.all);
     });
 
+    // Just after another merge GitHub answers UNKNOWN until it has worked out whether the branch conflicts: wait for it.
+    const reads = (p) => (p.read('gh-log').match(/^pr view 7 --json headRefOid,mergeable,mergeStateStatus/gm) || []).length;
+
+    scenario('unknown_then_conflict_refused', { mergeable: ['UNKNOWN', 'CONFLICTING'] }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stdout.includes('GitHub is still working out whether #7 conflicts with dev: waiting.'), r.all);
+      assert.ok(r.stderr.includes('#7 conflicts with dev: bring the branch up to date first, then run this again.'), r.all);
+      assert.equal(reads(p), 2);
+      assert.ok(!merged(p));
+    });
+
+    scenario('unknown_then_behind_is_explained',
+      { mergeable: ['UNKNOWN', 'MERGEABLE'], mergeState: ['UNKNOWN', 'BEHIND'], mergeFails: true }, (p) => {
+        const r = p.run('7');
+        assert.equal(r.code, 1, r.all);
+        assert.ok(r.stderr.includes('GitHub refused #7: it is behind dev'), r.all);
+      });
+
+    // It does not wait forever: GitHub's own answer to the merge decides then.
+    scenario('still_unknown_tries_the_merge', { mergeable: 'UNKNOWN' }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.equal(reads(p), 6);
+      assert.ok(merged(p));
+    });
+
     scenario('overlap_lists_only_sharing_prs', {
       files: ['README.md', 'src/a.js'],
       open: [{ number: 8, files: ['src/a.js'] }, { number: 9, files: ['src/b.js'] }],

@@ -6,6 +6,19 @@
 - New `CONTRIBUTING.md`: one change per issue, branch and worktree; the areas that can be built in parallel; the
   shared files to claim; changes add to "Unreleased" here and leave `VERSION` to the release.
 
+## 0.5.1 (6 December 2026)
+
+- `wait-and-merge` was run against real GitHub for the first time, on a scratch repository, both versions: merge and
+  deploy, the overlap list, a branch that is only behind merging as it is, a red check, the release branch, a conflict,
+  the working branch red after a merge (exit 3), an uncommitted change (exit 4), and the "Require branches to be up to
+  date" rule refusing a branch that is behind, with the explanation, then merging it once brought up to date. All
+  behaved as designed.
+- Fixed: just after another merge, GitHub answers "UNKNOWN" for a few seconds before it knows whether a branch
+  conflicts, and `wait-and-merge` went straight to the merge, so a conflict showed GitHub's refusal and "The merge
+  failed" instead of the script's own message. It now waits up to 15 seconds for GitHub's answer.
+- `references/merge-and-deploy.md`: an agent never uses `--admin`, which GitHub's refusal suggests, to merge past the
+  working branch's protection.
+
 ## 0.5.0 (5 December 2026)
 
 Choosing the agent and model for each job, for any agent tool (Claude Code, Codex, Gemini CLI, OpenCode, Cursor and

@@ -65,7 +65,14 @@ $line = Get-Checks '"BAD " + ([.[] | select(.bucket != "pass" and .bucket != "sk
 if ($line -notmatch '^BAD ?(.*)$') { Stop-With "Could not read the checks of #${Pr}: not merging." }
 if ($Matches[1]) { Stop-With "Not merging #${Pr}: $($Matches[1])" }
 
-$now = Invoke-Gh pr view $Pr --json 'headRefOid,mergeable,mergeStateStatus' | ConvertFrom-Json
+# Just after another merge GitHub answers UNKNOWN for a while, until it has worked out whether this branch conflicts or
+# is behind. Wait up to 15 seconds for its answer; after that the merge goes ahead and GitHub's own refusal decides.
+foreach ($try in 1..6) {
+  $now = Invoke-Gh pr view $Pr --json 'headRefOid,mergeable,mergeStateStatus' | ConvertFrom-Json
+  if ($now.mergeable -ne 'UNKNOWN' -or $try -eq 6) { break }
+  if ($try -eq 1) { "GitHub is still working out whether #$Pr conflicts with ${working}: waiting." }
+  Start-Sleep -Seconds 3
+}
 if ($now.headRefOid -ne $head) { Stop-With "A new commit was pushed to #$Pr while waiting: run this again for it." }
 if ($now.mergeable -eq 'CONFLICTING') { Stop-With "#$Pr conflicts with ${working}: bring the branch up to date first, then run this again." }
 
