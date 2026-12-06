@@ -13,6 +13,7 @@ node ~/.agent-monitor/src/index.js        # then open http://127.0.0.1:4317
 
 Leave it open while stories run. A card that says **waiting** needs an answer or an approval; **stalled** has been
 silent with a turn open; **failed** or **interrupted** needs a look before anything is merged from that branch.
+Subagents a session started (builders, reviewers, workflow agents) have their own cards, right after that session's.
 
 ## For the coordinating agent
 
@@ -23,7 +24,8 @@ node ~/.agent-monitor/src/index.js --once     # JSON: { sessions: [...], meta }
 ```
 
 Read only these fields of each session: `agent`, `status`, `statusReason`, `blocked`, `project`, `worktree`, `branch`,
-`lastActivityAt`, `lastTest`, `blockers`. Then:
+`lastActivityAt`, `lastTest`, `blockers`, and for a subagent `parentKey` and `subagent` (its parent session's `key`;
+`null` for a session). Then:
 
 - **waiting**: tell the user which session waits and on what (`statusReason`); do not answer for them.
 - **stalled**, **failed**, **interrupted**: say so in the report; do not merge that branch until its session or a

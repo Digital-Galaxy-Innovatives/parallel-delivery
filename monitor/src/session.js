@@ -34,6 +34,8 @@ class SessionState {
     this.permissionMode = null;
     this.headless = false;
     this.file = null;
+    this.subagent = null; // {parentId, agentId, workflow, type, background, finished, depth} for a Claude subagent
+    this.parentKey = null;
     // timing
     this.startedAt = null;
     this.lastActivityAt = null;
@@ -226,19 +228,26 @@ function deriveStatus(s, now, cfg) {
   }
   if (hint) return { status: 'waiting', reason: hint };
 
+  // Stopping a subagent is routine for the session that started it, not a failure that needs you.
+  if (s.subagent && s.turnEnd === 'aborted' && !s.turnOpen) return { status: 'ended', reason: 'Stopped before it finished' };
+
   const unknownButQuiet = s.alive == null && age > 5 * 60000;
   const dead = s.alive === false || unknownButQuiet;
   if (dead) {
     if (s.turnEnd === 'completed') return { status: 'completed', reason: 'Finished its last turn' };
     if (s.turnEnd === 'failed') return { status: 'failed', reason: 'Last turn ended with an error' };
     if (s.turnEnd === 'aborted') return { status: 'failed', reason: 'Last turn was aborted' };
+    if (s.turnOpen && s.alive === false && s.subagent) {
+      return { status: 'interrupted', reason: s.subagent.finished ? 'Subagent stopped before handing back a result' : 'Its parent session exited while it was working' };
+    }
     if (s.turnOpen && s.alive === false) return { status: 'interrupted', reason: 'Process exited in the middle of a turn' };
     return { status: 'ended', reason: s.alive === false ? 'Process is no longer running' : 'No recent activity' };
   }
 
   const busy = s.turnOpen || s.registryStatus === 'busy';
-  if (s.headless && !busy && s.turnEnd) {
-    return s.turnEnd === 'completed' ? { status: 'completed', reason: 'Headless run finished' } : { status: 'failed', reason: 'Headless run ended with an error' };
+  if ((s.headless || s.subagent) && !busy && s.turnEnd) {
+    const what = s.subagent ? 'Subagent' : 'Headless run';
+    return s.turnEnd === 'completed' ? { status: 'completed', reason: `${what} finished` } : { status: 'failed', reason: `${what} ended with an error` };
   }
   if (busy) {
     if (age > cfg.stallMs) return { status: 'stalled', reason: `No transcript activity for ${Math.round(age / 60000)} min while marked busy` };
@@ -277,6 +286,8 @@ function toSummary(s, ctx) {
     alive: s.alive,
     kind: s.kind,
     headless: s.headless,
+    parentKey: s.parentKey,
+    subagent: s.subagent ? { ...s.subagent } : null,
     entrypoint: s.entrypoint,
     permissionMode: s.permissionMode,
     model: s.model,
