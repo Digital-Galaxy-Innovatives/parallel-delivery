@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `dev` is now the working branch: changes merge there by pull request, and `main` takes releases only.
+- New `CONTRIBUTING.md`: one change per issue, branch and worktree; the areas that can be built in parallel; the
+  shared files to claim; changes add to "Unreleased" here and leave `VERSION` to the release.
+
 ## 0.5.0 (5 December 2026)
 
 Choosing the agent and model for each job, for any agent tool (Claude Code, Codex, Gemini CLI, OpenCode, Cursor and
