@@ -14,6 +14,7 @@ Usage: node src/index.js [options]
   --history-hours <n>   track sessions active within this window (default 24)
   --stall-minutes <n>   "stalled" threshold for an open turn (default 10)
   --no-claude | --no-codex
+  --no-subagents        do not track Claude subagents (env AMD_NO_SUBAGENTS=1)
   --config <file>       JSON config (also ./agent-monitor.config.json)
   --once                print a JSON snapshot and exit
 `;

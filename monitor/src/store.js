@@ -119,8 +119,20 @@ class Store extends EventEmitter {
     if (rec.adapter.refreshIdentity) rec.adapter.refreshIdentity(fresh, rec.desc, this.procs);
   }
 
+  /**
+   * A subagent's worktree is often removed once it is done; its folder name would then pose as a
+   * project of its own. It belongs to its parent's project, so borrow that when its own folder is gone.
+   */
+  _gitFor(s) {
+    const git = this.git.get(s.cwd);
+    if (!s.parentKey || git.repoRoot) return git;
+    const parent = this.sessions.get(s.parentKey);
+    const pg = parent ? this.git.get(parent.state.cwd) : null;
+    return pg && pg.repoRoot ? { ...git, repoRoot: pg.repoRoot, repoName: pg.repoName } : git;
+  }
+
   _publish(key, rec, now) {
-    const git = this.git.get(rec.state.cwd);
+    const git = this._gitFor(rec.state);
     const summary = toSummary(rec.state, { now, cfg: this.cfg, git });
     const json = JSON.stringify(summary);
     if (json === rec.lastJson) return;
@@ -138,7 +150,7 @@ class Store extends EventEmitter {
     const rec = this.sessions.get(key);
     if (!rec) return null;
     const now = this.now();
-    return toDetail(rec.state, { now, cfg: this.cfg, git: this.git.get(rec.state.cwd) });
+    return toDetail(rec.state, { now, cfg: this.cfg, git: this._gitFor(rec.state) });
   }
 
   meta() {

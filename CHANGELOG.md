@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 (7 December 2026)
+
+- The agent monitor shows Claude subagents. Each one (Agent tool, background or not, and workflow agents) gets its own
+  card right after the session that started it, with its own status, branch, plan, tests and final message. It is named
+  after the description it was started with. The parent's card says how many of its subagents are running. Before,
+  builders started as background subagents did not appear at all.
+- A subagent's status comes from its own transcript and the `.meta.json` beside it: finished when the meta file says
+  so or it hands its result back, otherwise alive while its parent's process is. A stopped subagent reads as **ended**,
+  not **failed**. Its PID is its parent's.
+- **Show / Hide subagents** in the toolbar; `--no-subagents` (or `AMD_NO_SUBAGENTS=1`) stops tracking them.
+- `references/monitoring.md`: the snapshot's `parentKey` and `subagent` fields.
+
 ## 0.5.1 (6 December 2026)
 
 - `wait-and-merge` was run against real GitHub for the first time, on a scratch repository, both versions: merge and

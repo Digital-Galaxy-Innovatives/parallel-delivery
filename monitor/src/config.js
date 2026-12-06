@@ -15,6 +15,7 @@ const DEFAULTS = {
   codexHome: path.join(os.homedir(), '.codex'),
   enableClaude: true,
   enableCodex: true,
+  claudeSubagents: true, // also track Claude subagents (each shown under the session that started it)
   historyHours: 24, // sessions untouched for longer than this are not tracked
   pollMs: 1000, // tail active sessions this often
   idlePollMs: 10000, // tail ended/dormant sessions this often
@@ -69,12 +70,14 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
   if (env.AMD_ALLOW_REMOTE != null) cfg.allowRemote = bool(env.AMD_ALLOW_REMOTE);
   if (env.AMD_DISABLE_CODEX != null) cfg.enableCodex = !bool(env.AMD_DISABLE_CODEX);
   if (env.AMD_DISABLE_CLAUDE != null) cfg.enableClaude = !bool(env.AMD_DISABLE_CLAUDE);
+  if (env.AMD_NO_SUBAGENTS != null) cfg.claudeSubagents = !bool(env.AMD_NO_SUBAGENTS);
 
   for (const k of ['host', 'claudeHome', 'codexHome']) if (flags[k] !== undefined) cfg[k] = String(flags[k]);
   for (const k of ['port', 'historyHours', 'pollMs', 'stallMinutes']) if (flags[k] !== undefined) cfg[k] = Number(flags[k]);
   if (flags.allowRemote) cfg.allowRemote = true;
   if (flags.noCodex) cfg.enableCodex = false;
   if (flags.noClaude) cfg.enableClaude = false;
+  if (flags.noSubagents) cfg.claudeSubagents = false;
   cfg.once = !!flags.once;
   cfg.help = !!(flags.help || flags.h);
 

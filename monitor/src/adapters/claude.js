@@ -9,8 +9,11 @@ const { clip, parseTs, shortPath, filetimeToMs } = require('../util');
  * Claude Code adapter.
  *   registry:    <claudeHome>/sessions/<pid>.json          (pid, sessionId, cwd, name, status, procStart…)
  *   transcript:  <claudeHome>/projects/<slug>/<sessionId>.jsonl
+ *   subagents:   <claudeHome>/projects/<slug>/<sessionId>/subagents/agent-<agentId>.jsonl (+ .meta.json),
+ *                and …/subagents/workflows/<runId>/agent-<agentId>.jsonl for workflow agents
  * Reads only. Sessions without a registry entry (e.g. headless runs) are still found through their
- * transcript's modification time.
+ * transcript's modification time. A subagent has no process or registry entry of its own: it runs
+ * inside its parent session's process, and its .meta.json says when it has finished.
  */
 
 // Bulky bookkeeping records that carry no monitoring signal; skipped before JSON.parse.
@@ -64,6 +67,8 @@ function summarizeTool(name, input, cwd) {
       return 'Presenting plan for approval';
     case 'Skill':
       return `Skill ${i.skill || ''}`;
+    case 'SubagentHandback':
+      return 'Handing the result back';
     default:
       return name.startsWith('mcp__') ? `${name.replace(/^mcp__/, '').replace(/__/g, '.')}` : name;
   }
@@ -89,12 +94,15 @@ function applyRecord(s, rec) {
   }
   if (t === 'queue-operation') return;
 
-  if (rec.cwd && !rec.isSidechain) s.cwd = rec.cwd;
+  // In a subagent's own transcript every record is a sidechain record; in the parent's transcript they
+  // are subagent chatter that must not overwrite the main session's state.
+  const foreign = rec.isSidechain && !s.subagent;
+  if (rec.cwd && !foreign) s.cwd = rec.cwd;
   if (rec.gitBranch && rec.gitBranch !== 'HEAD') s.logBranch = rec.gitBranch;
   if (rec.version) s.version = rec.version;
   if (rec.entrypoint) s.entrypoint = rec.entrypoint;
   if (rec.permissionMode) s.permissionMode = rec.permissionMode;
-  if (rec.isSidechain) return; // subagent chatter must not overwrite the main session's state
+  if (foreign) return;
 
   if (t === 'user' || t === 'assistant' || t === 'system' || t === 'attachment') s.touch(ts);
 
@@ -164,6 +172,7 @@ function applyAssistant(s, rec, ts) {
   }
   const blocks = Array.isArray(msg.content) ? msg.content : [];
   let sawTool = false;
+  let handback = null;
   for (const b of blocks) {
     if (!b) continue;
     if (b.type === 'thinking') {
@@ -178,6 +187,7 @@ function applyAssistant(s, rec, ts) {
       s.turnOpen = true;
       const name = b.name || 'tool';
       const input = b.input || {};
+      if (name === 'SubagentHandback') handback = typeof input.message === 'string' ? input.message : '';
       if (name === 'TodoWrite') planDone(s, ts, s.plan.fromTodos(input.todos, ts));
       else if (/update_plan$/.test(name)) planDone(s, ts, s.plan.fromUpdatePlan(input, ts));
       const file = input.file_path || input.notebook_path;
@@ -187,7 +197,14 @@ function applyAssistant(s, rec, ts) {
   }
   // Text with no tool call is the end of a turn; stop_reason is not always present in the transcript.
   const textOnly = !sawTool && blocks.some((b) => b && b.type === 'text' && b.text && b.text.trim());
-  if (sawTool || msg.stop_reason === 'tool_use') {
+  if (handback != null) {
+    // A background subagent ends by handing its result back to the session that started it.
+    s.turnOpen = false;
+    s.turnEnd = 'completed';
+    s.finalMessage = clip(handback || s.lastAssistantText || '', 1200) || null;
+    s.endedAt = ts;
+    s.milestone(ts, 'step', 'Handed the result back');
+  } else if (sawTool || msg.stop_reason === 'tool_use') {
     s.turnOpen = true;
     s.turnEnd = null;
   } else if (msg.stop_reason === 'end_turn' || (textOnly && s.pending.size === 0)) {
@@ -210,6 +227,61 @@ function readJson(p) {
   } catch {
     return null;
   }
+}
+
+const metaCache = new Map(); // meta path -> {mtimeMs, json}; a meta file is rewritten when its agent finishes
+
+function readMeta(p) {
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    metaCache.delete(p);
+    return null;
+  }
+  const hit = metaCache.get(p);
+  if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+  const entry = { mtimeMs: st.mtimeMs, json: readJson(p) };
+  metaCache.set(p, entry);
+  return entry;
+}
+
+function listDir(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Subagent transcripts of one parent session, changed since `sinceMs`. Ids are `<parentId>/<agentId>`,
+ * so a subagent's key can never collide with a session's.
+ */
+function indexSubagents(sessionDir, parentId, sinceMs) {
+  const out = [];
+  const root = path.join(sessionDir, 'subagents');
+  const dirs = [{ dir: root, workflow: null }];
+  for (const e of listDir(path.join(root, 'workflows'))) {
+    if (e.isDirectory()) dirs.push({ dir: path.join(root, 'workflows', e.name), workflow: e.name });
+  }
+  for (const { dir, workflow } of dirs) {
+    for (const f of listDir(dir)) {
+      const m = /^agent-([\w-]+)\.jsonl$/.exec(f.name);
+      if (!f.isFile() || !m) continue;
+      const file = path.join(dir, f.name);
+      let st;
+      try {
+        st = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      if (st.mtimeMs < sinceMs) continue;
+      const meta = readMeta(path.join(dir, `agent-${m[1]}.meta.json`));
+      out.push({ id: `${parentId}/${m[1]}`, file, mtimeMs: st.mtimeMs, agentId: m[1], workflow, meta: (meta && meta.json) || {}, metaMtimeMs: meta ? meta.mtimeMs : null });
+    }
+  }
+  return out;
 }
 
 function indexTranscripts(projectsDir, sinceMs, keepIds = new Set()) {
@@ -279,7 +351,15 @@ function discover(cfg, now, procs) {
   }
   const transcripts = indexTranscripts(path.join(cfg.claudeHome, 'projects'), since, keep);
   const found = [];
-  for (const [id, t] of transcripts) found.push({ agent: 'claude', id, file: t.file, mtimeMs: t.mtimeMs, registry: regById.get(id) || null });
+  for (const [id, t] of transcripts) {
+    const registry = regById.get(id) || null;
+    found.push({ agent: 'claude', id, file: t.file, mtimeMs: t.mtimeMs, registry });
+    if (cfg.claudeSubagents === false) continue;
+    // Only subagents of a tracked session are shown: their parent's card is where they came from.
+    for (const a of indexSubagents(t.file.slice(0, -6), id, since)) {
+      found.push({ agent: 'claude', id: a.id, file: a.file, mtimeMs: a.mtimeMs, registry: null, subagent: { parentId: id, agentId: a.agentId, workflow: a.workflow, meta: a.meta, metaMtimeMs: a.metaMtimeMs, mtimeMs: a.mtimeMs, parentRegistry: registry } });
+    }
+  }
   return found;
 }
 
@@ -287,6 +367,12 @@ function create(desc, cfg) {
   const s = new SessionState('claude', desc.id);
   s.file = desc.file;
   s.tailer = new Tailer(desc.file, { initialWindow: cfg.initialWindowMB * 1024 * 1024 });
+  if (desc.subagent) {
+    const { parentId, agentId, workflow } = desc.subagent;
+    s.subagent = { parentId, agentId, workflow, type: null, background: false, finished: false };
+    s.parentKey = `claude:${parentId}`;
+    s.kind = 'subagent';
+  }
   return s;
 }
 
@@ -296,6 +382,7 @@ function create(desc, cfg) {
  * the last known PID and ask the process table whether it is still there.
  */
 function refreshIdentity(s, desc, procs) {
+  if (desc.subagent) return refreshSubagent(s, desc.subagent, procs);
   const r = desc.registry;
   if (r) {
     s.pid = r.pid || null;
@@ -336,6 +423,43 @@ function refreshIdentity(s, desc, procs) {
     s.alive = null; // unknown: inferred from how recently the transcript moved
   }
   s.kind = s.kind || 'unregistered';
+}
+
+/**
+ * A subagent lives inside its parent's process. It is finished once its meta file says so; before
+ * that it is alive exactly as long as the parent process is. The PID shown is the parent's.
+ */
+const RESUME_SLACK_MS = 30000; // the last records of a finished subagent can land a little after its meta file
+
+function refreshSubagent(s, sub, procs) {
+  const meta = sub.meta || {};
+  s.subagent.type = meta.agentType || null;
+  s.subagent.background = meta.requestShape === 'background';
+  // A finished subagent can be resumed (sent a follow-up): its transcript then moves on past its meta file.
+  const resumed = sub.metaMtimeMs != null && sub.mtimeMs != null && sub.mtimeMs - sub.metaMtimeMs > RESUME_SLACK_MS;
+  s.subagent.finished = meta.finished === true && !resumed;
+  s.subagent.depth = meta.spawnDepth || 1;
+  if (meta.description) s.name = clip(meta.description, 120, { oneLine: true });
+  if (meta.worktreePath && !s.cwd) s.cwd = meta.worktreePath;
+  if (meta.model && !s.model) s.model = meta.model;
+  const r = sub.parentRegistry;
+  if (r && r.pid) {
+    s.pid = r.pid;
+    s.procStart = r.procStart ? filetimeToMs(r.procStart) : null;
+    s.pidConfidence = 'parent';
+  }
+  if (s.subagent.finished) {
+    s.alive = false;
+    return;
+  }
+  if (s.pid) {
+    // The parent's registry entry may be gone (it exited): the last PID we saw still answers that.
+    let alive = procs.isAlive(s.pid, s.procStart);
+    if (alive == null) alive = pidProbe(s.pid);
+    s.alive = alive;
+    return;
+  }
+  s.alive = null; // parent never registered (headless): inferred from how recently the transcript moved
 }
 
 function pidProbe(pid) {
