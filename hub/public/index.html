@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Team hub</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <h1>Team hub</h1>
+      <span class="ro" title="This dashboard shows what each developer's monitor shares. It cannot send input to or stop any session.">view-only</span>
+    </div>
+    <div id="conn" class="conn" role="status" aria-live="polite"><span class="dot"></span><span id="conn-text">Connecting…</span></div>
+    <form method="post" action="/logout" class="signout"><button type="submit">Sign out</button></form>
+  </header>
+
+  <section class="controls" aria-label="Filters">
+    <div class="tools">
+      <label class="search"><span class="sr">Search sessions</span><input id="q" type="search" placeholder="Search name, branch, task…" autocomplete="off"></label>
+      <label class="select"><span class="sr">Project</span><select id="project"><option value="">All projects</option></select></label>
+      <label class="select"><span class="sr">Developer</span><select id="developer"><option value="">All developers</option></select></label>
+      <label class="select"><span class="sr">Device</span><select id="device"><option value="">All devices</option></select></label>
+      <label class="select"><span class="sr">Subagents</span><select id="subs"><option value="show">Show subagents</option><option value="hide">Hide subagents</option></select></label>
+    </div>
+  </section>
+
+  <main id="main" tabindex="-1"></main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

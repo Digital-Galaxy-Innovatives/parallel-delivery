@@ -35,7 +35,7 @@ function findDotGit(start) {
 
 function readGitInfo(cwdIn) {
   const cwd = toPath(cwdIn);
-  const empty = { exists: false, branch: null, detached: false, root: null, repoRoot: null, repoName: null, isWorktree: false, worktreeName: null };
+  const empty = { exists: false, branch: null, detached: false, root: null, repoRoot: null, repoName: null, isWorktree: false, worktreeName: null, remote: null };
   if (!cwd) return empty;
   if (!fs.existsSync(cwd)) return { ...empty, repoName: path.basename(cwd) || null };
   const found = findDotGit(cwd);
@@ -62,9 +62,10 @@ function readGitInfo(cwdIn) {
   } else if (head.startsWith('ref:')) branch = head.slice(4).trim();
 
   let repoRoot = found.root;
+  let commonDir = gitDir;
   if (isWorktree) {
     const common = readText(path.join(gitDir, 'commondir'));
-    const commonDir = common ? path.resolve(gitDir, common) : path.resolve(gitDir, '..', '..');
+    commonDir = common ? path.resolve(gitDir, common) : path.resolve(gitDir, '..', '..');
     repoRoot = path.basename(commonDir) === '.git' ? path.dirname(commonDir) : commonDir;
   }
   return {
@@ -76,7 +77,51 @@ function readGitInfo(cwdIn) {
     repoName: path.basename(repoRoot),
     isWorktree,
     worktreeName: isWorktree ? path.basename(found.root) : null,
+    remote: normalizeRemote(originUrl(readText(path.join(commonDir, 'config')) || '')),
   };
+}
+
+/** The `url` of `[remote "origin"]` in a git config file's text, or null. */
+function originUrl(configText) {
+  let inOrigin = false;
+  for (const raw of configText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) inOrigin = /^\[remote\s+"origin"\]$/.test(line);
+    else if (inOrigin) {
+      const m = /^url\s*=\s*(.+)$/.exec(line);
+      if (m) return m[1].trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * A remote URL as `host/owner/repo`, lower-case, without scheme, user, port, `.git` or trailing slash:
+ * the same project on every machine, whichever way it was cloned. Local paths give null.
+ */
+function normalizeRemote(url) {
+  if (!url) return null;
+  const s = String(url).trim();
+  let host;
+  let rest;
+  const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(s); // git@github.com:Org/Repo.git
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+    if (/^file:/i.test(s)) return null;
+    let u;
+    try {
+      u = new URL(s);
+    } catch {
+      return null;
+    }
+    host = u.hostname;
+    rest = u.pathname;
+  } else if (scp && scp[1].length > 1) {
+    host = scp[1];
+    rest = scp[2];
+  } else return null;
+  rest = rest.replace(/\/+$/, '').replace(/\.git$/i, '').replace(/^\/+/, '');
+  if (!host || !rest.includes('/')) return null;
+  return `${host}/${rest}`.toLowerCase();
 }
 
 /** Small TTL cache so a poll loop over many sessions does not re-read the same files every tick. */
@@ -97,4 +142,4 @@ class GitCache {
   }
 }
 
-module.exports = { readGitInfo, GitCache };
+module.exports = { readGitInfo, GitCache, normalizeRemote };

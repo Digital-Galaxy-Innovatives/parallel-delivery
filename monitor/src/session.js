@@ -3,7 +3,7 @@ const { PlanTracker } = require('./plan');
 const { classifyCommand, parseTestOutput } = require('./testparse');
 const { clip } = require('./util');
 
-const CAPS = { timeline: 150, milestones: 100, tests: 30, blockers: 30, pending: 200, files: 200 };
+const CAPS = { timeline: 150, milestones: 100, tests: 30, blockers: 30, pending: 200, files: 200, background: 100 };
 
 // Tools that finish instantly when allowed; if one stays unanswered it is most likely waiting for approval.
 const QUICK_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'Read', 'Glob', 'Grep', 'NotebookEdit', 'LS']);
@@ -60,6 +60,7 @@ class SessionState {
     this.consecutiveErrors = 0;
     this.tokens = { input: 0, output: 0, cacheRead: 0, contextUsed: null, contextWindow: null, rateUsedPct: null };
     this.pending = new Map();
+    this.background = new Map(); // task id -> background shell command or Monitor watch (see bgStart)
     this.skippedBytes = 0;
     this.ready = false;
   }
@@ -88,6 +89,7 @@ class SessionState {
    */
   resetDynamic() {
     this.pending.clear();
+    this.background = new Map();
     this.blockers = [];
     this.tests = [];
     this.milestones = this.milestones.filter((m) => m.kind === 'start' || m.kind === 'session');
@@ -131,6 +133,32 @@ class SessionState {
     if (this.files.size < CAPS.files) this.files.add(p);
   }
 
+  /** A shell command (or Monitor watch) the agent started in the background. */
+  bgStart({ id, kind = 'command', command = null, description = null, ts = null, outputFile = null }) {
+    const prev = this.background.get(id);
+    const t = { id, kind, command: command ? clip(command, 300) : null, description: description ? clip(description, 160, { oneLine: true }) : null, startedAt: ts, endedAt: null, status: 'running', exitCode: null, outputFile, lastLine: null, ...(prev || {}) };
+    if (prev && prev.status !== 'running') return prev; // already finished: its notification was read first
+    this.background.set(id, { ...t, status: 'running' });
+    if (this.background.size > CAPS.background) {
+      // Drop the oldest finished one, so a server started early in a busy session is not forgotten.
+      const old = [...this.background.values()].find((x) => x.status !== 'running') || this.background.values().next().value;
+      this.background.delete(old.id);
+    }
+    return this.background.get(id);
+  }
+
+  /** Its <task-notification>: completed, failed, killed or stopped. */
+  bgEnd({ id, status, exitCode = null, ts = null, description = null, kind = 'command', outputFile = null }) {
+    let t = this.background.get(id);
+    if (!t) t = this.bgStart({ id, kind, description, outputFile }); // started before the part of the transcript we read
+    t.status = status;
+    if (exitCode != null) t.exitCode = exitCode;
+    if (!t.description && description) t.description = clip(description, 160, { oneLine: true });
+    if (!t.outputFile && outputFile) t.outputFile = outputFile;
+    t.endedAt = ts;
+    return t;
+  }
+
   pendingSet(id, entry) {
     this.pending.set(id, entry);
     if (this.pending.size > CAPS.pending) this.pending.delete(this.pending.keys().next().value);
@@ -139,9 +167,9 @@ class SessionState {
 
 // ---- tool lifecycle (shared by both agents) -------------------------------------------------
 
-function onToolStart(s, { id, ts, name, command, summary, track = true }) {
+function onToolStart(s, { id, ts, name, command, summary, track = true, background = false, description = null, bgCommand = null }) {
   if (track) s.counts.tools++;
-  s.pendingSet(id, { name, ts, command: command || null, summary: summary || name, track });
+  s.pendingSet(id, { name, ts, command: command || null, summary: summary || name, track, background, description, bgCommand });
   if (QUESTION_TOOLS.test(name)) {
     s.openBlocker(ts, 'question', 'blocking', `Waiting for your answer: ${summary || name}`, name);
   }
@@ -177,19 +205,7 @@ function onToolResult(s, { id, ts, output = '', failed = false, durationMs = nul
   if (!p || !p.command) return;
   const cmd = p.command;
 
-  const kind = classifyCommand(cmd);
-  if (kind) {
-    const r = parseTestOutput(text, !!failed);
-    if (failed && r.status === 'failed' && !r.failed && r.total != null) r.summary += ' (command exited non-zero)';
-    const prev = [...s.tests].reverse().find((t) => t.kind === kind);
-    const dur = durationMs != null ? durationMs : p.ts ? Math.max(0, ts - p.ts) : null;
-    s.tests.push({ ts, kind, command: clip(cmd, 160, { oneLine: true }), status: r.status, passed: r.passed, failed: r.failed, total: r.total, skipped: r.skipped, summary: r.summary, durationMs: dur });
-    if (s.tests.length > CAPS.tests) s.tests.splice(0, s.tests.length - CAPS.tests);
-    s.timelineAdd(ts, 'test', `${kind} ${r.status}: ${r.summary}`);
-    if (!prev || prev.status !== r.status) s.milestone(ts, r.status === 'passed' ? 'tests-passed' : r.status === 'failed' ? 'tests-failed' : 'tests-run', `${kind} ${r.status}: ${r.summary}`);
-    if (r.status === 'failed') s.openBlocker(ts, 'test-failure', 'warning', `${kind} failed: ${r.summary}`, kind);
-    else if (r.status === 'passed') s.closeBlockers((b) => b.kind === 'test-failure' && b.tool === kind);
-  }
+  recordTest(s, { command: cmd, output: text, failed, ts, durationMs: durationMs != null ? durationMs : p.ts ? Math.max(0, ts - p.ts) : null });
 
   if (failed) return;
   if (/\bgit\s+commit\b/.test(cmd)) {
@@ -203,6 +219,22 @@ function onToolResult(s, { id, ts, output = '', failed = false, durationMs = nul
   } else if (/\bgh\s+pr\s+merge\b/.test(cmd)) {
     s.milestone(ts, 'merge', 'Merged pull request');
   }
+}
+
+/** A test, lint or build command's result, from its output (a tool result, or a background command's output file). */
+function recordTest(s, { command, output = '', failed = false, ts, durationMs = null }) {
+  const kind = classifyCommand(command);
+  if (!kind) return;
+  const text = String(output || '');
+  const r = parseTestOutput(text, !!failed);
+  if (failed && r.status === 'failed' && !r.failed && r.total != null) r.summary += ' (command exited non-zero)';
+  const prev = [...s.tests].reverse().find((t) => t.kind === kind);
+  s.tests.push({ ts, kind, command: clip(command, 160, { oneLine: true }), status: r.status, passed: r.passed, failed: r.failed, total: r.total, skipped: r.skipped, summary: r.summary, durationMs });
+  if (s.tests.length > CAPS.tests) s.tests.splice(0, s.tests.length - CAPS.tests);
+  s.timelineAdd(ts, 'test', `${kind} ${r.status}: ${r.summary}`);
+  if (!prev || prev.status !== r.status) s.milestone(ts, r.status === 'passed' ? 'tests-passed' : r.status === 'failed' ? 'tests-failed' : 'tests-run', `${kind} ${r.status}: ${r.summary}`);
+  if (r.status === 'failed') s.openBlocker(ts, 'test-failure', 'warning', `${kind} failed: ${r.summary}`, kind);
+  else if (r.status === 'passed') s.closeBlockers((b) => b.kind === 'test-failure' && b.tool === kind);
 }
 
 // ---- status derivation -----------------------------------------------------------------------
@@ -312,8 +344,30 @@ function toSummary(s, ctx) {
     counts: { ...s.counts, files: s.files.size },
     tokens: { ...s.tokens },
     finalMessage: s.finalMessage,
+    background: backgroundSummary(s, 6, isGone(s, st.status), now),
     historyTruncated: s.skippedBytes > 0,
   };
+}
+
+const FINISHED = /^(completed|ended|failed|interrupted)$/;
+
+/** No one is left to report on its background commands: its process is gone, or it has finished. */
+function isGone(s, status) {
+  return s.alive === false || ((s.alive !== true || !!s.subagent) && FINISHED.test(status));
+}
+
+/**
+ * Running ones first, then the most recently finished. A command still marked running in a session
+ * whose process is gone has no one left to report on it: show it as ended.
+ */
+function backgroundSummary(s, limit, gone, now = Date.now()) {
+  const all = [...s.background.values()].map((t) => (t.status === 'running' && gone ? { ...t, status: 'ended' } : { ...t }));
+  const running = all.filter((t) => t.status === 'running').sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  const done = all.filter((t) => t.status !== 'running').sort((a, b) => (b.endedAt || b.startedAt || 0) - (a.endedAt || a.startedAt || 0));
+  const items = [...running, ...done].slice(0, limit).map(({ outputFile, ...t }) => t);
+  const failed = done.filter((t) => t.status === 'failed');
+  const recentFailed = failed.filter((t) => (t.endedAt || 0) > now - 3600000).length;
+  return { running: running.length, failed: failed.length, recentFailed, total: all.length, items };
 }
 
 function toDetail(s, ctx) {
@@ -325,9 +379,10 @@ function toDetail(s, ctx) {
     blockers: s.blockers.slice(-30),
     timeline: s.timeline.slice(),
     files: [...s.files].slice(0, 100),
+    background: backgroundSummary(s, 100, isGone(s, sum.status), ctx.now),
     source: s.file,
     lastAssistantText: s.lastAssistantText,
   };
 }
 
-module.exports = { SessionState, onToolStart, onToolResult, deriveStatus, toSummary, toDetail, QUICK_TOOLS, QUESTION_TOOLS };
+module.exports = { SessionState, onToolStart, onToolResult, recordTest, deriveStatus, toSummary, toDetail, QUICK_TOOLS, QUESTION_TOOLS };

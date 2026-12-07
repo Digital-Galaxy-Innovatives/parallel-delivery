@@ -121,6 +121,13 @@ main { padding: 6px clamp(14px, 3vw, 28px) 60px; outline: none; }
 .foot > span, .foot > time { white-space: nowrap; }
 .foot > .chip { max-width: 100%; }
 .foot .spacer { flex: 1; }
+.chip.bgc { color: var(--running); }
+.bgl { display: flex; flex-direction: column; gap: 2px; margin-top: -2px; }
+.bgi { font: 12px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bgi .k { color: var(--running); }
+.bgi .n { color: var(--text); }
+.bgm { color: var(--muted); font-size: 12px; }
+.bgo { display: block; font: 12px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bl { color: var(--failed); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* drawer */
@@ -153,3 +160,4 @@ ul.list .tx { word-break: break-word; }
   .drawer { width: 100vw; border-left: 0; }
   .brand .ro { display: none; }
 }
+.chip.shared { color: var(--done); border-color: color-mix(in srgb, var(--done) 45%, var(--line)); }
