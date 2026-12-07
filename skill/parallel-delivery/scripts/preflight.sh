@@ -197,6 +197,146 @@ signed_in() {
 }
 note_for() { [ "$1" = claude ] && printf ' (command line; desktop sessions share its sign-in and models)'; return 0; }
 
+# ---- the probe ----
+timeout_s=$(get preflight_timeout_seconds)
+case "$timeout_s" in ''|*[!0-9]*) timeout_s=180 ;; esac
+repo_parent=$(dirname "$root"); repo_name=$(basename "$root")
+read -r -d '' PROMPT <<'EOF'
+In this folder: run `git status --short` and `node --version` (if `node` is missing, run `git --version`). Create a file named `preflight-probe.txt` containing `OK` and commit it with the message `preflight probe`. Run `git ls-remote origin` and `gh auth status`. Run `git push --dry-run origin HEAD:refs/heads/<branch>`. Then reply with exactly `PREFLIGHT-OK` and nothing else; if any step failed, reply `PREFLIGHT-FAILED` and the step's error instead.
+EOF
+
+# A word in any letter case, as a sed pattern (BSD sed has no case-insensitive flag).
+ci() {
+  local s=$1 out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case "$c" in [a-z]) out="$out[$c$(printf '%s' "$c" | tr a-z A-Z)]" ;; *) out="$out$c" ;; esac
+  done
+  printf '%s' "$out"
+}
+# The monitor's redaction patterns (monitor/src/util.js REDACTIONS), in portable sed -E.
+B='(^|[^A-Za-z0-9_])'
+SECRET_WORDS="$(ci password)|$(ci passwd)|$(ci pwd)|$(ci secret)|$(ci token)|$(ci api)[_-]?$(ci key)|$(ci apikey)|$(ci access)[_-]?$(ci key)|$(ci private)[_-]?$(ci key)|$(ci client)[_-]?$(ci secret)|$(ci auth)"
+redact() {
+  sed -E \
+    -e "s/${B}sk-(ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}/\\1[redacted-key]/g" \
+    -e "s/${B}[spr]k_(live|test)_[A-Za-z0-9]{16,}/\\1[redacted-key]/g" \
+    -e "s/${B}gh[pousr]_[A-Za-z0-9]{20,}/\\1[redacted-token]/g" \
+    -e "s/${B}github_pat_[A-Za-z0-9_]{20,}/\\1[redacted-token]/g" \
+    -e "s/${B}AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\\1[redacted-key]\\2/g" \
+    -e "s/${B}xox[baprs]-[A-Za-z0-9-]{10,}/\\1[redacted-token]/g" \
+    -e "s/${B}eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/\\1[redacted-jwt]/g" \
+    -e "s/($(ci bearer)[[:space:]]+)[A-Za-z0-9._~+\\/=-]{16,}/\\1[redacted]/g" \
+    -e "s#(($(ci postgres)($(ci ql))?|$(ci mysql)|$(ci mongodb)(\\+$(ci srv))?|$(ci redis)|$(ci amqp)[sS]?)://)[^[:space:]:@/]+:[^[:space:]@]+@#\\1[redacted]@#g" \
+    -e "s/(($SECRET_WORDS)[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}]{4,}/\\1[redacted]/g"
+}
+# The last 10 lines of a probe's output, redacted, as report lines.
+show_output() {
+  printf '%s\n' "$1" | tr -d '\r' | redact | grep -v '^[[:space:]]*$' | tail -n 10 | sed 's/^/       | /'
+}
+
+# The command words for one agent: the template's words with {model} filled in; with no value the word is dropped,
+# and when the word was just {model} or {effort}, the option before it too. The probe never sets an effort.
+build_cmd() { # template model
+  cmd=()
+  local w n
+  set -f
+  for w in $1; do
+    case "$w" in
+      *'{model}'*|*'{effort}'*)
+        if [ -n "$2" ] && [ "${w#*\{effort\}}" = "$w" ]; then cmd+=("${w//'{model}'/$2}"); continue; fi
+        n=${#cmd[@]}
+        if { [ "$w" = '{model}' ] || [ "$w" = '{effort}' ]; } && [ "$n" -gt 0 ] && [ "${cmd[n - 1]#-}" != "${cmd[n - 1]}" ]; then
+          unset "cmd[$((n - 1))]"; cmd=("${cmd[@]+"${cmd[@]}"}")
+        fi ;;
+      *) cmd+=("$w") ;;
+    esac
+  done
+  set +f
+}
+
+# Stop a probe and everything it started: on Windows through the process's Windows pid, elsewhere its process group.
+kill_tree() {
+  if [ -r "/proc/$1/winpid" ] && has taskkill; then
+    taskkill //T //F //PID "$(cat "/proc/$1/winpid")" >/dev/null 2>&1
+  else
+    kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
+    sleep 1; kill -KILL -- "-$1" 2>/dev/null
+  fi
+  kill -KILL "$1" 2>/dev/null
+  return 0
+}
+
+# Remove a probe worktree and its branch; a folder that is not a worktree is left alone (returns 1).
+remove_probe() { # dir branch
+  local i
+  if [ -e "$1" ]; then
+    [ -e "$1/.git" ] || return 1
+    for i in 1 2 3; do
+      git -C "$root" worktree remove --force --force "$1" >/dev/null 2>&1 || rm -rf "$1" 2>/dev/null
+      [ -e "$1" ] || break
+      sleep 1
+    done
+  fi
+  git -C "$root" worktree prune >/dev/null 2>&1
+  if git -C "$root" show-ref --verify --quiet "refs/heads/$2"; then git -C "$root" branch -q -D "$2" >/dev/null 2>&1; fi
+  [ ! -e "$1" ]
+}
+
+# Run the probe for one agent; sets p_msg, p_fix and p_out when it fails (returns 1).
+probe() { # item tool
+  local slug dir branch log rc pid start timed=0 low got
+  p_msg=""; p_fix=""; p_out=""
+  slug=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-')
+  dir="$repo_parent/$repo_name-preflight-$slug"; branch="preflight/$slug"
+  if ! remove_probe "$dir" "$branch"; then
+    p_msg="a folder that is not a probe worktree is in the way: $dir"; p_fix="move or remove it, then run pre-flight again"; return 1
+  fi
+  if ! p_out=$(git -C "$root" worktree add -q -b "$branch" "$dir" "origin/$working" 2>&1); then
+    p_msg="could not create the probe worktree"; p_fix="check that origin/$working exists (git fetch origin)"; return 1
+  fi
+  log=$(mktemp)
+  set -m
+  ( cd "$dir" && exec "${cmd[@]}" "${PROMPT//'<branch>'/$branch}" ) </dev/null >"$log" 2>&1 &
+  pid=$!
+  set +m
+  start=$SECONDS
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $((SECONDS - start)) -ge "$timeout_s" ]; then timed=1; kill_tree "$pid"; break; fi
+    sleep 0.5
+  done
+  wait "$pid" 2>/dev/null; rc=$?
+  p_out=$(tr -d '\r' <"$log"); rm -f "$log"
+  got=$(git -C "$dir" show HEAD:preflight-probe.txt 2>/dev/null | tr -d '\r\n[:space:]')
+  if [ "$timed" = 0 ] && [ "$rc" = 0 ] && printf '%s\n' "$p_out" | grep -qx '[[:space:]]*PREFLIGHT-OK[[:space:]]*' &&
+    [ "$got" = OK ] && [ "$(git -C "$dir" rev-list --count "origin/$working..HEAD" 2>/dev/null)" -ge 1 ] 2>/dev/null; then
+    remove_probe "$dir" "$branch"; p_out=""; return 0
+  fi
+  remove_probe "$dir" "$branch"
+  low=$(printf '%s' "$p_out" | tr 'A-Z' 'a-z')
+  matches() { printf '%s\n' "$low" | grep -qE "$1"; }
+  if [ "$timed" = 1 ]; then
+    p_msg="no answer within $timeout_s s"; p_fix="rerun with --agent $1 and check the tool interactively"
+  elif matches 'not logged in|log in|login required|unauthorized|(^|[^0-9])401([^0-9]|$)'; then
+    p_msg="not signed in"; p_fix="$(signin_fix "$2")"; p_fix="${p_fix:-sign in to $2} (for you to run)"
+  elif matches 'credit|quota|usage limit|rate limit|(^|[^0-9])429([^0-9]|$)'; then
+    p_msg="out of allowance"; p_fix="wait for the reset or give its jobs to an agent that passed"
+  elif matches 'model.*(not found|not supported|does not exist|unknown|invalid)'; then
+    p_msg="model refused"; p_fix="update the tool (with your yes) or choose another model"
+  elif matches 'could not resolve host|network is unreachable|connection refused|unable to access'; then
+    p_msg="the tool's sandbox blocks the network"
+    p_fix="allow network in the tool's own sandbox setting (your choice), then set agent_command_$2 in delivery.yml"
+  elif matches 'access is denied|createprocess|operation not permitted|blocked by (the )?sandbox'; then
+    p_msg="the tool's sandbox blocks running commands"
+    p_fix="use the tool's documented sandbox setting for this machine (your choice; never a bypass option), then set agent_command_$2"
+  elif [ "$rc" = 0 ]; then
+    p_msg="the probe did not finish its steps"
+  else
+    p_msg="the probe failed"
+  fi
+  return 1
+}
+
 agents=$(get agents)
 [ -n "$only" ] && agents="$only"
 if [ -z "$agents" ]; then
@@ -223,7 +363,13 @@ for raw in "${items[@]}"; do
   if [ "$quick" = 1 ]; then
     say OK "$area" "installed ($version), $signed; probe skipped$note"; passed+=("$item"); continue
   fi
-  say FAIL "$area" "the probe is not available yet"
+  build_cmd "$template" "$model"
+  if probe "$item" "$tool"; then
+    say OK "$area" "installed ($version), signed in, probe passed$note"; passed+=("$item")
+  else
+    say FAIL "$area" "$p_msg$note" "$p_fix"
+    [ -n "$p_out" ] && show_output "$p_out"
+  fi
 done
 
 summary

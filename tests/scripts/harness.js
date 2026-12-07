@@ -97,7 +97,7 @@ function fakeTool(bin, name, js) {
   // Splatted to a native exe, an array argument (an unquoted state,baseRefName) becomes separate arguments: do the
   // same, so a script that relies on it fails here as it would against the real tool.
   fs.writeFileSync(path.join(bin, `${name}.ps1`),
-    `$flat = foreach ($a in $args) { foreach ($x in @($a)) { "$x" } }\n` +
+    `$flat = @(foreach ($a in $args) { foreach ($x in @($a)) { "$x" } })\n` +
     `& node "${file}" @flat\nexit $LASTEXITCODE\n`);
   return file;
 }

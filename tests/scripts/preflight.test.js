@@ -172,7 +172,162 @@ for (const kind of ['sh', 'ps1']) {
       assert.equal(r.code, 0, r.all);
       assert.match(r.stdout, /Usage: preflight/);
     });
+
+    // ---- agents and the probe ----
+    const agentsOpts = (agents, behaviours, extra = '') => ({
+      deliveryExtra: `agents: ${agents}\npreflight_timeout_seconds: 5${extra ? `\n${extra}` : ''}`,
+      agents: behaviours,
+    });
+
+    scenario('agent_ok', agentsOpts('codex:gpt-test', { codex: 'ok' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent codex:gpt-test'));
+      const c = calls(p, 'codex');
+      assert.equal(c.length, 1, r.all);
+      assert.match(c[0].join(' '), /^exec --sandbox workspace-write -m gpt-test In this folder/);
+      const prompt = c[0][c[0].length - 1];
+      assert.match(prompt, /^In this folder: run `git status --short`/);
+      assert.match(prompt, /git push --dry-run origin HEAD:refs\/heads\/preflight\/codex-gpt-test`/);
+      assert.match(r.stdout, /^Ready\. Agents that passed: codex:gpt-test\.$/m);
+      p.untouched();
+    });
+
+    const causes = {
+      sandbox: [/the tool's sandbox blocks running commands/, /never a bypass option/],
+      network: [/the tool's sandbox blocks the network/, /allow network/],
+      credits: [/out of allowance/, /wait for the reset/],
+      model: [/model refused/, /choose another model/],
+      lazy: [/the probe did not finish its steps/, null],
+      hang: [/no answer within 5 s/, /rerun with -{1,2}[Aa]gent codex/],
+    };
+    for (const [beh, [message, fix]] of Object.entries(causes)) {
+      scenario(`probe_${beh}`, agentsOpts('codex', { codex: beh }), async (p) => {
+        const r = p.run();
+        assert.equal(r.code, 1, r.all);
+        assert.match(r.stdout, new RegExp(`^FAIL agent codex: ${message.source}`, 'm'));
+        if (fix) assert.match(r.stdout, new RegExp(`^\\s+fix: .*${fix.source}`, 'm'));
+        assert.match(r.stdout, /^Not ready: 1 problem\. Agents that passed: none\.$/m);
+        if (beh === 'hang') {
+          for (const f of ['codex-pid', 'codex-childpid']) assert.equal(await alive(Number(p.read(f))), false, `${f} still running`);
+        }
+        p.untouched();
+      });
+    }
+
+    scenario('signed_out', agentsOpts('codex', { codex: 'signedout' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent codex: not signed in/m);
+      assert.match(r.stdout, /^\s+fix: codex login/m);
+      assert.equal(calls(p, 'codex').length, 0);
+    });
+
+    scenario('not_installed', { ...agentsOpts('gemini', {}), minimal: true }, (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent gemini: not installed/m);
+    });
+
+    scenario('unknown_tool', agentsOpts('mytool', {}), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent mytool: unknown tool/m);
+      assert.match(r.stdout, /^\s+fix: add agent_command_mytool: /m);
+    });
+
+    scenario('custom_command', agentsOpts('mytool:m1', { mytool: 'ok' }, 'agent_command_mytool: mytool go --model {model} --effort {effort}'), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      const c = calls(p, 'mytool');
+      assert.equal(c.length, 1, r.all);
+      assert.deepEqual(c[0].slice(0, -1), ['go', '--model', 'm1']);
+      p.untouched();
+    });
+
+    scenario('two_models', agentsOpts('codex:a, codex:b', { codex: 'ok' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent codex:a'));
+      assert.match(r.stdout, line('OK', 'agent codex:b'));
+      assert.equal(calls(p, 'codex').length, 2);
+      p.untouched();
+    });
+
+    scenario('mixed', agentsOpts('claude, codex', { claude: 'ok', codex: 'credits' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, line('OK', 'agent claude'));
+      assert.match(r.stdout, /^OK   agent claude: .*desktop sessions share its sign-in/m);
+      assert.match(r.stdout, /^FAIL agent codex: out of allowance/m);
+      assert.match(r.stdout, /Not ready: 1 problem\. Agents that passed: claude\.\s*$/);
+      p.untouched();
+    });
+
+    scenario('agent_option', agentsOpts('claude, codex', { claude: 'ok', codex: 'ok' }), (p) => {
+      const r = p.run(kind === 'sh' ? '--agent' : '-Agent', 'codex');
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent codex'));
+      assert.doesNotMatch(r.stdout, /agent claude/);
+      assert.equal(calls(p, 'claude').length, 0);
+    });
+
+    scenario('quick_no_probe', agentsOpts('claude, codex', { claude: 'ok', codex: 'ok' }), (p) => {
+      const r = p.run(quick(kind));
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, /^OK   agent codex: installed \(codex 9\.9\.9\), signed in; probe skipped/m);
+      assert.equal(calls(p, 'claude').length + calls(p, 'codex').length, 0);
+    });
+
+    scenario('token_redacted', agentsOpts('codex', { codex: 'token' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent codex: the probe failed/m);
+      assert.match(r.stdout, /^ {7}\| .*\[redacted-token\]/m);
+      assert.doesNotMatch(r.all, /ghp_/);
+    });
+
+    scenario('leftover_worktree', agentsOpts('codex', { codex: 'ok' }), (p) => {
+      const left = path.join(path.dirname(p.root), `${path.basename(p.root)}-preflight-codex`);
+      p.git('worktree', 'add', '-q', '-b', 'preflight/codex', left, 'origin/dev');
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent codex'));
+      assert.equal(calls(p, 'codex').length, 1);
+      p.untouched();
+    });
+
+    scenario('model_with_slash', agentsOpts('opencode:openrouter/x/y', { opencode: 'ok' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      const c = calls(p, 'opencode');
+      assert.deepEqual(c[0].slice(0, -1), ['run', '-m', 'openrouter/x/y']);
+      assert.match(c[0][c[0].length - 1], /HEAD:refs\/heads\/preflight\/opencode-openrouter-x-y`/);
+      p.untouched();
+    });
+
+    scenario('probe_path_with_space', { ...agentsOpts('codex', { codex: 'ok' }), project: { dirName: 'my project' } }, (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent codex'));
+      p.untouched();
+    });
   });
+}
+
+// The probe calls a fake agent made: one array of arguments each.
+function calls(p, tool) {
+  return p.read(`${tool}-log`).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+// Whether a process is still running, allowing a moment for a kill to land.
+async function alive(pid) {
+  assert.ok(pid > 0, 'no pid recorded');
+  for (let i = 0; i < 20; i++) {
+    try { process.kill(pid, 0); } catch { return false; }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return true;
 }
 
 module.exports = { setup, line, quick };
