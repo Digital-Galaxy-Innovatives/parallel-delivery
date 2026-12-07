@@ -44,3 +44,41 @@ test('readGitInfo reads origin from the main repo for a worktree', () => {
   assert.equal(readGitInfo(r.main).remote, 'github.com/org/repo');
   assert.equal(readGitInfo(repoWithWorktree(null).main).remote, null);
 });
+
+const { isShared, readTeamHub, normHubUrl } = require('../src/share');
+
+/** Git info for a worktree and its main checkout, each with its own delivery.yml (or none). */
+function git({ both, worktree = both, main = both, remote = 'github.com/org/repo' } = {}) {
+  const root = tmpdir('amd-hub-');
+  const wt = path.join(root, 'wt');
+  const repo = path.join(root, 'main');
+  fs.mkdirSync(wt);
+  fs.mkdirSync(repo);
+  if (worktree) fs.writeFileSync(path.join(wt, 'delivery.yml'), `project: x\nteam_hub: ${worktree}\n`);
+  if (main) fs.writeFileSync(path.join(repo, 'delivery.yml'), `team_hub: ${main}\n`);
+  return { root: wt, repoRoot: repo, remote };
+}
+
+test('isShared needs the project listed and team_hub in both delivery.yml copies', () => {
+  const hub = { url: 'https://hub.example.com', projects: ['github.com/org/repo'] };
+  assert.equal(isShared(git({ both: 'https://hub.example.com/' }), hub), true);
+  assert.equal(isShared(git({ both: 'https://other.example.com' }), hub), false);
+  assert.equal(isShared(git({ worktree: 'https://hub.example.com', main: null }), hub), false);
+  assert.equal(isShared(git({ worktree: null, main: 'https://hub.example.com' }), hub), false);
+  assert.equal(isShared(git({ both: 'https://hub.example.com', remote: 'github.com/org/other' }), hub), false);
+  assert.equal(isShared({ remote: null, root: null, repoRoot: null }, hub), false);
+  assert.equal(isShared(git({ both: 'https://hub.example.com' }), { url: 'https://hub.example.com', projects: [] }), false);
+});
+
+test('isShared with one checkout reads the one delivery.yml', () => {
+  const g = git({ both: 'https://hub.example.com' });
+  assert.equal(isShared({ ...g, repoRoot: g.root }, { url: 'https://hub.example.com', projects: ['github.com/org/repo'] }), true);
+});
+
+test('readTeamHub ignores comments and quotes', () => {
+  const dir = tmpdir('amd-yml-');
+  fs.writeFileSync(path.join(dir, 'delivery.yml'), "# team_hub: https://x.example.com\nteam_hub: 'https://Hub.example.com/'  # ours\n");
+  assert.equal(readTeamHub(dir), 'https://hub.example.com');
+  assert.equal(readTeamHub(tmpdir('amd-none-')), null);
+  assert.equal(normHubUrl('HTTPS://Hub.Example.com:8443/'), 'https://hub.example.com:8443');
+});
