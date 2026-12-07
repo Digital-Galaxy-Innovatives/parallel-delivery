@@ -2,6 +2,8 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { normalizeRemote } = require('./git');
+const { normHubUrl } = require('./share');
 
 /**
  * Nothing project-specific lives here. Everything comes from defaults, an optional JSON file
@@ -89,11 +91,35 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
   cfg.codexHome = path.resolve(cfg.codexHome);
   cfg.stallMs = cfg.stallMinutes * 60000;
   cfg.historyMs = cfg.historyHours * 3600000;
+  cfg.report = normalizeReport(cfg.report, env);
   return cfg;
+}
+
+/**
+ * The config file's `report` block: which team hubs to send shared sessions to. Only from the
+ * config file (it names projects and holds tokens). https only, except a loopback hub for testing.
+ */
+function normalizeReport(raw, env = {}) {
+  if (!raw || !Array.isArray(raw.hubs) || !raw.hubs.length) return null;
+  const hubs = raw.hubs.map((h, i) => {
+    const where = `report.hubs[${i}]`;
+    let u;
+    try {
+      u = new URL(String(h.url));
+    } catch {
+      throw new Error(`${where}: url is not a URL`);
+    }
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback(u.hostname))) throw new Error(`${where}: the hub must use https`);
+    const token = h.token || (h.tokenEnv ? env[h.tokenEnv] : null);
+    if (!token) throw new Error(`${where}: no token (set token, or tokenEnv naming a set environment variable)`);
+    const projects = (Array.isArray(h.projects) ? h.projects : []).map((p) => normalizeRemote(p) || normalizeRemote(`https://${p}`) || String(p).toLowerCase());
+    return { url: normHubUrl(u.href), token: String(token), projects };
+  });
+  return { hubs };
 }
 
 function isLoopback(host) {
   return host === 'localhost' || host === '::1' || host === '[::1]' || /^127\./.test(host);
 }
 
-module.exports = { loadConfig, DEFAULTS, isLoopback };
+module.exports = { loadConfig, DEFAULTS, isLoopback, normalizeReport };

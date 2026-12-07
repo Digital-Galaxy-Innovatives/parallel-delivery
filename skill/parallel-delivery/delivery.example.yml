@@ -54,3 +54,6 @@ tester_logins: given one to one by the product owner; never in a group or an iss
 # Defects found by testers: the log-defect skill files them as issues through this form (templates/defect-form.yml)
 defect_form: .github/ISSUE_TEMPLATE/defect.yml
 defect_guide:                       # optional: a page of the project's own rules for logging a defect
+
+# Team hub for the agent monitor (optional): each developer's monitor sends shared sessions here (monitoring.md)
+# team_hub: https://hub.example.com

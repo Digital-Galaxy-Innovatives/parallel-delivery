@@ -160,3 +160,4 @@ ul.list .tx { word-break: break-word; }
   .drawer { width: 100vw; border-left: 0; }
   .brand .ro { display: none; }
 }
+.chip.shared { color: var(--done); border-color: color-mix(in srgb, var(--done) 45%, var(--line)); }

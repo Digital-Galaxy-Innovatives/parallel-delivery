@@ -3,6 +3,7 @@
 const { loadConfig, isLoopback } = require('./config');
 const { Store } = require('./store');
 const { createServer } = require('./server');
+const { Reporter } = require('./report');
 
 const HELP = `agent-monitor — read-only dashboard for Claude Code and Codex sessions
 
@@ -44,8 +45,20 @@ async function main() {
     console.log(`Claude: ${cfg.enableClaude ? cfg.claudeHome : 'off'} · Codex: ${cfg.enableCodex ? cfg.codexHome : 'off'} · last ${cfg.historyHours}h`);
   });
   // The page is served immediately; sessions stream in over SSE as the first scan completes.
-  store.prime().then(() => store.start()).catch((e) => console.error('initial scan failed:', e));
+  const reporter = cfg.report ? new Reporter(store, cfg) : null;
+  if (reporter) {
+    store.reportStatus = () => reporter.status();
+    console.log(`Reporting shared projects to: ${cfg.report.hubs.map((h) => h.url).join(', ')}`);
+  }
+  store
+    .prime()
+    .then(() => {
+      store.start();
+      if (reporter) reporter.start();
+    })
+    .catch((e) => console.error('initial scan failed:', e));
   const bye = () => {
+    if (reporter) reporter.stop();
     store.stop();
     server.closeAll();
     server.close(() => process.exit(0));

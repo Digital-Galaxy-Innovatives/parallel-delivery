@@ -63,6 +63,42 @@ Status deliberately combines three weak signals, because each lies sometimes: th
 * Git state is read from files, so it cannot take an index lock in a worktree an agent is using.
 * The HTTP API accepts `GET` only. Nothing in the UI can send input to or stop a session.
 * A test runs the monitor over fixture trees and asserts every byte and mtime is unchanged afterwards.
+* When reporting to a team hub is configured, it sends the summary fields listed under "Reporting to a team hub" for
+  the sessions of shared projects to the configured hubs, and nothing else leaves the machine.
+
+## Reporting to a team hub
+
+A team can run one hub (`hub/` in this repository) that shows every developer's and device's sessions together. The
+monitor sends to it only when its config file has a `report` block, and only sessions of projects that are shared:
+
+```json
+{
+  "report": {
+    "hubs": [
+      { "url": "https://hub.example.com", "tokenEnv": "AMD_HUB_TOKEN", "projects": ["github.com/org/app"] }
+    ]
+  }
+}
+```
+
+* **Both sides must agree.** A session is sent only if its repository's `origin` (as `host/owner/repo`) is in that
+  hub's `projects`, and `delivery.yml` names the same hub (`team_hub: https://hub.example.com`) in the session's own
+  checkout and in the main checkout. A subagent is sent only if the session that started it is, under that session's
+  project. Folders that are not git repositories, or have no `origin`, are never sent.
+* **What is sent:** agent, name, first task, status and reason, blocked, project, worktree, branch, model, kind,
+  subagent type, start and last activity times, current activity text, plan (up to 30 items), the last 6 milestones,
+  the last test result, up to 6 open blockers, token counts and background command counts. Session keys are hashed.
+* **What never is:** local paths, the PID, later prompts, final messages, the timeline, changed files, the output of
+  background commands, the detail view. Every text sent is redacted, and paths in it are rewritten (`<repo>`, `~`,
+  `…/last/two`); the OS user name becomes `<user>`.
+* **Be aware:** a blocker's text, and the status reason while a blocker is open, is the first line of a failed tool's
+  error (up to 240 characters). The test result's summary and command are sent too. Paths under your home folder keep
+  their folder names after `~`, so text can name other folders there.
+* `token` (or `tokenEnv`, the name of an environment variable holding it) comes from the hub's `add-device`. The hub
+  must use `https://` (plain `http://` only for a hub on this machine).
+* Cards being sent are marked **shared**; a hub that cannot be reached or refuses the token shows in the banner.
+  Sending never slows the dashboard: one request per hub at a time, full snapshot every 60 s, backing off up to
+  5 minutes when the hub fails.
 
 ## Security
 
@@ -125,4 +161,4 @@ API: `GET /api/sessions`, `GET /api/sessions/<key>`, `GET /api/events` (SSE: `sn
 
 ## Next (not built)
 
-Controls (stop/message a session) are intentionally out of scope for this read-only phase.
+Controls (stop/message a session) are intentionally out of scope for this read-only phase, locally and on the team hub.
