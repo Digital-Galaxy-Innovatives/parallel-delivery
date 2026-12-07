@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `dev` is now the working branch: changes merge there by pull request, and `main` takes releases only.
+- New `CONTRIBUTING.md`: one change per issue, branch and worktree; the areas that can be built in parallel; the
+  shared files to claim; changes add to "Unreleased" here and leave `VERSION` to the release.
+
 ## 0.9.0 (7 December 2026)
 
 - **Pre-flight** (`scripts/preflight.sh`, `scripts/preflight.ps1`): before stories start, checks the project (settings,

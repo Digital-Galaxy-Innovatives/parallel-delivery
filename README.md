@@ -85,6 +85,11 @@ be given `SKILL.md` and the page it names as instructions.
 The script tests run both versions of `wait-and-merge` against a throwaway git project with a fake `gh`: `npm test`
 in `tests/scripts/` (Node 22 or later, bash and PowerShell 7). They are not installed into projects.
 
+## Contributing
+
+Changes are built on their own branch and worktree, cut from `dev`, and merged into `dev` by pull request; `main`
+holds releases only. `CONTRIBUTING.md` has the branches, the worktree commands and which changes can run in parallel.
+
 ## Versions
 
 `VERSION` holds the version; `CHANGELOG.md` says what changed. Each installed copy carries its version in `VERSION`.
