@@ -14,6 +14,9 @@
 - The skill runs pre-flight before the first story and when a session is blocked; only agents and models that passed
   get jobs, and unattended command-line jobs start with the same command pre-flight tested. New
   `references/preflight.md`.
+- Unattended `claude` jobs started from the command line run with `--permission-mode auto` (Claude's own
+  classifier-reviewed mode, not `bypassPermissions`): in `acceptEdits` mode Claude stops at the first shell command, so
+  it could not run a story's check. Set `agent_command_claude` to choose another mode.
 
 ## 0.6.0 (7 December 2026)
 

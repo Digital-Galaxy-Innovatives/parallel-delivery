@@ -53,7 +53,8 @@ first_word() { set -f; set -- $1; set +f; printf '%s' "${1:-}"; }
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { say FAIL git "not inside a git repository" "run it from the project folder"; summary; }
 cfg="$root/delivery.yml"
-clean() { tr -d '\r' | sed 's/[[:space:]]\{1,\}#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//'; }
+# A value is the text before a " # comment"; a value that is only a comment (key:   # later) is empty.
+clean() { tr -d '\r' | sed 's/[[:space:]]\{1,\}#.*$//; s/^[[:space:]]*//; s/^#.*$//; s/[[:space:]]*$//'; }
 get() { [ -f "$cfg" ] && sed -n "s/^$1:[[:space:]]*//p" "$cfg" | head -1 | clean || true; }
 get_label() { [ -f "$cfg" ] && tr -d '\r' <"$cfg" | sed -n '/^labels:/,/^[^[:space:]#]/p' |
   sed -n "s/^[[:space:]]\{1,\}$1:[[:space:]]*//p" | head -1 | clean || true; }
@@ -275,16 +276,30 @@ kill_tree() {
   return 0
 }
 
-# Remove a probe worktree and its branch; a folder that is not a worktree is left alone (returns 1).
+# Whether git lists this exact folder as a worktree of this repository on the given pre-flight branch.
+is_probe_worktree() { # dir branch
+  local want
+  want=$(printf '%s' "$1" | tr '\\' '/' | tr 'A-Z' 'a-z')
+  git -C "$root" worktree list --porcelain 2>/dev/null | tr -d '\r' |
+    awk -v want="$want" -v br="branch refs/heads/$2" '
+      /^worktree / { p = tolower(substr($0, 10)); gsub(/\\/, "/", p) }
+      $0 == br && p == want { found = 1 }
+      END { exit !found }'
+}
+
+# Remove a probe worktree and its branch. Anything else at that path (a folder, another repository, a worktree on
+# another branch) is left alone (returns 1): only a worktree git lists on preflight/<slug> is ever removed.
 remove_probe() { # dir branch
   local i
   if [ -e "$1" ]; then
-    [ -e "$1/.git" ] || return 1
+    is_probe_worktree "$1" "$2" || return 1
     for i in 1 2 3; do
-      git -C "$root" worktree remove --force --force "$1" >/dev/null 2>&1 || rm -rf "$1" 2>/dev/null
+      git -C "$root" worktree remove --force "$1" >/dev/null 2>&1
       [ -e "$1" ] || break
       sleep 1
     done
+    # Still there (a file held open on Windows): git has confirmed it is our probe worktree, so delete the folder.
+    [ -e "$1" ] && rm -rf "$1" 2>/dev/null
   fi
   git -C "$root" worktree prune >/dev/null 2>&1
   if git -C "$root" show-ref --verify --quiet "refs/heads/$2"; then git -C "$root" branch -q -D "$2" >/dev/null 2>&1; fi
@@ -321,15 +336,18 @@ probe() { # item tool
     remove_probe "$dir" "$branch"; p_out=""; return 0
   fi
   remove_probe "$dir" "$branch"
-  low=$(printf '%s' "$p_out" | tr 'A-Z' 'a-z')
+  # Causes are read from the output without git's ref lines (a hash, then a ref name), whose hex digits and branch
+  # names would otherwise read as a 401, a 429 or "credit".
+  low=$(printf '%s\n' "$p_out" | grep -vE '^[[:space:]]*[0-9a-fA-F]{40}[[:space:]]' | tr 'A-Z' 'a-z')
   matches() { printf '%s\n' "$low" | grep -qE "$1"; }
   if [ "$timed" = 1 ]; then
     p_msg="no answer within $timeout_s s"
     p_fix="rerun with --agent $1 and check the tool interactively; raise preflight_timeout_seconds if it is only slow"
-  elif matches 'not logged in|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|(^|[^0-9])401([^0-9]|$)'; then
-    # Not a bare "log in": gh's own "Failed to log in" inside the probe is not the agent tool's sign-in.
+  elif matches 'not logged in([^t]|$)|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|(^|[^0-9a-z_])401([^0-9a-z_]|$)'; then
+    # Not a bare "log in", nor gh's "not logged into any GitHub hosts": gh's sign-in inside the probe is not the agent
+    # tool's.
     p_msg="not signed in"; p_fix="$(signin_fix "$2")"; p_fix="${p_fix:-sign in to $2} (for you to run)"
-  elif matches 'credit|quota|usage limit|rate limit|(^|[^0-9])429([^0-9]|$)'; then
+  elif matches 'credit|quota|usage limit|rate limit|(^|[^0-9a-z_])429([^0-9a-z_]|$)'; then
     p_msg="out of allowance"; p_fix="wait for the reset or give its jobs to an agent that passed"
   elif matches 'model.*(not found|not supported|does not exist|unknown|invalid)'; then
     p_msg="model refused"; p_fix="update the tool (with your yes) or choose another model"

@@ -171,6 +171,15 @@ switch (beh) {
     console.log('PREFLIGHT-FAILED');
     console.log('- \x60git ls-remote origin\x60: Could not connect to \x60github.com:443\x60 through proxy \x60127.0.0.1\x60.');
     process.exit(0);
+  case 'noisy': {
+    // Ordinary output that names no cause: ref hashes holding 401 and 429, a branch named credit-limit, gh signed out.
+    const h = (s) => (s + '0'.repeat(40)).slice(0, 40);
+    console.log(h('b1f3a401c9e2d') + '\trefs/heads/dev');
+    console.log(h('3a429bc') + '\trefs/heads/feature/credit-limit');
+    console.log('You are not logged into any GitHub hosts. To log in, run: gh auth login');
+    console.log('PREFLIGHT-FAILED gh auth status');
+    process.exit(0);
+  }
   case 'ansi': console.log('\x1b[31mGemini CLI is not running in a trusted directory.\x1b[0m'); process.exit(1);
   case 'ghsignin':
     console.log('github.com');

@@ -308,7 +308,37 @@ for (const kind of ['sh', 'ps1']) {
       assert.doesNotMatch(r.stdout, /\x1b/);
     });
 
-    scenario('leftover_worktree',agentsOpts('codex', { codex: 'ok' }), (p) => {
+    scenario('ordinary_output_names_no_cause', agentsOpts('codex', { codex: 'noisy' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent codex: the probe did not finish its steps/m);
+    });
+
+    // Something already at the probe path that is not a pre-flight worktree is never removed.
+    const inTheWay = {
+      plain_folder: (p, dir) => { fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'notes.txt'), 'mine'); },
+      other_repo: (p, dir) => {
+        fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'notes.txt'), 'mine');
+        require('node:child_process').execFileSync('git', ['init', '-q', dir]);
+      },
+      own_worktree: (p, dir) => {
+        p.git('worktree', 'add', '-q', '-b', 'feature/mine', dir, 'origin/dev');
+        fs.writeFileSync(path.join(dir, 'notes.txt'), 'mine');
+      },
+    };
+    for (const [name, make] of Object.entries(inTheWay)) {
+      scenario(`leftover_not_probe_${name}`, agentsOpts('codex', { codex: 'ok' }), (p) => {
+        const dir = path.join(path.dirname(p.root), `${path.basename(p.root)}-preflight-codex`);
+        make(p, dir);
+        const r = p.run();
+        assert.equal(r.code, 1, r.all);
+        assert.match(r.stdout, /^FAIL agent codex: a folder that is not a probe worktree is in the way/m);
+        assert.equal(fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8'), 'mine', 'the folder or its work was removed');
+        assert.equal(calls(p, 'codex').length, 0);
+      });
+    }
+
+    scenario('leftover_worktree', agentsOpts('codex', { codex: 'ok' }), (p) => {
       const left = path.join(path.dirname(p.root), `${path.basename(p.root)}-preflight-codex`);
       p.git('worktree', 'add', '-q', '-b', 'preflight/codex', left, 'origin/dev');
       const r = p.run();
@@ -347,7 +377,16 @@ for (const kind of ['sh', 'ps1']) {
       p.untouched();
     });
 
-    scenario('setup_runs_first', { more: 'setup_command: node setup.js' }, (p) => {
+    // A setting left empty with a comment after it is empty, not the comment.
+    scenario('comment_only_values', { more: 'health_url:   # later\nsetup_command:   # optional: npm ci' }, (p) => {
+      p.write('check-exit', '1');
+      const r = p.run(...runCheck());
+      assert.doesNotMatch(r.stdout, /server: health_url/);
+      assert.match(r.stdout, /^FAIL check: check_command failed in a fresh worktree/m);
+      assert.match(r.stdout, /^\s+fix: .*set setup_command/m);
+    });
+
+    scenario('setup_runs_first',{ more: 'setup_command: node setup.js' }, (p) => {
       // setup.js leaves merged.txt in the worktree, so check.js logs "ran on merged" only when setup ran first, there.
       const out = JSON.stringify(p.outside.replace(/\\/g, '/'));
       fs.writeFileSync(path.join(p.root, 'setup.js'),

@@ -40,7 +40,8 @@ if ($LASTEXITCODE -ne 0 -or -not $root) { Write-Line FAIL git 'not inside a git 
 $root = $root.Trim()
 $cfg = Join-Path $root 'delivery.yml'
 $lines = if (Test-Path $cfg) { @(Get-Content $cfg | ForEach-Object { $_ -replace "`r$", '' }) } else { @() }
-function Get-Clean([string]$Value) { ($Value -replace '\s+#.*$', '').Trim() }
+# A value is the text before a " # comment"; a value that is only a comment (key:   # later) is empty.
+function Get-Clean([string]$Value) { $v = ($Value -replace '\s+#.*$', '').Trim(); if ($v.StartsWith('#')) { '' } else { $v } }
 function Get-Setting([string]$Key) {
   $line = $lines | Where-Object { $_ -match "^$([regex]::Escape($Key))\s*:" } | Select-Object -First 1
   if (-not $line) { return '' }
@@ -206,15 +207,29 @@ function Get-CommandWords([string]$Template, [string]$Model) {
   , $words.ToArray()
 }
 
-# Remove a probe worktree and its branch; a folder that is not a worktree is left alone ($false).
+# Whether git lists this exact folder as a worktree of this repository on the given pre-flight branch.
+function Test-ProbeWorktree([string]$Dir, [string]$Branch) {
+  $want = ($Dir -replace '\\', '/').ToLowerInvariant()
+  $path = ''
+  foreach ($l in @(git -C $root worktree list --porcelain 2>$null)) {
+    $l = "$l".TrimEnd("`r")
+    if ($l.StartsWith('worktree ')) { $path = ($l.Substring(9) -replace '\\', '/').ToLowerInvariant() }
+    elseif ($l -eq "branch refs/heads/$Branch" -and $path -eq $want) { return $true }
+  }
+  return $false
+}
+
+# Remove a probe worktree and its branch. Anything else at that path (a folder, another repository, a worktree on
+# another branch) is left alone ($false): only a worktree git lists on preflight/<slug> is ever removed.
 function Remove-Probe([string]$Dir, [string]$Branch) {
   if (Test-Path -LiteralPath $Dir) {
-    if (-not (Test-Path -LiteralPath (Join-Path $Dir '.git'))) { return $false }
+    if (-not (Test-ProbeWorktree $Dir $Branch)) { return $false }
     for ($i = 0; $i -lt 3 -and (Test-Path -LiteralPath $Dir); $i++) {
-      git -C $root worktree remove --force --force $Dir *> $null
-      if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
+      git -C $root worktree remove --force $Dir *> $null
       if (Test-Path -LiteralPath $Dir) { Start-Sleep -Seconds 1 }
     }
+    # Still there (a file held open): git has confirmed it is our probe worktree, so delete the folder.
+    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
   }
   git -C $root worktree prune *> $null
   git -C $root show-ref --verify --quiet "refs/heads/$Branch"
@@ -269,29 +284,33 @@ function Invoke-Probe([string]$Item, [string]$Tool, [string[]]$Words) {
   [void](Remove-Probe $dir $branch)
   if ($done) { $r.Ok = $true; return $r }
   $r.Output = $text
+  # Causes are read from the output without git's ref lines (a hash, then a ref name), whose hex digits and branch
+  # names would otherwise read as a 401, a 429 or "credit".
+  $scan = @($text -split "`n" | Where-Object { $_ -notmatch '^\s*[0-9a-fA-F]{40}\s' }) -join "`n"
   if ($timed) {
     $r.Message = "no answer within $timeoutS s"
     $r.Fix = "rerun with -Agent $Item and check the tool interactively; raise preflight_timeout_seconds if it is only slow"
-  } elseif ($text -match 'not logged in|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|(^|[^0-9])401([^0-9]|$)') {
-    # Not a bare "log in": gh's own "Failed to log in" inside the probe is not the agent tool's sign-in.
+  } elseif ($scan -match 'not logged in(?!to)|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|\b401\b') {
+    # Not a bare "log in", nor gh's "not logged into any GitHub hosts": gh's sign-in inside the probe is not the agent
+    # tool's.
     $f = $SigninFix[$Tool]; if (-not $f) { $f = "sign in to $Tool" }
     $r.Message = 'not signed in'; $r.Fix = "$f (for you to run)"
-  } elseif ($text -match 'credit|quota|usage limit|rate limit|(^|[^0-9])429([^0-9]|$)') {
+  } elseif ($scan -match 'credit|quota|usage limit|rate limit|\b429\b') {
     $r.Message = 'out of allowance'; $r.Fix = 'wait for the reset or give its jobs to an agent that passed'
-  } elseif ($text -match 'model.*(not found|not supported|does not exist|unknown|invalid)') {
+  } elseif ($scan -match 'model.*(not found|not supported|does not exist|unknown|invalid)') {
     $r.Message = 'model refused'; $r.Fix = 'update the tool (with your yes) or choose another model'
-  } elseif ($text -match 'requires approval|needs approval|approval required|was not approved') {
+  } elseif ($scan -match 'requires approval|needs approval|approval required|was not approved') {
     $r.Message = "the tool's permission mode stops it running commands"
     $r.Fix = "set agent_command_$Tool in delivery.yml with a permission mode that runs commands unattended (your choice; never a bypass option)"
-  } elseif ($text -match 'index\.lock') {
+  } elseif ($scan -match 'index\.lock') {
     $r.Message = "the tool's sandbox cannot write the repository's .git folder, which worktrees share"
     $r.Fix = "let the tool's sandbox write $root/.git (your choice)"
     if ($Tool -eq 'codex') { $r.Fix += ": add --add-dir $root/.git to agent_command_codex" }
-  } elseif ($text -match 'could not resolve host|network is unreachable|connection refused|unable to access|could not connect|failed to connect|through proxy') {
+  } elseif ($scan -match 'could not resolve host|network is unreachable|connection refused|unable to access|could not connect|failed to connect|through proxy') {
     $r.Message = "the tool's sandbox blocks the network"
     $r.Fix = "allow network in the tool's own sandbox setting (your choice), then set agent_command_$Tool in delivery.yml"
     if ($Tool -eq 'codex') { $r.Fix += ' (for codex: -c sandbox_workspace_write.network_access=true)' }
-  } elseif ($text -match 'access is denied|createprocess|operation not permitted|permission denied|blocked by (the )?sandbox') {
+  } elseif ($scan -match 'access is denied|createprocess|operation not permitted|permission denied|blocked by (the )?sandbox') {
     $r.Message = "the tool's sandbox blocks running commands"
     $r.Fix = "use the tool's documented sandbox setting for this machine (your choice; never a bypass option), then set agent_command_$Tool"
   } elseif ($code -eq 0) {
