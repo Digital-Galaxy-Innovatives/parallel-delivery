@@ -1,0 +1,13 @@
+{
+  "name": "agent-hub",
+  "version": "0.8.0",
+  "description": "Team hub for the agent monitor: one view-only dashboard of every developer's and device's shared sessions.",
+  "private": true,
+  "license": "MIT",
+  "bin": { "agent-hub": "src/index.js" },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/index.js serve",
+    "test": "node --test \"test/*.test.js\""
+  }
+}

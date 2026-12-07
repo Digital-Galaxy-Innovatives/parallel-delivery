@@ -20,6 +20,13 @@ the shared files, the data rules and the test server. If it is missing, run the 
 `delivery.example.yml` from this skill's folder, fill it in with the user, and stop until it is filled. Project rules
 in `AGENTS.md` (or `CLAUDE.md`) come first; this skill never overrides them.
 
+## Before starting stories: pre-flight
+
+Run `scripts/preflight.sh` (or `preflight.ps1`) from the project before the first story of a delivery run, and again
+when a session is blocked, a tool or model joins, or the user fixed something it reported. A FAIL outside the `agent`
+lines stops the run until fixed; an agent or model that FAILs gets no jobs until it passes. Tell the user each fix it
+names; never apply one that needs their yes. Read `references/preflight.md` the first time.
+
 ## The rules that always apply
 
 - **Decisions belong to the product owner** (named in `delivery.yml`). A choice that changes what the product does is

@@ -6,6 +6,65 @@
 - New `CONTRIBUTING.md`: one change per issue, branch and worktree; the areas that can be built in parallel; the
   shared files to claim; changes add to "Unreleased" here and leave `VERSION` to the release.
 
+## 0.9.0 (7 December 2026)
+
+- **Pre-flight** (`scripts/preflight.sh`, `scripts/preflight.ps1`): before stories start, checks the project (settings,
+  git, GitHub sign-in and push access, labels, the check and deploy programs, the test server, the defect form, the
+  monitor) and every agent tool and model taking part, for any tool, not only Codex. Each agent is checked for being
+  installed and signed in, then runs a small real task in a throwaway worktree (git, node, a commit, `gh`, a dry-run
+  push), so a sandbox that blocks commands or the network, an expired sign-in, a used-up allowance or a refused model
+  shows before a story fails on it. Each problem comes with a fix for the user; the script changes nothing itself.
+  `--quick` skips the real runs; `--run-check` also runs `setup_command` and `check_command` in a fresh worktree.
+- `delivery.yml`: `agents` (tool or tool:model), `agent_command_<tool>` (how a tool runs unattended; required for a tool
+  pre-flight does not know), `setup_command`, `preflight_timeout_seconds`.
+- The skill runs pre-flight before the first story and when a session is blocked; only agents and models that passed
+  get jobs, and unattended command-line jobs start with the same command pre-flight tested. New
+  `references/preflight.md`.
+- Unattended `claude` jobs started from the command line run with `--permission-mode auto` (Claude's own
+  classifier-reviewed mode, not `bypassPermissions`): in `acceptEdits` mode Claude stops at the first shell command, so
+  it could not run a story's check. Set `agent_command_claude` to choose another mode.
+
+## 0.8.0 (7 December 2026)
+
+- New: the team hub (`hub/`). One view-only dashboard of every developer's and device's shared sessions, grouped
+  project → developer → device, live. Sign-in with one team password; a token per device; TLS required off the hub's
+  own machine. A device silent for 3 minutes shows as offline.
+- The agent monitor can report to team hubs (`report` in its config). A session is sent only when its repository's
+  `origin` is listed for that hub by the developer and `delivery.yml` names the hub (`team_hub:`) in both the
+  session's checkout and the main checkout. Subagents follow the session that started them.
+- What is sent is an explicit allow-list of summary fields, redacted, with local paths rewritten (`<repo>`, `~`,
+  `…/last/two`), the OS user name removed and session keys hashed. Transcripts, later prompts, final messages,
+  background command output and file lists never leave the machine; a blocker's text can be the first line of a failed
+  tool's error.
+- Cards being sent are marked "shared" on the local dashboard; a hub that fails shows in the banner.
+- `delivery.example.yml`: `team_hub:`. `references/monitoring.md`: "Team hub".
+- Not built: sending messages to, or stopping, sessions from the hub.
+
+## 0.7.0 (7 December 2026)
+
+- The agent monitor shows background commands: Bash and PowerShell commands run with `run_in_background`, and Monitor
+  watches. Each session's or subagent's card says how many are running (and how many failed) and lists up to three
+  running ones with their age and last output line. Its detail lists them all with status, exit code and duration.
+  The card's own status is unchanged by them, so a dev server left running does not keep a session "running".
+- A command ends with its `<task-notification>`, or with the `[exited with code N]` / `[killed]` line at the end of
+  its output file. A subagent's notifications arrive in its parent's transcript and are routed back to the subagent.
+  A background test, lint or build run now reports its real result, read from its output file.
+- Fixed: a background task's notification was counted as a new prompt (shown as "Prompt: <task-notification>…"),
+  and starting a background test run recorded a bogus "test no errors reported" result.
+- `references/monitoring.md`: the snapshot's `background` field.
+
+## 0.6.0 (7 December 2026)
+
+- The agent monitor shows Claude subagents. Each one (Agent tool, background or not, and workflow agents) gets its own
+  card right after the session that started it, with its own status, branch, plan, tests and final message. It is named
+  after the description it was started with. The parent's card says how many of its subagents are running. Before,
+  builders started as background subagents did not appear at all.
+- A subagent's status comes from its own transcript and the `.meta.json` beside it: finished when the meta file says
+  so or it hands its result back, otherwise alive while its parent's process is. A stopped subagent reads as **ended**,
+  not **failed**. Its PID is its parent's.
+- **Show / Hide subagents** in the toolbar; `--no-subagents` (or `AMD_NO_SUBAGENTS=1`) stops tracking them.
+- `references/monitoring.md`: the snapshot's `parentKey` and `subagent` fields.
+
 ## 0.5.1 (6 December 2026)
 
 - `wait-and-merge` was run against real GitHub for the first time, on a scratch repository, both versions: merge and

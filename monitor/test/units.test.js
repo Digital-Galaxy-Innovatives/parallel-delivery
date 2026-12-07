@@ -159,3 +159,22 @@ test('git: reads branch from HEAD, worktree .git file, detached HEAD — without
   assert.equal(readGitInfo(path.join(root, 'gone')).exists, false);
   assert.equal(readGitInfo(null).branch, null);
 });
+
+test('report config: tokenEnv, https only, loopback http allowed, bad entries refused', () => {
+  const { loadConfig } = require('../src/config');
+  const fsx = require('node:fs');
+  const px = require('node:path');
+  const dir = require('./helpers').tmpdir('amd-cfg-');
+  const load = (obj, env = {}) => {
+    const f = px.join(dir, `c${Math.random().toString(36).slice(2)}.json`);
+    fsx.writeFileSync(f, JSON.stringify(obj));
+    return loadConfig({ argv: ['--config', f], env });
+  };
+  const c = load({ report: { hubs: [{ url: 'https://Hub.example.com/', tokenEnv: 'T', projects: ['GitHub.com/Org/Repo', 'git@github.com:Org/Other.git'] }] } }, { T: 'abc' });
+  assert.deepEqual(c.report.hubs[0], { url: 'https://hub.example.com', token: 'abc', projects: ['github.com/org/repo', 'github.com/org/other'] });
+  assert.throws(() => load({ report: { hubs: [{ url: 'http://hub.example.com', token: 'x', projects: [] }] } }), /https/);
+  assert.equal(load({ report: { hubs: [{ url: 'http://127.0.0.1:9', token: 'x', projects: [] }] } }).report.hubs.length, 1);
+  assert.throws(() => load({ report: { hubs: [{ url: 'https://h.example.com', projects: [] }] } }), /token/);
+  assert.throws(() => load({ report: { hubs: [{ url: 'https://h.example.com', tokenEnv: 'MISSING', projects: [] }] } }), /token/);
+  assert.equal(load({}).report, null);
+});

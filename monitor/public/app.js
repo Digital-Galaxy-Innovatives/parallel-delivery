@@ -54,6 +54,8 @@
     agent: '',
     project: loadPref('project'),
     group: 'project',
+    subs: loadPref('subs') || 'show', // 'show' | 'hide' Claude subagents
+    children: new Map(), // parentKey -> [subagent summaries], rebuilt on every render
     selected: null,
     detail: null,
     connected: false,
@@ -77,10 +79,11 @@
   const title = (s) => (s.name || (s.task || '').split('\n')[0] || s.id.slice(0, 8)).slice(0, 160);
 
   // ---- filtering ----
+  const inScope = (s) => (!state.agent || s.agent === state.agent) && !(state.subs === 'hide' && s.subagent);
   function visible() {
     const q = state.q.trim().toLowerCase();
     return [...state.sessions.values()].filter((s) => {
-      if (state.agent && s.agent !== state.agent) return false;
+      if (!inScope(s)) return false;
       if (state.project && projectOf(s) !== state.project) return false;
       if (state.tab === 'active' && FINISHED.has(s.status) && !s.blocked) return false;
       if (state.tab === 'attention' && !(ATTENTION.has(s.status) || s.blocked)) return false;
@@ -95,6 +98,83 @@
   const urgency = (s) => (s.blocked && !FINISHED.has(s.status) ? -1 : STATUS[s.status] ? STATUS[s.status].rank : 9);
   const byUrgency = (a, b) => urgency(a) - urgency(b) || (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
 
+  /**
+   * Keeps each subagent right after the session that started it. A family sorts by its most urgent
+   * member, so a quiet parent with a running subagent still rises with the running cards. A subagent
+   * whose parent is not in the list (filtered out, or in another group) stands on its own.
+   */
+  function orderFamilies(items) {
+    const keys = new Set(items.map((s) => s.key));
+    const kids = new Map();
+    const roots = [];
+    for (const s of items) {
+      if (s.parentKey && keys.has(s.parentKey)) {
+        if (!kids.has(s.parentKey)) kids.set(s.parentKey, []);
+        kids.get(s.parentKey).push(s);
+      } else roots.push(s);
+    }
+    const fam = (r) => [r, ...(kids.get(r.key) || []).sort(byUrgency)];
+    const rank = (members) => ({ u: Math.min(...members.map(urgency)), t: Math.max(...members.map((m) => m.lastActivityAt || 0)) });
+    return roots
+      .map((r) => { const m = fam(r); return { m, ...rank(m) }; })
+      .sort((a, b) => a.u - b.u || b.t - a.t)
+      .flatMap((f) => f.m);
+  }
+
+  function indexChildren() {
+    state.children = new Map();
+    for (const s of state.sessions.values()) {
+      if (!s.parentKey) continue;
+      if (!state.children.has(s.parentKey)) state.children.set(s.parentKey, []);
+      state.children.get(s.parentKey).push(s);
+    }
+  }
+  const LIVE = new Set(['running', 'waiting', 'stalled']);
+
+  // ---- background commands (Bash/PowerShell run_in_background, Monitor watches) ----
+  const BG = {
+    running: { glyph: '▶', cls: 'act', label: 'running' },
+    completed: { glyph: '✓', cls: 'done', label: 'completed' },
+    failed: { glyph: '✕', cls: 'bad', label: 'failed' },
+    stopped: { glyph: '■', cls: 'pend', label: 'stopped' },
+    ended: { glyph: '–', cls: 'pend', label: 'no longer running' },
+  };
+  const bgName = (t) => t.description || (t.command || '').split('\n')[0] || t.id;
+  const dur = (ms) => {
+    if (ms == null || ms < 0) return null;
+    const sec = Math.round(ms / 1000);
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    return m < 60 ? `${m}m ${sec % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+  };
+  function bgChips(s) {
+    const b = s.background;
+    if (!b || !b.total) return [];
+    return [
+      b.running ? h('span', { class: 'chip bgc', title: 'Background shell commands and Monitor watches still running', text: `${b.running} command${b.running === 1 ? '' : 's'} running` }) : null,
+      b.recentFailed ? h('span', { class: 'chip warn', title: `Background commands that exited non-zero in the last hour (${b.failed} in all)`, text: `${b.recentFailed} command${b.recentFailed === 1 ? '' : 's'} failed` }) : null,
+    ];
+  }
+  function bgRunning(s) {
+    const b = s.background;
+    if (!b || !b.running) return null;
+    const items = b.items.filter((t) => t.status === 'running').slice(0, 3);
+    return h('div', { class: 'bgl' }, items.map((t) =>
+      h('div', { class: 'bgi', title: [t.command, t.lastLine].filter(Boolean).join('\n') },
+        h('span', { class: 'k', text: t.kind === 'monitor' ? '◉ ' : '⟳ ' }),
+        h('span', { class: 'n', text: bgName(t) }),
+        t.startedAt ? h('span', { class: 'm', text: ` · ${ago(t.startedAt).replace(' ago', '')}` }) : null,
+        t.lastLine ? h('span', { class: 'm', text: ` · ${t.lastLine}` }) : null,
+      )),
+      b.running > items.length ? h('div', { class: 'bgi m', text: `+${b.running - items.length} more` }) : null,
+    );
+  }
+
+  function childCounts(key) {
+    const kids = state.children.get(key) || [];
+    return { total: kids.length, live: kids.filter((k) => LIVE.has(k.status)).length };
+  }
+
   // ---- rendering ----
   let raf = 0;
   const schedule = () => {
@@ -102,7 +182,7 @@
   };
 
   function renderTabs() {
-    const all = [...state.sessions.values()].filter((s) => (!state.agent || s.agent === state.agent) && (!state.project || projectOf(s) === state.project));
+    const all = [...state.sessions.values()].filter((s) => inScope(s) && (!state.project || projectOf(s) === state.project));
     const count = {
       active: all.filter((s) => !FINISHED.has(s.status) || s.blocked).length,
       attention: all.filter((s) => ATTENTION.has(s.status) || s.blocked).length,
@@ -122,7 +202,7 @@
   function renderProjects() {
     const counts = new Map();
     for (const s of state.sessions.values()) {
-      if (state.agent && s.agent !== state.agent) continue;
+      if (!inScope(s)) continue;
       counts.set(projectOf(s), (counts.get(projectOf(s)) || 0) + 1);
     }
     if (state.project && !counts.has(state.project) && state.sessions.size) {
@@ -153,29 +233,44 @@
     return h('span', { class: 'chip ' + (bad ? 'warn' : ok ? 'ok' : ''), title: `${t.kind}: ${t.summary}\n${t.command}` }, `${bad ? '✕' : ok ? '✓' : '·'} ${t.kind} ${t.summary}`.slice(0, 60));
   }
 
+  /** Team hubs this session is being sent to (from the reporter's status in meta). */
+  function sharedTo(key) {
+    const r = state.meta && state.meta.report;
+    return r ? r.filter((x) => (x.sharedKeys || []).includes(key)).map((x) => x.url) : [];
+  }
+
   function card(s) {
     const st = STATUS[s.status] || STATUS.ended;
     const act = s.activity || {};
     const pidLabel = s.pid ? `${s.pidConfidence === 'best-effort' ? '~' : ''}pid ${s.pid}` : null;
-    const live = s.status === 'running' || s.status === 'waiting' || s.status === 'stalled';
+    const pidTitle = s.pidConfidence === 'best-effort' ? 'PID matched by start time — best effort' : s.pidConfidence === 'parent' ? 'PID of the session this subagent runs inside' : 'PID from the agent’s own registry';
+    const live = LIVE.has(s.status);
+    const parent = s.parentKey ? state.sessions.get(s.parentKey) : null;
+    const kids = childCounts(s.key);
     const el = h(
       'article',
-      { class: `card s-${s.status}${s.blocked ? ' blocked' : ''}${state.selected === s.key ? ' sel' : ''}`, tabindex: '0', role: 'button', 'data-key': s.key, 'aria-label': `${AGENT_NAME[s.agent] || s.agent} session ${title(s)}, ${st.label}`, onclick: () => openDrawer(s.key), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDrawer(s.key); } } },
+      { class: `card s-${s.status}${s.subagent ? ' sub' : ''}${s.blocked ? ' blocked' : ''}${state.selected === s.key ? ' sel' : ''}`, tabindex: '0', role: 'button', 'data-key': s.key, 'aria-label': `${AGENT_NAME[s.agent] || s.agent} ${s.subagent ? 'subagent' : 'session'} ${title(s)}, ${st.label}`, onclick: () => openDrawer(s.key), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDrawer(s.key); } } },
       h('div', { class: 'row' },
         h('span', { class: 'agent ' + s.agent, text: AGENT_NAME[s.agent] || s.agent }),
         s.headless ? h('span', { class: 'chip', text: 'headless' }) : null,
+        s.subagent ? h('span', { class: 'chip subc', title: [s.subagent.type, s.subagent.background ? 'background' : 'foreground', s.subagent.workflow ? `workflow ${s.subagent.workflow}` : null].filter(Boolean).join(' · '), text: s.subagent.workflow ? 'workflow agent' : 'subagent' }) : null,
+        sharedTo(s.key).length ? h('span', { class: 'chip shared', title: `Sent to ${sharedTo(s.key).join(', ')}`, text: 'shared' }) : null,
+        kids.total ? h('span', { class: 'chip subc', title: `${kids.total} subagent(s) in the last ${state.meta ? state.meta.historyHours : 24}h`, text: kids.live ? `${kids.live} subagent${kids.live === 1 ? '' : 's'} running` : `${kids.total} subagent${kids.total === 1 ? '' : 's'}` }) : null,
         h('span', { class: 'spacer' }),
         h('span', { class: 'pill' }, h('span', { class: 'g', 'aria-hidden': 'true', text: st.glyph }), st.label),
       ),
       h('div', { class: 'title', text: title(s) }),
+      s.subagent ? h('div', { class: 'parent', title: parent ? 'Started by this session' : 'The session that started it is not tracked' , text: `↳ from ${parent ? title(parent) : s.subagent.parentId.slice(0, 8)}` }) : null,
       h('div', { class: 'chips' },
         s.branch ? h('span', { class: 'chip br', title: 'Git branch (read from .git/HEAD)', text: (s.detached ? '⌖ ' : '⎇ ') + s.branch }) : null,
         s.worktree ? h('span', { class: 'chip', title: s.cwd || '', text: 'wt ' + s.worktree }) : null,
-        pidLabel ? h('span', { class: 'chip', title: s.pidConfidence === 'best-effort' ? 'PID matched by start time — best effort' : 'PID from the agent’s own registry', text: pidLabel }) : null,
+        pidLabel ? h('span', { class: 'chip', title: pidTitle, text: pidLabel }) : null,
         s.model ? h('span', { class: 'chip', text: s.model }) : null,
+        ...bgChips(s),
       ),
       s.statusReason && (live || s.status === 'failed' || s.status === 'interrupted') ? h('div', { class: 'reason' + (s.status === 'failed' || s.status === 'interrupted' ? ' bad' : ''), text: s.statusReason }) : null,
       act.text ? h('div', { class: 'activity', title: act.text }, h('span', { class: 'k', text: act.inFlight && live ? '▸ ' : '' }), act.text) : null,
+      bgRunning(s),
       planBlock(s),
       s.blockers.length ? h('div', { class: 'bl', title: s.blockers.map((b) => b.text).join('\n'), text: `⚠ ${s.blockers[s.blockers.length - 1].text}` }) : null,
       h('div', { class: 'foot' },
@@ -196,7 +291,9 @@
   const groupCache = new Map(); // name -> {section, head, grid}
 
   function cardFor(s) {
-    const sig = state.raw.get(s.key) + (state.selected === s.key ? '|sel' : '');
+    const kids = childCounts(s.key);
+    const parent = s.parentKey ? state.sessions.get(s.parentKey) : null;
+    const sig = state.raw.get(s.key) + (state.selected === s.key ? '|sel' : '') + `|${kids.total}/${kids.live}|${parent ? title(parent) : ''}`;
     const hit = cardCache.get(s.key);
     if (hit && hit.sig === sig) return hit.node;
     const node = card(s);
@@ -211,9 +308,10 @@
   }
 
   function render() {
+    indexChildren();
     renderProjects();
     renderTabs();
-    const list = visible().sort(byUrgency);
+    const list = orderFamilies(visible());
     const main = $('#main');
     for (const k of [...cardCache.keys()]) if (!state.sessions.has(k)) cardCache.delete(k);
 
@@ -240,7 +338,8 @@
         if (!groups.has(k)) groups.set(k, []);
         groups.get(k).push(s);
       }
-      const ordered = [...groups.entries()].sort((a, b) => byUrgency(a[1][0], b[1][0]) || a[0].localeCompare(b[0]));
+      for (const [k, items] of groups) groups.set(k, orderFamilies(items));
+      const ordered = [...groups.entries()].sort((a, b) => Math.min(...a[1].map(urgency)) - Math.min(...b[1].map(urgency)) || a[0].localeCompare(b[0]));
       const sections = ordered.map(([name, items]) => {
         let g = groupCache.get(name);
         if (!g) {
@@ -249,7 +348,9 @@
           groupCache.set(name, g);
         }
         const branches = new Set(items.map((i) => i.branch).filter(Boolean)).size;
-        const label = `${items.length} session${items.length === 1 ? '' : 's'} · ${branches} branch${branches === 1 ? '' : 'es'}`;
+        const subs = items.filter((i) => i.subagent).length;
+        const top = items.length - subs;
+        const label = `${top} session${top === 1 ? '' : 's'}${subs ? ` · ${subs} subagent${subs === 1 ? '' : 's'}` : ''} · ${branches} branch${branches === 1 ? '' : 'es'}`;
         if (g.head.dataset.sig !== name + label) {
           g.head.replaceChildren(name, h('span', { class: 'n', text: label }));
           g.head.dataset.sig = name + label;
@@ -271,7 +372,11 @@
     if (m && m.processScan && !m.processScan.ok && m.processScan.error) {
       b.hidden = false;
       b.textContent = 'Process scan unavailable — liveness is being inferred from log activity only. ' + (m.processScan.error || '');
-    } else b.hidden = true;
+    } else {
+      const bad = ((m && m.report) || []).filter((x) => !x.ok && x.lastError);
+      b.hidden = !bad.length;
+      if (bad.length) b.textContent = bad.map((x) => `Team hub ${x.url}: ${x.lastError}`).join(' · ');
+    }
   }
 
   // ---- drawer ----
@@ -333,7 +438,26 @@
     const tests = s.tests && s.tests.length ? h('ul', { class: 'list' }, [...s.tests].reverse().map((t) => h('li', { title: t.command }, h('span', { class: 'ic ' + (t.status === 'passed' ? 'done' : t.status === 'failed' ? 'bad' : 'pend'), text: t.status === 'passed' ? '✓' : t.status === 'failed' ? '✕' : '·' }), h('span', { class: 'tx', text: `${t.kind}: ${t.summary}${t.durationMs ? ` · ${(t.durationMs / 1000).toFixed(1)}s` : ''}` }), h('span', { class: 't', text: clock(t.ts) })))) : null;
     const blk = s.blockers && s.blockers.length ? h('ul', { class: 'list' }, [...s.blockers].reverse().map((b) => h('li', null, h('span', { class: 'ic ' + (b.open ? (b.severity === 'blocking' ? 'bad' : 'warn') : 'pend'), text: b.open ? '⚠' : '✓' }), h('span', { class: 'tx', text: `${b.kind}: ${b.text}${b.open ? '' : ' (resolved)'}` }), h('span', { class: 't', text: clock(b.ts) })))) : null;
     const tl = s.timeline && s.timeline.length ? h('ul', { class: 'list tl' }, [...s.timeline].reverse().slice(0, 80).map((e) => h('li', null, h('span', { class: 'k ' + e.kind, text: e.kind }), h('span', { class: 'tx', text: `${clock(e.ts)}  ${e.text}` })))) : null;
+    const bgItems = s.background && s.background.items.length ? h('ul', { class: 'list' }, s.background.items.map((t) => {
+      const b = BG[t.status] || BG.ended;
+      const took = dur(t.endedAt && t.startedAt ? t.endedAt - t.startedAt : t.status === 'running' && t.startedAt ? Date.now() - t.startedAt : null);
+      const meta = [t.kind === 'monitor' ? 'watch' : null, b.label, t.exitCode != null ? `exit ${t.exitCode}` : null, took].filter(Boolean).join(' · ');
+      return h('li', { title: [t.command, t.lastLine].filter(Boolean).join('\n') },
+        h('span', { class: 'ic ' + b.cls, text: b.glyph }),
+        h('span', { class: 'tx' }, bgName(t), h('span', { class: 'bgm', text: `  ${meta}` }), t.lastLine ? h('span', { class: 'bgo', text: t.lastLine }) : null),
+        h('span', { class: 't', text: clock(t.startedAt) }));
+    })) : null;
     const files = s.files && s.files.length ? h('ul', { class: 'list' }, s.files.slice(0, 40).map((f) => h('li', null, h('span', { class: 'ic pend', text: '✎' }), h('span', { class: 'tx', text: f }), h('span')))) : null;
+
+    const link = (k) => {
+      const o = state.sessions.get(k);
+      const ost = o ? STATUS[o.status] || STATUS.ended : null;
+      return h('li', null, h('span', { class: 'ic ' + (o && LIVE.has(o.status) ? 'act' : o && o.status === 'completed' ? 'done' : 'pend'), text: ost ? ost.glyph : '·' }),
+        h('button', { class: 'lnk', onclick: () => openDrawer(k), text: o ? title(o) : k }), h('span', { class: 't', text: ost ? ost.label : '' }));
+    };
+    const kidKeys = (state.children.get(s.key) || []).sort(byUrgency).map((k) => k.key);
+    const subList = kidKeys.length ? h('ul', { class: 'list' }, kidKeys.slice(0, 60).map(link)) : null;
+    const parentList = s.parentKey && state.sessions.has(s.parentKey) ? h('ul', { class: 'list' }, link(s.parentKey)) : null;
 
     const kv = (pairs) => h('dl', { class: 'kv' }, pairs.filter((p) => p[1] != null && p[1] !== '').map(([k, v]) => [h('dt', { text: k }), h('dd', { text: String(v) })]));
 
@@ -348,20 +472,26 @@
         h('h2', { text: title(s) }),
         s.statusReason ? h('div', { class: 'reason' + (s.status === 'failed' ? ' bad' : ''), text: s.statusReason }) : null,
       ),
-      s.task ? h('section', { class: 'sec' }, h('h3', { text: 'Task' }), h('div', { class: 'task', text: s.task })) : null,
+      section('Started by', parentList),
+      s.task ? h('section', { class: 'sec' }, h('h3', { text: s.subagent ? 'Brief' : 'Task' }), h('div', { class: 'task', text: s.task })) : null,
       s.finalMessage ? h('section', { class: 'sec' }, h('h3', { text: 'Final message' }), h('div', { class: 'task', text: s.finalMessage })) : null,
       section(`Plan · ${s.plan.done}/${s.plan.total}`, plan),
+      section(`Subagents · ${kidKeys.length}`, subList, kidKeys.length > 60 ? `Showing 60 of ${kidKeys.length}` : null),
       section('Blockers', blk, s.unresolvedAtEnd ? `${s.unresolvedAtEnd} issue(s) were still open when this session ended.` : null),
       section('Tests & checks', tests),
       section('Milestones', ms),
+      section(`Background commands · ${s.background ? s.background.total : 0}`, bgItems, s.background && s.background.total > s.background.items.length ? `Showing ${s.background.items.length} of ${s.background.total}` : null),
       section('Files changed', files, s.counts.files > 40 ? `Showing 40 of ${s.counts.files}` : null),
       section('Where', kv([
         ['Project', s.project], ['Worktree', s.worktree], ['Branch', s.branch ? s.branch + (s.detached ? ' (detached)' : '') : null], ['Directory', s.cwd],
-        ['PID', s.pid ? `${s.pid}${s.pidConfidence === 'best-effort' ? ' (best effort, matched by start time)' : ''}` : 'unknown'],
+        ['PID', s.pid ? `${s.pid}${s.pidConfidence === 'best-effort' ? ' (best effort, matched by start time)' : s.pidConfidence === 'parent' ? ' (the parent session’s process)' : ''}` : 'unknown'],
         ['Process', s.alive === true ? 'running' : s.alive === false ? 'not running' : 'unknown'],
       ])),
       section('Session', kv([
-        ['Session ID', s.id], ['Mode', [s.kind, s.entrypoint].filter(Boolean).join(' · ')], ['Model', s.model], ['Version', s.version], ['Permissions', s.permissionMode],
+        [s.subagent ? 'Subagent ID' : 'Session ID', s.subagent ? s.subagent.agentId : s.id],
+        ['Subagent type', s.subagent ? [s.subagent.type, s.subagent.background ? 'background' : 'foreground'].filter(Boolean).join(' · ') : null],
+        ['Workflow run', s.subagent ? s.subagent.workflow : null],
+        ['Mode', [s.kind, s.entrypoint].filter(Boolean).join(' · ')], ['Model', s.model], ['Version', s.version], ['Permissions', s.permissionMode],
         ['Started', s.startedAt ? new Date(s.startedAt).toLocaleString() : null], ['Last activity', s.lastActivityAt ? new Date(s.lastActivityAt).toLocaleString() : null],
         ['Tool calls', `${s.counts.tools} (${s.counts.errors} failed)`], ['Turns', s.counts.turns],
         ['Tokens', s.tokens ? `in ${kfmt(s.tokens.input)} · cached ${kfmt(s.tokens.cacheRead)} · out ${kfmt(s.tokens.output)}` : null],
@@ -369,7 +499,7 @@
         ['Log file', s.source],
       ]), s.historyTruncated ? 'This transcript is very large; only its beginning and most recent part were read.' : null),
       detail ? section('Recent activity', tl) : h('section', { class: 'sec' }, h('div', { class: 'note', text: 'Loading timeline…' })),
-      h('div', { class: 'sec' }, h('div', { class: 'note', text: 'Read-only view. Nothing here can send input to or stop this session.' })),
+      h('div', { class: 'sec' }, h('div', { class: 'note', text: `Read-only view. Nothing here can send input to or stop this ${s.subagent ? 'subagent' : 'session'}.` })),
     ];
     body.replaceChildren(...parts.filter(Boolean)); // replaceChildren would print a literal "null"
   }
@@ -414,6 +544,8 @@
   $('#project').addEventListener('change', (e) => { state.project = e.target.value; savePref('project', state.project); schedule(); });
   $('#agent').addEventListener('change', (e) => { state.agent = e.target.value; schedule(); });
   $('#group').addEventListener('change', (e) => { state.group = e.target.value; schedule(); });
+  $('#subs').value = state.subs;
+  $('#subs').addEventListener('change', (e) => { state.subs = e.target.value; savePref('subs', state.subs === 'show' ? '' : state.subs); schedule(); });
   $('#scrim').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.selected) closeDrawer(); });
   // keep "5s ago" labels moving without re-rendering the whole page

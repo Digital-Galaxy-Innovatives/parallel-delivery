@@ -2,6 +2,8 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { normalizeRemote } = require('./git');
+const { normHubUrl } = require('./share');
 
 /**
  * Nothing project-specific lives here. Everything comes from defaults, an optional JSON file
@@ -15,6 +17,7 @@ const DEFAULTS = {
   codexHome: path.join(os.homedir(), '.codex'),
   enableClaude: true,
   enableCodex: true,
+  claudeSubagents: true, // also track Claude subagents (each shown under the session that started it)
   historyHours: 24, // sessions untouched for longer than this are not tracked
   pollMs: 1000, // tail active sessions this often
   idlePollMs: 10000, // tail ended/dormant sessions this often
@@ -69,12 +72,14 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
   if (env.AMD_ALLOW_REMOTE != null) cfg.allowRemote = bool(env.AMD_ALLOW_REMOTE);
   if (env.AMD_DISABLE_CODEX != null) cfg.enableCodex = !bool(env.AMD_DISABLE_CODEX);
   if (env.AMD_DISABLE_CLAUDE != null) cfg.enableClaude = !bool(env.AMD_DISABLE_CLAUDE);
+  if (env.AMD_NO_SUBAGENTS != null) cfg.claudeSubagents = !bool(env.AMD_NO_SUBAGENTS);
 
   for (const k of ['host', 'claudeHome', 'codexHome']) if (flags[k] !== undefined) cfg[k] = String(flags[k]);
   for (const k of ['port', 'historyHours', 'pollMs', 'stallMinutes']) if (flags[k] !== undefined) cfg[k] = Number(flags[k]);
   if (flags.allowRemote) cfg.allowRemote = true;
   if (flags.noCodex) cfg.enableCodex = false;
   if (flags.noClaude) cfg.enableClaude = false;
+  if (flags.noSubagents) cfg.claudeSubagents = false;
   cfg.once = !!flags.once;
   cfg.help = !!(flags.help || flags.h);
 
@@ -86,11 +91,35 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
   cfg.codexHome = path.resolve(cfg.codexHome);
   cfg.stallMs = cfg.stallMinutes * 60000;
   cfg.historyMs = cfg.historyHours * 3600000;
+  cfg.report = normalizeReport(cfg.report, env);
   return cfg;
+}
+
+/**
+ * The config file's `report` block: which team hubs to send shared sessions to. Only from the
+ * config file (it names projects and holds tokens). https only, except a loopback hub for testing.
+ */
+function normalizeReport(raw, env = {}) {
+  if (!raw || !Array.isArray(raw.hubs) || !raw.hubs.length) return null;
+  const hubs = raw.hubs.map((h, i) => {
+    const where = `report.hubs[${i}]`;
+    let u;
+    try {
+      u = new URL(String(h.url));
+    } catch {
+      throw new Error(`${where}: url is not a URL`);
+    }
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback(u.hostname))) throw new Error(`${where}: the hub must use https`);
+    const token = h.token || (h.tokenEnv ? env[h.tokenEnv] : null);
+    if (!token) throw new Error(`${where}: no token (set token, or tokenEnv naming a set environment variable)`);
+    const projects = (Array.isArray(h.projects) ? h.projects : []).map((p) => normalizeRemote(p) || normalizeRemote(`https://${p}`) || String(p).toLowerCase());
+    return { url: normHubUrl(u.href), token: String(token), projects };
+  });
+  return { hubs };
 }
 
 function isLoopback(host) {
   return host === 'localhost' || host === '::1' || host === '[::1]' || /^127\./.test(host);
 }
 
-module.exports = { loadConfig, DEFAULTS, isLoopback };
+module.exports = { loadConfig, DEFAULTS, isLoopback, normalizeReport };

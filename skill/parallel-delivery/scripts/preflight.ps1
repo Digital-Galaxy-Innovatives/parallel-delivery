@@ -1,0 +1,390 @@
+# Pre-flight readiness check: is the project, and every agent tool and model taking part, ready for a delivery run?
+# Reads delivery.yml. Checks the settings, git, GitHub, labels, the check and deploy commands, the test server and the
+# agent monitor, then each agent: installed, signed in, and a small real run in a throwaway worktree (the probe).
+# It reports and suggests fixes; it never installs, updates, signs in, changes a setting or pushes.
+param([switch]$Quick, [string]$Agent = '', [switch]$RunCheck, [switch]$Help)
+$ErrorActionPreference = 'Continue'
+if ($Help) {
+  @'
+Usage: preflight.ps1 [-Quick] [-Agent <tool or tool:model>] [-RunCheck]
+
+  -Quick      skip the probe runs (no allowance used): only installed and signed-in checks for each agent
+  -Agent X    check only this agent (it need not be listed in agents: in delivery.yml)
+  -RunCheck   also run setup_command and check_command in a fresh worktree of the working branch
+
+Each line is OK, WARN or FAIL. Exit codes: 0 ready (no FAIL), 1 not ready.
+The probe spends a little of each agent's allowance; its worktree is created beside the project and removed after.
+'@
+  exit 0
+}
+
+$script:problems = 0
+$script:passed = [System.Collections.Generic.List[string]]::new()
+function Write-Line([string]$Status, [string]$Area, [string]$Message, [string]$Fix = '') {
+  [Console]::Out.WriteLine(('{0,-4} {1}: {2}' -f $Status, $Area, $Message))
+  if ($Fix) { [Console]::Out.WriteLine("       fix: $Fix") }
+  if ($Status -eq 'FAIL') { $script:problems++ }
+}
+function Write-Summary {
+  $list = if ($script:passed.Count) { $script:passed -join ', ' } else { 'none' }
+  $note = if ($Quick) { ' Probes skipped (--quick).' } else { '' }
+  if ($script:problems -eq 0) { [Console]::Out.WriteLine("Ready. Agents that passed: $list.$note"); exit 0 }
+  $word = if ($script:problems -eq 1) { 'problem' } else { 'problems' }
+  [Console]::Out.WriteLine("Not ready: $($script:problems) $word. Agents that passed: $list.$note"); exit 1
+}
+function Test-Program([string]$Name) { [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
+function Get-FirstWord([string]$Text) { (($Text.Trim()) -split '\s+')[0] }
+
+$root = (git rev-parse --show-toplevel 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $root) { Write-Line FAIL git 'not inside a git repository' 'run it from the project folder'; Write-Summary }
+$root = $root.Trim()
+$cfg = Join-Path $root 'delivery.yml'
+$lines = if (Test-Path $cfg) { @(Get-Content $cfg | ForEach-Object { $_ -replace "`r$", '' }) } else { @() }
+# A value is the text before a " # comment"; a value that is only a comment (key:   # later) is empty.
+function Get-Clean([string]$Value) { $v = ($Value -replace '\s+#.*$', '').Trim(); if ($v.StartsWith('#')) { '' } else { $v } }
+function Get-Setting([string]$Key) {
+  $line = $lines | Where-Object { $_ -match "^$([regex]::Escape($Key))\s*:" } | Select-Object -First 1
+  if (-not $line) { return '' }
+  return Get-Clean ($line -replace "^$([regex]::Escape($Key))\s*:\s*", '')
+}
+function Get-Label([string]$Key) {
+  $in = $false
+  foreach ($l in $lines) {
+    if ($l -match '^labels:') { $in = $true; continue }
+    if ($in -and $l -match '^[^\s#]') { break }
+    if ($in -and $l -match "^\s+$Key\s*:\s*(.*)$") { return Get-Clean $Matches[1] }
+  }
+  return ''
+}
+
+# ---- 1. settings ----
+if (-not (Test-Path $cfg)) {
+  Write-Line FAIL settings "no delivery.yml at $root" "copy delivery.example.yml from the skill's folder and fill it in"
+  Write-Summary
+}
+$missing = @('working_branch', 'release_branch', 'check_command', 'merge_working_branch_by') | Where-Object { -not (Get-Setting $_) }
+if ($missing) {
+  Write-Line FAIL settings "delivery.yml leaves empty: $($missing -join ' ')" 'fill them in (delivery.example.yml explains each)'
+} else {
+  $ph = @()
+  if ((Get-Setting 'project') -eq 'My Project') { $ph += 'project: My Project' }
+  if ($lines -match 'test\.example\.com') { $ph += 'test.example.com' }
+  if ($ph) { Write-Line WARN settings "delivery.yml still has example values: $($ph -join ', ')" "replace them with the project's own" }
+  else { Write-Line OK settings 'delivery.yml has the settings the scripts need' }
+}
+$working = Get-Setting 'working_branch'; if (-not $working) { $working = 'dev' }
+
+# ---- 2. git ----
+git -C $root ls-remote --exit-code origin "refs/heads/$working" *> $null
+if ($LASTEXITCODE -eq 0) { Write-Line OK git "origin answers and has $working" }
+else { Write-Line FAIL git "origin does not answer, or has no branch $working" 'check the remote (git remote -v), the network, and working_branch' }
+
+# ---- 3. GitHub ----
+$ghOk = $false
+if (-not (Test-Program gh)) {
+  Write-Line FAIL github 'gh is not installed' 'install the GitHub CLI (https://cli.github.com), then gh auth login'
+} else {
+  gh auth status *> $null
+  if ($LASTEXITCODE -ne 0) { Write-Line FAIL github 'gh is not signed in' 'gh auth login (for you to run)' }
+  else {
+    $perm = ''
+    $json = gh repo view --json viewerPermission 2>$null
+    if ($LASTEXITCODE -eq 0 -and $json) { $perm = (($json -join "`n") | ConvertFrom-Json).viewerPermission }
+    if ($perm -in 'WRITE', 'MAINTAIN', 'ADMIN') { Write-Line OK github "signed in, with push access ($perm)"; $ghOk = $true }
+    elseif (-not $perm) { Write-Line FAIL github 'gh cannot read this repository' 'check the remote and that your account can see the repository' }
+    else { Write-Line FAIL github "no push access to the repository (permission $perm)" "ask the repository's owner for write access" }
+  }
+}
+
+# ---- 4. labels ----
+if ($ghOk) {
+  $json = gh label list --limit 200 --json name 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    $names = @((($json -join "`n") | ConvertFrom-Json) | ForEach-Object { $_.name })
+    $gone = @()
+    foreach ($key in 'agent_ready', 'human_only', 'needs_decision') {
+      $l = Get-Label $key; if (-not $l) { $l = $key -replace '_', '-' }
+      if ($names -notcontains $l) { $gone += $l }
+    }
+    if (-not $gone) { Write-Line OK labels "the board's labels exist" }
+    else { Write-Line WARN labels "missing on the repository: $($gone -join ' ')" (($gone | ForEach-Object { "gh label create $_" }) -join '; ') }
+  } else { Write-Line WARN labels "could not list the repository's labels" 'gh label list' }
+}
+
+# ---- 5. check command ----
+$check = Get-Setting 'check_command'
+if ($check) {
+  $prog = Get-FirstWord $check
+  if (Test-Program $prog) { Write-Line OK check "check_command's program $prog is installed" }
+  else { Write-Line FAIL check "check_command needs $prog, which is not installed" "install $prog, or correct check_command" }
+}
+
+# ---- 6. test server ----
+$health = Get-Setting 'health_url'
+if ($health) {
+  $code = ''
+  try { $code = [string](Invoke-WebRequest -Uri $health -TimeoutSec 15 -SkipHttpErrorCheck -UseBasicParsing).StatusCode } catch { $code = '' }
+  if ($code -eq '200') { Write-Line OK server 'health_url answers 200' }
+  else { Write-Line FAIL server "health_url answers $(if ($code) { $code } else { 'nothing' }) ($health)" 'check the test server before starting stories' }
+}
+$deploy = Get-Setting 'deploy_command'
+if ($deploy) {
+  $prog = Get-FirstWord $deploy
+  if (Test-Program $prog) { Write-Line OK server "deploy_command's program $prog is installed" }
+  else { Write-Line FAIL server "deploy_command needs $prog, which is not installed" "install $prog, or correct deploy_command" }
+}
+
+# ---- 7. defect form ----
+$form = Get-Setting 'defect_form'
+if ($form) {
+  if (Test-Path (Join-Path $root $form)) { Write-Line OK defects "defect form $form is in the repository" }
+  else { Write-Line WARN defects "defect_form $form is not in the repository" 'copy templates/defect-form.yml there (references/reporting.md)' }
+}
+
+# ---- 8. agent monitor ----
+$mon = if ($env:AGENT_MONITOR_HOME) { $env:AGENT_MONITOR_HOME } else { Join-Path $HOME '.agent-monitor' }
+if (Test-Path (Join-Path $mon 'src/index.js')) { Write-Line OK monitor 'the agent monitor is installed' }
+else { Write-Line WARN monitor 'the agent monitor is not installed' 'run install-monitor.sh (or install-monitor.ps1) from the parallel-delivery repository' }
+
+# ---- agents ----
+$BuiltinRun = @{
+  claude = 'claude -p --permission-mode auto --model {model}'
+  codex = 'codex exec --sandbox workspace-write -m {model}'
+  gemini = 'gemini --approval-mode auto_edit -m {model} -p'
+  opencode = 'opencode run -m {model}'
+}
+$SigninFix = @{ claude = 'claude auth login'; codex = 'codex login'; gemini = 'gemini (sign in when it asks)'; opencode = 'opencode auth login' }
+# 0 signed in, 1 not, 2 the tool cannot say without a run.
+function Test-SignedIn([string]$Tool) {
+  switch ($Tool) {
+    'claude' { $o = (claude auth status 2>&1) -join "`n"; if ($LASTEXITCODE -eq 0 -and $o -match '"loggedIn":\s*true') { return 0 } else { return 1 } }
+    'codex' { $o = (codex login status 2>&1) -join "`n"; if ($LASTEXITCODE -eq 0 -and $o -notmatch '(?i)not logged in') { return 0 } else { return 1 } }
+    'opencode' { opencode providers list *> $null; if ($LASTEXITCODE -eq 0) { return 0 } else { return 1 } }
+    default { return 2 }
+  }
+}
+function Get-Note([string]$Tool) { if ($Tool -eq 'claude') { ' (command line; desktop sessions share its sign-in and models)' } else { '' } }
+
+# ---- the probe ----
+$timeoutS = 180; $t = Get-Setting 'preflight_timeout_seconds'; if ($t -match '^\d+$') { $timeoutS = [int]$t }
+$repoParent = Split-Path $root -Parent; $repoName = Split-Path $root -Leaf
+$Prompt = 'In this folder: run `git status --short` and `node --version` (if `node` is missing, run `git --version`). Create a file named `preflight-probe.txt` containing `OK` and commit it with the message `preflight probe`. Run `git ls-remote origin` and `gh auth status`. Run `git push --dry-run origin HEAD:refs/heads/<branch>`. Then reply with exactly `PREFLIGHT-OK` and nothing else; if any step failed, reply `PREFLIGHT-FAILED` and the step''s error instead.'
+
+# The monitor's redaction patterns (monitor/src/util.js REDACTIONS).
+$Redactions = @(
+  @('\bsk-(?:ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}', '[redacted-key]'),
+  @('\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}', '[redacted-key]'),
+  @('\bgh[pousr]_[A-Za-z0-9]{20,}', '[redacted-token]'),
+  @('\bgithub_pat_[A-Za-z0-9_]{20,}', '[redacted-token]'),
+  @('\bAKIA[0-9A-Z]{16}\b', '[redacted-key]'),
+  @('\bxox[baprs]-[A-Za-z0-9-]{10,}', '[redacted-token]'),
+  @('\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[redacted-jwt]'),
+  @('(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{16,}', '$1[redacted]'),
+  @('(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://)[^\s:@/]+:[^\s@]+@', '$1[redacted]@'),
+  @('(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth)[A-Za-z0-9_]*["'']?\s*[:=]\s*["'']?)[^\s"'',;)}\]]{4,}', '$1[redacted]')
+)
+function Get-Redacted([string]$Text) { foreach ($r in $Redactions) { $Text = [regex]::Replace($Text, $r[0], $r[1]) }; $Text }
+# The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
+function Write-ProbeOutput([string]$Text) {
+  $keep = @((Get-Redacted ($Text -replace '\x1b\[[0-9;]*[A-Za-z]', '')) -split "`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_.Trim() } | Select-Object -Last 10)
+  foreach ($l in $keep) { [Console]::Out.WriteLine("       | $l") }
+}
+
+# The command words for one agent: the template's words with {model} filled in; with no value the word is dropped,
+# and when the word was just {model} or {effort}, the option before it too. The probe never sets an effort.
+function Get-CommandWords([string]$Template, [string]$Model) {
+  $words = [System.Collections.Generic.List[string]]::new()
+  foreach ($w in ($Template.Trim() -split '\s+')) {
+    if ($w -match '\{model\}|\{effort\}') {
+      if ($Model -and $w -notmatch '\{effort\}') { $words.Add($w.Replace('{model}', $Model)); continue }
+      if (($w -in @('{model}', '{effort}')) -and $words.Count -gt 0 -and $words[$words.Count - 1].StartsWith('-')) {
+        $words.RemoveAt($words.Count - 1)
+      }
+      continue
+    }
+    $words.Add($w)
+  }
+  , $words.ToArray()
+}
+
+# Whether git lists this exact folder as a worktree of this repository on the given pre-flight branch.
+function Test-ProbeWorktree([string]$Dir, [string]$Branch) {
+  $want = ($Dir -replace '\\', '/').ToLowerInvariant()
+  $path = ''
+  foreach ($l in @(git -C $root worktree list --porcelain 2>$null)) {
+    $l = "$l".TrimEnd("`r")
+    if ($l.StartsWith('worktree ')) { $path = ($l.Substring(9) -replace '\\', '/').ToLowerInvariant() }
+    elseif ($l -eq "branch refs/heads/$Branch" -and $path -eq $want) { return $true }
+  }
+  return $false
+}
+
+# Remove a probe worktree and its branch. Anything else at that path (a folder, another repository, a worktree on
+# another branch) is left alone ($false): only a worktree git lists on preflight/<slug> is ever removed.
+function Remove-Probe([string]$Dir, [string]$Branch) {
+  if (Test-Path -LiteralPath $Dir) {
+    if (-not (Test-ProbeWorktree $Dir $Branch)) { return $false }
+    for ($i = 0; $i -lt 3 -and (Test-Path -LiteralPath $Dir); $i++) {
+      git -C $root worktree remove --force $Dir *> $null
+      if (Test-Path -LiteralPath $Dir) { Start-Sleep -Seconds 1 }
+    }
+    # Still there (a file held open): git has confirmed it is our probe worktree, so delete the folder.
+    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  git -C $root worktree prune *> $null
+  git -C $root show-ref --verify --quiet "refs/heads/$Branch"
+  if ($LASTEXITCODE -eq 0) { git -C $root branch -q -D $Branch *> $null }
+  return (-not (Test-Path -LiteralPath $Dir))
+}
+
+# Run the probe for one agent. Returns Ok, and when it fails Message, Fix and Output.
+function Invoke-Probe([string]$Item, [string]$Tool, [string[]]$Words) {
+  $r = @{ Ok = $false; Message = ''; Fix = ''; Output = '' }
+  $slug = $Item -replace '[^A-Za-z0-9._-]', '-'
+  $dir = Join-Path $repoParent "$repoName-preflight-$slug"; $branch = "preflight/$slug"
+  if (-not (Remove-Probe $dir $branch)) {
+    $r.Message = "a folder that is not a probe worktree is in the way: $dir"; $r.Fix = 'move or remove it, then run pre-flight again'
+    return $r
+  }
+  $out = git -C $root worktree add -q -b $branch $dir "origin/$working" 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    $r.Message = 'could not create the probe worktree'; $r.Fix = "check that origin/$working exists (git fetch origin)"
+    $r.Output = ($out | ForEach-Object { "$_" }) -join "`n"; return $r
+  }
+  $cmd = Get-Command $Words[0] -ErrorAction SilentlyContinue | Select-Object -First 1
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  if ($cmd.CommandType -eq 'ExternalScript') {
+    # A .ps1 (as npm installs next to the .cmd) runs in a fresh pwsh, so it can be timed and stopped like a program.
+    $psi.FileName = (Get-Process -Id $PID).Path
+    foreach ($a in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $cmd.Source) { $psi.ArgumentList.Add($a) }
+  } else { $psi.FileName = $cmd.Source }
+  foreach ($a in ($Words | Select-Object -Skip 1)) { $psi.ArgumentList.Add($a) }
+  $psi.ArgumentList.Add($Prompt.Replace('<branch>', $branch))
+  $psi.WorkingDirectory = $dir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $p.StandardInput.Close()
+  $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+  $timed = -not $p.WaitForExit($timeoutS * 1000)
+  if ($timed) {
+    # Stop the whole tree: the tool and everything it started.
+    if ($IsWindows) { taskkill /T /F /PID $p.Id *> $null }
+    try { $p.Kill($true) } catch { }
+    [void]$p.WaitForExit(5000)
+  }
+  [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($so, $se), 5000)
+  $text = (($so.IsCompleted ? $so.Result : '') + "`n" + ($se.IsCompleted ? $se.Result : '')) -replace "`r", ''
+  $code = if ($timed) { -1 } else { $p.ExitCode }
+  $got = ((git -C $dir show HEAD:preflight-probe.txt 2>$null) -join '').Trim()
+  $count = "$(git -C $dir rev-list --count "origin/$working..HEAD" 2>$null)".Trim()
+  $okLine = @($text -split "`n" | Where-Object { $_.Trim() -eq 'PREFLIGHT-OK' })
+  $done = $code -eq 0 -and $okLine.Count -gt 0 -and $got -eq 'OK' -and $count -match '^\d+$' -and [int]$count -ge 1
+  [void](Remove-Probe $dir $branch)
+  if ($done) { $r.Ok = $true; return $r }
+  $r.Output = $text
+  # Causes are read from the output without git's ref lines (a hash, then a ref name), whose hex digits and branch
+  # names would otherwise read as a 401, a 429 or "credit".
+  $scan = @($text -split "`n" | Where-Object { $_ -notmatch '^\s*[0-9a-fA-F]{40}\s' }) -join "`n"
+  if ($timed) {
+    $r.Message = "no answer within $timeoutS s"
+    $r.Fix = "rerun with -Agent $Item and check the tool interactively; raise preflight_timeout_seconds if it is only slow"
+  } elseif ($scan -match 'not logged in(?!to)|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|\b401\b') {
+    # Not a bare "log in", nor gh's "not logged into any GitHub hosts": gh's sign-in inside the probe is not the agent
+    # tool's.
+    $f = $SigninFix[$Tool]; if (-not $f) { $f = "sign in to $Tool" }
+    $r.Message = 'not signed in'; $r.Fix = "$f (for you to run)"
+  } elseif ($scan -match 'credit|quota|usage limit|rate limit|\b429\b') {
+    $r.Message = 'out of allowance'; $r.Fix = 'wait for the reset or give its jobs to an agent that passed'
+  } elseif ($scan -match 'model.*(not found|not supported|does not exist|unknown|invalid)') {
+    $r.Message = 'model refused'; $r.Fix = 'update the tool (with your yes) or choose another model'
+  } elseif ($scan -match 'requires approval|needs approval|approval required|was not approved') {
+    $r.Message = "the tool's permission mode stops it running commands"
+    $r.Fix = "set agent_command_$Tool in delivery.yml with a permission mode that runs commands unattended (your choice; never a bypass option)"
+  } elseif ($scan -match 'index\.lock') {
+    $r.Message = "the tool's sandbox cannot write the repository's .git folder, which worktrees share"
+    $r.Fix = "let the tool's sandbox write $root/.git (your choice)"
+    if ($Tool -eq 'codex') { $r.Fix += ": add --add-dir $root/.git to agent_command_codex" }
+  } elseif ($scan -match 'could not resolve host|network is unreachable|connection refused|unable to access|could not connect|failed to connect|through proxy') {
+    $r.Message = "the tool's sandbox blocks the network"
+    $r.Fix = "allow network in the tool's own sandbox setting (your choice), then set agent_command_$Tool in delivery.yml"
+    if ($Tool -eq 'codex') { $r.Fix += ' (for codex: -c sandbox_workspace_write.network_access=true)' }
+  } elseif ($scan -match 'access is denied|createprocess|operation not permitted|permission denied|blocked by (the )?sandbox') {
+    $r.Message = "the tool's sandbox blocks running commands"
+    $r.Fix = "use the tool's documented sandbox setting for this machine (your choice; never a bypass option), then set agent_command_$Tool"
+  } elseif ($code -eq 0) {
+    $r.Message = 'the probe did not finish its steps'
+  } else {
+    $r.Message = 'the probe failed'
+  }
+  return $r
+}
+
+$agents = if ($Agent) { $Agent } else { Get-Setting 'agents' }
+if (-not $agents) {
+  Write-Line FAIL agents 'no agents listed in delivery.yml' 'add a line agents: claude, codex (the agent tools taking part, optionally tool:model)'
+}
+foreach ($raw in ($agents -split ',')) {
+  $item = $raw.Trim(); if (-not $item) { continue }
+  $i = $item.IndexOf(':')
+  if ($i -ge 0) { $tool = $item.Substring(0, $i); $model = $item.Substring($i + 1) } else { $tool = $item; $model = '' }
+  $area = "agent $item"; $note = Get-Note $tool
+  $template = Get-Setting "agent_command_$tool"; if (-not $template) { $template = $BuiltinRun[$tool] }
+  if (-not $template) { Write-Line FAIL $area 'unknown tool' "add agent_command_${tool}: <how to run it unattended> to delivery.yml"; continue }
+  $exe = Get-FirstWord $template
+  $version = $null
+  if (Test-Program $exe) { $version = (& $exe --version 2>&1 | Select-Object -First 1); if ($LASTEXITCODE -ne 0) { $version = $null } }
+  if (-not $version) { Write-Line FAIL $area "not installed ($exe not found)$note" "install $tool, then run pre-flight again"; continue }
+  $version = "$version".Trim()
+  $s = Test-SignedIn $tool
+  if ($s -eq 1) { Write-Line FAIL $area "not signed in$note" "$($SigninFix[$tool]) (for you to run)"; continue }
+  $signed = if ($s -eq 2) { 'sign-in is checked by the probe' } else { 'signed in' }
+  if ($Quick) { Write-Line OK $area "installed ($version), $signed; probe skipped$note"; $script:passed.Add($item); continue }
+  $r = Invoke-Probe $item $tool (Get-CommandWords $template $model)
+  if ($r.Ok) { Write-Line OK $area "installed ($version), signed in, probe passed$note"; $script:passed.Add($item) }
+  else {
+    Write-Line FAIL $area "$($r.Message)$note" $r.Fix
+    if ($r.Output) { Write-ProbeOutput $r.Output }
+  }
+}
+
+# ---- 9. the check in a fresh worktree (-RunCheck) ----
+# Runs a setting's command in the folder through a fresh pwsh; returns its exit code and output.
+function Invoke-InFolder([string]$Dir, [string]$Command) {
+  Push-Location -LiteralPath $Dir
+  try { $o = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $Command 2>&1; $c = $LASTEXITCODE }
+  finally { Pop-Location }
+  @{ Code = $c; Output = (($o | ForEach-Object { "$_" }) -join "`n") }
+}
+if ($RunCheck -and $check) {
+  $setup = Get-Setting 'setup_command'
+  $dir = Join-Path $repoParent "$repoName-preflight-check"; $branch = 'preflight/check'
+  if (-not (Remove-Probe $dir $branch)) {
+    Write-Line FAIL check "a folder that is not a check worktree is in the way: $dir" 'move or remove it, then run pre-flight again'
+  } else {
+    $out = git -C $root worktree add -q -b $branch $dir "origin/$working" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      Write-Line FAIL check 'could not create the check worktree' "check that origin/$working exists (git fetch origin)"
+      Write-ProbeOutput (($out | ForEach-Object { "$_" }) -join "`n")
+    } else {
+      $s = if ($setup) { Invoke-InFolder $dir $setup } else { @{ Code = 0 } }
+      if ($s.Code -ne 0) {
+        Write-Line FAIL check "setup_command failed in a fresh worktree of origin/$working" 'correct setup_command in delivery.yml'
+        Write-ProbeOutput $s.Output
+      } else {
+        $c = Invoke-InFolder $dir $check
+        if ($c.Code -eq 0) { Write-Line OK check "check_command passed in a fresh worktree of origin/$working" }
+        else {
+          $fix = "fix the check on $working"
+          if (-not $setup) { $fix = "if the check needs dependencies installed first, set setup_command in delivery.yml (for example npm ci); else $fix" }
+          Write-Line FAIL check "check_command failed in a fresh worktree of origin/$working" $fix
+          Write-ProbeOutput $c.Output
+        }
+      }
+      [void](Remove-Probe $dir $branch)
+    }
+  }
+}
+
+Write-Summary

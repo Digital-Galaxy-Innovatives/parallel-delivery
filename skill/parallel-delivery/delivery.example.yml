@@ -13,6 +13,13 @@ branch_pattern: feature/<initials>-<issue>-<slug>
 # Checks: the one command that must pass before a pull request and a merge
 check_command: npm run check
 
+setup_command:                      # optional: run in a fresh worktree before check_command (for example npm ci)
+
+# Agent tools taking part: scripts/preflight checks each before stories start (references/preflight.md)
+agents: claude, codex               # tool or tool:model, comma-separated; a tool may be listed once per model
+# agent_command_codex: codex exec --sandbox workspace-write -m {model}   # how to run a tool unattended; needed for unknown tools
+preflight_timeout_seconds: 180      # how long one probe run may take
+
 # Who merges
 merge_working_branch_by: coordinator   # coordinator (the agent that coordinates, after review) | people
 release_branch_by: product owner
@@ -54,3 +61,6 @@ tester_logins: given one to one by the product owner; never in a group or an iss
 # Defects found by testers: the log-defect skill files them as issues through this form (templates/defect-form.yml)
 defect_form: .github/ISSUE_TEMPLATE/defect.yml
 defect_guide:                       # optional: a page of the project's own rules for logging a defect
+
+# Team hub for the agent monitor (optional): each developer's monitor sends shared sessions here (monitoring.md)
+# team_hub: https://hub.example.com

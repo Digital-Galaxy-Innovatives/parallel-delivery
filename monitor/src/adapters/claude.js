@@ -1,16 +1,20 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { SessionState, onToolStart, onToolResult } = require('../session');
+const { SessionState, onToolStart, onToolResult, recordTest } = require('../session');
 const { Tailer } = require('../tail');
-const { clip, parseTs, shortPath, filetimeToMs } = require('../util');
+const { classifyCommand } = require('../testparse');
+const { clip, parseTs, shortPath, filetimeToMs, stripAnsi } = require('../util');
 
 /**
  * Claude Code adapter.
  *   registry:    <claudeHome>/sessions/<pid>.json          (pid, sessionId, cwd, name, status, procStart…)
  *   transcript:  <claudeHome>/projects/<slug>/<sessionId>.jsonl
+ *   subagents:   <claudeHome>/projects/<slug>/<sessionId>/subagents/agent-<agentId>.jsonl (+ .meta.json),
+ *                and …/subagents/workflows/<runId>/agent-<agentId>.jsonl for workflow agents
  * Reads only. Sessions without a registry entry (e.g. headless runs) are still found through their
- * transcript's modification time.
+ * transcript's modification time. A subagent has no process or registry entry of its own: it runs
+ * inside its parent session's process, and its .meta.json says when it has finished.
  */
 
 // Bulky bookkeeping records that carry no monitoring signal; skipped before JSON.parse.
@@ -64,6 +68,10 @@ function summarizeTool(name, input, cwd) {
       return 'Presenting plan for approval';
     case 'Skill':
       return `Skill ${i.skill || ''}`;
+    case 'SubagentHandback':
+      return 'Handing the result back';
+    case 'Monitor':
+      return `Monitor ${i.description || first(i.command)}`;
     default:
       return name.startsWith('mcp__') ? `${name.replace(/^mcp__/, '').replace(/__/g, '.')}` : name;
   }
@@ -87,14 +95,21 @@ function applyRecord(s, rec) {
     if (!s.name) s.name = clip(rec.agentName, 120, { oneLine: true });
     return;
   }
-  if (t === 'queue-operation') return;
+  if (t === 'queue-operation') {
+    // A notification queued while the agent was busy; the same text arrives again as a user record.
+    if (rec.operation === 'enqueue' && typeof rec.content === 'string') applyNotifications(s, rec.content, ts);
+    return;
+  }
 
-  if (rec.cwd && !rec.isSidechain) s.cwd = rec.cwd;
+  // In a subagent's own transcript every record is a sidechain record; in the parent's transcript they
+  // are subagent chatter that must not overwrite the main session's state.
+  const foreign = rec.isSidechain && !s.subagent;
+  if (rec.cwd && !foreign) s.cwd = rec.cwd;
   if (rec.gitBranch && rec.gitBranch !== 'HEAD') s.logBranch = rec.gitBranch;
   if (rec.version) s.version = rec.version;
   if (rec.entrypoint) s.entrypoint = rec.entrypoint;
   if (rec.permissionMode) s.permissionMode = rec.permissionMode;
-  if (rec.isSidechain) return; // subagent chatter must not overwrite the main session's state
+  if (foreign) return;
 
   if (t === 'user' || t === 'assistant' || t === 'system' || t === 'attachment') s.touch(ts);
 
@@ -116,13 +131,25 @@ function applyUser(s, rec, ts) {
     for (const c of content) {
       if (c && c.type === 'tool_result') {
         sawResult = true;
-        onToolResult(s, { id: c.tool_use_id, ts, output: textOf(c.content), failed: c.is_error === true });
+        const output = textOf(c.content);
+        if (!c.is_error) backgroundStarted(s, c.tool_use_id, output, ts);
+        onToolResult(s, { id: c.tool_use_id, ts, output, failed: c.is_error === true });
       }
     }
     if (sawResult) return;
   }
   if (rec.isMeta) return;
-  const raw = cleanPrompt(textOf(content));
+  const text = textOf(content);
+  if ((rec.origin && rec.origin.kind === 'task-notification') || /^\s*<task-notification>/.test(text)) {
+    // Not a prompt from the person: Claude Code telling the agent a background task ended. The agent
+    // answers it, so a turn opens, but it is not counted as a prompt or shown as one.
+    applyNotifications(s, text, ts);
+    s.turnOpen = true;
+    s.turnEnd = null;
+    s.finalMessage = null;
+    return;
+  }
+  const raw = cleanPrompt(text);
   if (!raw) return;
   if (/^\[Request interrupted by user/.test(raw)) {
     s.turnOpen = false;
@@ -164,6 +191,7 @@ function applyAssistant(s, rec, ts) {
   }
   const blocks = Array.isArray(msg.content) ? msg.content : [];
   let sawTool = false;
+  let handback = null;
   for (const b of blocks) {
     if (!b) continue;
     if (b.type === 'thinking') {
@@ -178,16 +206,34 @@ function applyAssistant(s, rec, ts) {
       s.turnOpen = true;
       const name = b.name || 'tool';
       const input = b.input || {};
+      if (name === 'SubagentHandback') handback = typeof input.message === 'string' ? input.message : '';
       if (name === 'TodoWrite') planDone(s, ts, s.plan.fromTodos(input.todos, ts));
       else if (/update_plan$/.test(name)) planDone(s, ts, s.plan.fromUpdatePlan(input, ts));
       const file = input.file_path || input.notebook_path;
       if (file && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(name)) s.addFile(String(file));
-      onToolStart(s, { id: b.id, ts, name, command: commandOf(name, input), summary: summarizeTool(name, input, s.cwd) });
+      const background = name === 'Monitor' || ((name === 'Bash' || name === 'PowerShell') && input.run_in_background === true);
+      onToolStart(s, {
+        id: b.id,
+        ts,
+        name,
+        command: name === 'Monitor' ? null : commandOf(name, input),
+        summary: summarizeTool(name, input, s.cwd),
+        background,
+        description: background ? input.description || null : null,
+        bgCommand: background && typeof input.command === 'string' ? input.command : null,
+      });
     }
   }
   // Text with no tool call is the end of a turn; stop_reason is not always present in the transcript.
   const textOnly = !sawTool && blocks.some((b) => b && b.type === 'text' && b.text && b.text.trim());
-  if (sawTool || msg.stop_reason === 'tool_use') {
+  if (handback != null) {
+    // A background subagent ends by handing its result back to the session that started it.
+    s.turnOpen = false;
+    s.turnEnd = 'completed';
+    s.finalMessage = clip(handback || s.lastAssistantText || '', 1200) || null;
+    s.endedAt = ts;
+    s.milestone(ts, 'step', 'Handed the result back');
+  } else if (sawTool || msg.stop_reason === 'tool_use') {
     s.turnOpen = true;
     s.turnEnd = null;
   } else if (msg.stop_reason === 'end_turn' || (textOnly && s.pending.size === 0)) {
@@ -195,6 +241,173 @@ function applyAssistant(s, rec, ts) {
     s.turnEnd = 'completed';
     s.finalMessage = s.lastAssistantText;
     s.endedAt = ts;
+  }
+}
+
+// ---- background commands -------------------------------------------------------------------
+
+const BG_START = /Command running in background with ID: ([\w-]+)\.(?:\s*Output is being written to: (.+?\.output)\b)?/;
+const MONITOR_START = /^Monitor started \(task ([\w-]+)/;
+const NOTIFICATION = /<task-notification>([\s\S]*?)<\/task-notification>/g;
+const ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&apos;': "'" };
+const unescapeXml = (t) => t.replace(/&(?:amp|lt|gt|quot|apos|#39);/g, (e) => ENTITIES[e]);
+const tag = (body, name) => {
+  const m = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body);
+  return m ? unescapeXml(m[1].trim()) : null;
+};
+// What Claude Code writes as the last line of a background command's output file when it ends.
+const EXIT_LINE = /^\[(?:exited with code (-?\d+)|killed)\]$/;
+
+/**
+ * Claude Code delivers a subagent's task notifications to the transcript of the session that started the
+ * subagent, so a notification is routed to whichever session or subagent started that task id. One read
+ * before its start (the parent's transcript is often read first) waits in `unclaimed` until the start is.
+ */
+const taskOwners = new Map(); // task id -> SessionState that started it
+const unclaimed = new Map(); // task id -> [{ body, ts }] notifications whose start has not been read yet
+function remember(map, k, v, cap = 5000) {
+  map.delete(k);
+  map.set(k, v);
+  if (map.size > cap) map.delete(map.keys().next().value);
+}
+
+/**
+ * The tool result of a backgrounded Bash/PowerShell call or a Monitor watch names the task id. The pending
+ * entry's command is dropped first, so "Command running in background…" is not read as a test result or a
+ * commit; the real result comes with the task's notification.
+ */
+function backgroundStarted(s, toolUseId, output, ts) {
+  const p = s.pending.get(toolUseId);
+  if (!p || !p.background) return;
+  const m = BG_START.exec(output);
+  const mon = !m && MONITOR_START.exec(output);
+  if (!m && !mon) return;
+  p.command = null;
+  const id = m ? m[1] : mon[1];
+  s.bgStart({
+    id,
+    kind: mon ? 'monitor' : 'command',
+    command: p.bgCommand || null,
+    description: p.description,
+    ts: p.ts || ts,
+    outputFile: m && m[2] ? m[2].replace(/\\\\/g, '\\') : null,
+  });
+  remember(taskOwners, id, s);
+  const waiting = unclaimed.get(id);
+  if (waiting) {
+    unclaimed.delete(id);
+    for (const w of waiting) applyNotification(s, id, w.body, w.ts);
+  }
+}
+
+function applyNotifications(s, text, ts) {
+  if (!text || text.indexOf('<task-notification>') < 0) return;
+  for (const m of String(text).matchAll(NOTIFICATION)) {
+    const body = m[1];
+    const id = tag(body, 'task-id');
+    if (!id) continue;
+    const summary = tag(body, 'summary') || '';
+    const owner = s.background.has(id) ? s : taskOwners.get(id);
+    // An agent's notification ("Agent … finished") is not a background command; a known task id is one,
+    // whatever the wording (e.g. "Background shell command didn't finish before the previous session ended").
+    if (!owner && !/^(?:Background|Monitor) /.test(summary)) continue;
+    if (owner) applyNotification(owner, id, body, ts);
+    else {
+      const list = unclaimed.get(id) || [];
+      if (list.length < 20) list.push({ body, ts });
+      remember(unclaimed, id, list);
+    }
+  }
+}
+
+function applyNotification(s, id, body, ts) {
+  const summary = tag(body, 'summary') || '';
+  const raw = (tag(body, 'status') || '').toLowerCase();
+  const cmd = /^Background command "([\s\S]*)" (?:completed|failed)/.exec(summary);
+  const mon = /^Monitor "([\s\S]*)" (stream ended|.*)$/.exec(summary);
+  if (/^Monitor event/.test(summary)) {
+    const t = s.background.get(id);
+    const ev = summary.replace(/^Monitor event:\s*/, '').replace(/^"|"$/g, '');
+    if (t && ev && ev !== t.description) t.lastLine = clip(ev, 200, { oneLine: true });
+    return;
+  }
+  const prev = s.background.get(id);
+  if (prev && prev.status !== 'running' && prev.endedAt) return; // queued copy already applied
+  const exit = /exit code (-?\d+)/.exec(summary);
+  const status = raw === 'killed' || raw === 'stopped' ? 'stopped' : raw === 'failed' ? 'failed' : 'completed';
+  const t = s.bgEnd({
+    id,
+    status,
+    exitCode: exit ? Number(exit[1]) : null,
+    ts,
+    description: cmd ? cmd[1] : mon ? mon[1] : null,
+    kind: mon ? 'monitor' : 'command',
+    outputFile: tag(body, 'output-file'),
+  });
+  s.timelineAdd(ts, status === 'failed' ? 'error' : 'tool', `Background ${t.kind === 'monitor' ? 'watch' : 'command'} ${status}: ${t.description || t.command || id}`);
+  backgroundTestResult(s, t, ts);
+}
+
+/** A background test/lint/build run reports its result only in its output file: read its end. */
+function backgroundTestResult(s, t, ts) {
+  if (t.kind !== 'command' || !t.command || !t.outputFile || t.status === 'stopped') return;
+  if (!classifyCommand(t.command)) return;
+  const out = readTail(t.outputFile, 64 * 1024);
+  if (out == null) return;
+  recordTest(s, { command: t.command, output: out, failed: t.status === 'failed', ts, durationMs: t.startedAt && ts ? ts - t.startedAt : null });
+}
+
+/** The last `bytes` of a file, read-only; null when it cannot be read. */
+function readTail(file, bytes, stat = null) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const st = fs.fstatSync(fd);
+    if (stat) stat.mtimeMs = st.mtimeMs;
+    const size = st.size;
+    const len = Math.min(size, bytes);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = fs.readSync(fd, buf, got, len - got, size - len + got);
+      if (!n) break;
+      got += n;
+    }
+    return buf.subarray(0, got).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/**
+ * Called on every tick for a session with running background commands: the last line each printed.
+ * A command whose notification never reached this transcript (common inside subagents) still ends its
+ * output file with "[exited with code N]" or "[killed]": that ends it here too.
+ */
+function refreshBackground(s) {
+  for (const t of s.background.values()) {
+    if (t.status !== 'running' || !t.outputFile) continue;
+    const stat = {};
+    const out = readTail(t.outputFile, 4096, stat);
+    if (out == null) continue;
+    const lines = stripAnsi(out).split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
+    const last = lines[lines.length - 1];
+    const end = last && EXIT_LINE.exec(last);
+    if (end) {
+      const code = end[1] != null ? Number(end[1]) : null;
+      const before = lines[lines.length - 2];
+      if (before) t.lastLine = clip(before, 200, { oneLine: true });
+      s.bgEnd({ id: t.id, status: code == null ? 'stopped' : code === 0 ? 'completed' : 'failed', exitCode: code, ts: stat.mtimeMs || null });
+      backgroundTestResult(s, t, stat.mtimeMs || null);
+    } else if (last) t.lastLine = clip(last, 200, { oneLine: true });
   }
 }
 
@@ -210,6 +423,61 @@ function readJson(p) {
   } catch {
     return null;
   }
+}
+
+const metaCache = new Map(); // meta path -> {mtimeMs, json}; a meta file is rewritten when its agent finishes
+
+function readMeta(p) {
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    metaCache.delete(p);
+    return null;
+  }
+  const hit = metaCache.get(p);
+  if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+  const entry = { mtimeMs: st.mtimeMs, json: readJson(p) };
+  metaCache.set(p, entry);
+  return entry;
+}
+
+function listDir(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Subagent transcripts of one parent session, changed since `sinceMs`. Ids are `<parentId>/<agentId>`,
+ * so a subagent's key can never collide with a session's.
+ */
+function indexSubagents(sessionDir, parentId, sinceMs) {
+  const out = [];
+  const root = path.join(sessionDir, 'subagents');
+  const dirs = [{ dir: root, workflow: null }];
+  for (const e of listDir(path.join(root, 'workflows'))) {
+    if (e.isDirectory()) dirs.push({ dir: path.join(root, 'workflows', e.name), workflow: e.name });
+  }
+  for (const { dir, workflow } of dirs) {
+    for (const f of listDir(dir)) {
+      const m = /^agent-([\w-]+)\.jsonl$/.exec(f.name);
+      if (!f.isFile() || !m) continue;
+      const file = path.join(dir, f.name);
+      let st;
+      try {
+        st = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      if (st.mtimeMs < sinceMs) continue;
+      const meta = readMeta(path.join(dir, `agent-${m[1]}.meta.json`));
+      out.push({ id: `${parentId}/${m[1]}`, file, mtimeMs: st.mtimeMs, agentId: m[1], workflow, meta: (meta && meta.json) || {}, metaMtimeMs: meta ? meta.mtimeMs : null });
+    }
+  }
+  return out;
 }
 
 function indexTranscripts(projectsDir, sinceMs, keepIds = new Set()) {
@@ -279,7 +547,15 @@ function discover(cfg, now, procs) {
   }
   const transcripts = indexTranscripts(path.join(cfg.claudeHome, 'projects'), since, keep);
   const found = [];
-  for (const [id, t] of transcripts) found.push({ agent: 'claude', id, file: t.file, mtimeMs: t.mtimeMs, registry: regById.get(id) || null });
+  for (const [id, t] of transcripts) {
+    const registry = regById.get(id) || null;
+    found.push({ agent: 'claude', id, file: t.file, mtimeMs: t.mtimeMs, registry });
+    if (cfg.claudeSubagents === false) continue;
+    // Only subagents of a tracked session are shown: their parent's card is where they came from.
+    for (const a of indexSubagents(t.file.slice(0, -6), id, since)) {
+      found.push({ agent: 'claude', id: a.id, file: a.file, mtimeMs: a.mtimeMs, registry: null, subagent: { parentId: id, agentId: a.agentId, workflow: a.workflow, meta: a.meta, metaMtimeMs: a.metaMtimeMs, mtimeMs: a.mtimeMs, parentRegistry: registry } });
+    }
+  }
   return found;
 }
 
@@ -287,6 +563,12 @@ function create(desc, cfg) {
   const s = new SessionState('claude', desc.id);
   s.file = desc.file;
   s.tailer = new Tailer(desc.file, { initialWindow: cfg.initialWindowMB * 1024 * 1024 });
+  if (desc.subagent) {
+    const { parentId, agentId, workflow } = desc.subagent;
+    s.subagent = { parentId, agentId, workflow, type: null, background: false, finished: false };
+    s.parentKey = `claude:${parentId}`;
+    s.kind = 'subagent';
+  }
   return s;
 }
 
@@ -296,6 +578,7 @@ function create(desc, cfg) {
  * the last known PID and ask the process table whether it is still there.
  */
 function refreshIdentity(s, desc, procs) {
+  if (desc.subagent) return refreshSubagent(s, desc.subagent, procs);
   const r = desc.registry;
   if (r) {
     s.pid = r.pid || null;
@@ -338,6 +621,43 @@ function refreshIdentity(s, desc, procs) {
   s.kind = s.kind || 'unregistered';
 }
 
+/**
+ * A subagent lives inside its parent's process. It is finished once its meta file says so; before
+ * that it is alive exactly as long as the parent process is. The PID shown is the parent's.
+ */
+const RESUME_SLACK_MS = 30000; // the last records of a finished subagent can land a little after its meta file
+
+function refreshSubagent(s, sub, procs) {
+  const meta = sub.meta || {};
+  s.subagent.type = meta.agentType || null;
+  s.subagent.background = meta.requestShape === 'background';
+  // A finished subagent can be resumed (sent a follow-up): its transcript then moves on past its meta file.
+  const resumed = sub.metaMtimeMs != null && sub.mtimeMs != null && sub.mtimeMs - sub.metaMtimeMs > RESUME_SLACK_MS;
+  s.subagent.finished = meta.finished === true && !resumed;
+  s.subagent.depth = meta.spawnDepth || 1;
+  if (meta.description) s.name = clip(meta.description, 120, { oneLine: true });
+  if (meta.worktreePath && !s.cwd) s.cwd = meta.worktreePath;
+  if (meta.model && !s.model) s.model = meta.model;
+  const r = sub.parentRegistry;
+  if (r && r.pid) {
+    s.pid = r.pid;
+    s.procStart = r.procStart ? filetimeToMs(r.procStart) : null;
+    s.pidConfidence = 'parent';
+  }
+  if (s.subagent.finished) {
+    s.alive = false;
+    return;
+  }
+  if (s.pid) {
+    // The parent's registry entry may be gone (it exited): the last PID we saw still answers that.
+    let alive = procs.isAlive(s.pid, s.procStart);
+    if (alive == null) alive = pidProbe(s.pid);
+    s.alive = alive;
+    return;
+  }
+  s.alive = null; // parent never registered (headless): inferred from how recently the transcript moved
+}
+
 function pidProbe(pid) {
   try {
     process.kill(pid, 0);
@@ -361,6 +681,7 @@ module.exports = {
     }
   },
   applyRecord,
+  refreshBackground,
   // exported for tests
   _cleanPrompt: cleanPrompt,
 };
