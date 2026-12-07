@@ -78,6 +78,7 @@ class HubState extends EventEmitter {
   _row(d, s) {
     return {
       ...s,
+      project: typeof s.project === 'string' && s.project ? s.project : '(unknown project)',
       key: `${d.id}:${s.key}`,
       sessionKey: s.key,
       parentKey: s.parentKey ? `${d.id}:${s.parentKey}` : null,

@@ -57,5 +57,6 @@ monitor sends a short summary of the sessions of the projects they share; nothin
 - The project opts in: `team_hub:` in `delivery.yml` names the hub.
 - Each developer opts in, per project, in their own monitor config (`report.hubs[].projects`), with a device token
   from whoever runs the hub. A commit cannot switch on reporting for someone else's machine.
-- Never sent: transcripts, prompts after the first, local paths, command output, file lists.
+- Never sent: transcripts, prompts after the first, local paths, background command output, file lists. A blocker's
+  text can be the first line of a failed tool's error.
 - Setting up and running the hub: `hub/README.md` in the parallel-delivery repository.

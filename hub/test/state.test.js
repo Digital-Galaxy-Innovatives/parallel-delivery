@@ -77,3 +77,9 @@ test('emits session and device events', () => {
   st.ingest(A, body({ sessions: [s('x')] }));
   assert.deepEqual(ev, [['device', 'laptop'], ['session', 'devA:x']]);
 });
+
+test('a session without a usable project still gets a string project', () => {
+  const st = new HubState({ now: clock(), historyMs: 3600000 });
+  st.ingest(A, body({ sessions: [s('x', { project: null }), s('y', { project: 42 })] }));
+  for (const r of st.list()) assert.equal(r.project, '(unknown project)');
+});

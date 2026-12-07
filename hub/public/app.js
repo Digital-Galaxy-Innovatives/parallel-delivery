@@ -133,10 +133,10 @@
     }
     const order = (a, b) => (STATUS[a.status] || STATUS.ended).rank - (STATUS[b.status] || STATUS.ended).rank || (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
     const sections = [];
-    for (const [project, devs] of [...tree].sort((a, b) => a[0].localeCompare(b[0]))) {
+    for (const [project, devs] of [...tree].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
       const blocks = [];
-      for (const [developer, devices] of [...devs].sort((a, b) => a[0].localeCompare(b[0]))) {
-        for (const [device, list] of [...devices].sort((a, b) => a[0].localeCompare(b[0]))) {
+      for (const [developer, devices] of [...devs].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
+        for (const [device, list] of [...devices].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
           const online = list.some((s) => s.deviceOnline);
           const seen = Math.max(...list.map((s) => s.deviceLastSeenAt || 0));
           blocks.push(

@@ -88,9 +88,12 @@ monitor sends to it only when its config file has a `report` block, and only ses
 * **What is sent:** agent, name, first task, status and reason, blocked, project, worktree, branch, model, kind,
   subagent type, start and last activity times, current activity text, plan (up to 30 items), the last 6 milestones,
   the last test result, up to 6 open blockers, token counts and background command counts. Session keys are hashed.
-* **What never is:** local paths, the PID, later prompts, final messages, the timeline, changed files, command output,
-  the detail view. Every text sent is redacted, and paths in it are rewritten (`<repo>`, `~`, `…/last/two`); the OS
-  user name becomes `<user>`.
+* **What never is:** local paths, the PID, later prompts, final messages, the timeline, changed files, the output of
+  background commands, the detail view. Every text sent is redacted, and paths in it are rewritten (`<repo>`, `~`,
+  `…/last/two`); the OS user name becomes `<user>`.
+* **Be aware:** a blocker's text, and the status reason while a blocker is open, is the first line of a failed tool's
+  error (up to 240 characters). The test result's summary and command are sent too. Paths under your home folder keep
+  their folder names after `~`, so text can name other folders there.
 * `token` (or `tokenEnv`, the name of an environment variable holding it) comes from the hub's `add-device`. The hub
   must use `https://` (plain `http://` only for a hub on this machine).
 * Cards being sent are marked **shared**; a hub that cannot be reached or refuses the token shows in the banner.
