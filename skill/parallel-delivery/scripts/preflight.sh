@@ -173,7 +173,7 @@ fi
 # Built-in commands for the known tools: version, sign-in status, how to sign in, the unattended run.
 builtin_run() {
   case "$1" in
-    claude) echo 'claude -p --permission-mode acceptEdits --model {model}' ;;
+    claude) echo 'claude -p --permission-mode auto --model {model}' ;;
     codex) echo 'codex exec --sandbox workspace-write -m {model}' ;;
     gemini) echo 'gemini --approval-mode auto_edit -m {model} -p' ;;
     opencode) echo 'opencode run -m {model}' ;;
@@ -236,9 +236,11 @@ redact() {
     -e "s#((${schemes})://)[^[:space:]:@/]+:[^[:space:]@]+@#\1[redacted]@#g" \
     -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}]{4,}/\1[redacted]/g"
 }
-# The last 10 lines of a probe's output, redacted, as report lines.
+# The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
+ESC=$(printf '\033')
 show_output() {
-  printf '%s\n' "$1" | tr -d '\r' | redact | grep -v '^[[:space:]]*$' | tail -n 10 | sed 's/^/       | /'
+  printf '%s\n' "$1" | tr -d '\r' | sed "s/${ESC}\[[0-9;]*[A-Za-z]//g" | redact | grep -v '^[[:space:]]*$' |
+    tail -n 10 | sed 's/^/       | /'
 }
 
 # The command words for one agent: the template's words with {model} filled in; with no value the word is dropped,
@@ -322,17 +324,27 @@ probe() { # item tool
   low=$(printf '%s' "$p_out" | tr 'A-Z' 'a-z')
   matches() { printf '%s\n' "$low" | grep -qE "$1"; }
   if [ "$timed" = 1 ]; then
-    p_msg="no answer within $timeout_s s"; p_fix="rerun with --agent $1 and check the tool interactively"
-  elif matches 'not logged in|log in|login required|unauthorized|(^|[^0-9])401([^0-9]|$)'; then
+    p_msg="no answer within $timeout_s s"
+    p_fix="rerun with --agent $1 and check the tool interactively; raise preflight_timeout_seconds if it is only slow"
+  elif matches 'not logged in|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|(^|[^0-9])401([^0-9]|$)'; then
+    # Not a bare "log in": gh's own "Failed to log in" inside the probe is not the agent tool's sign-in.
     p_msg="not signed in"; p_fix="$(signin_fix "$2")"; p_fix="${p_fix:-sign in to $2} (for you to run)"
   elif matches 'credit|quota|usage limit|rate limit|(^|[^0-9])429([^0-9]|$)'; then
     p_msg="out of allowance"; p_fix="wait for the reset or give its jobs to an agent that passed"
   elif matches 'model.*(not found|not supported|does not exist|unknown|invalid)'; then
     p_msg="model refused"; p_fix="update the tool (with your yes) or choose another model"
-  elif matches 'could not resolve host|network is unreachable|connection refused|unable to access'; then
+  elif matches 'requires approval|needs approval|approval required|was not approved'; then
+    p_msg="the tool's permission mode stops it running commands"
+    p_fix="set agent_command_$2 in delivery.yml with a permission mode that runs commands unattended (your choice; never a bypass option)"
+  elif matches 'index\.lock'; then
+    p_msg="the tool's sandbox cannot write the repository's .git folder, which worktrees share"
+    p_fix="let the tool's sandbox write $root/.git (your choice)"
+    [ "$2" = codex ] && p_fix="$p_fix: add --add-dir $root/.git to agent_command_codex"
+  elif matches 'could not resolve host|network is unreachable|connection refused|unable to access|could not connect|failed to connect|through proxy'; then
     p_msg="the tool's sandbox blocks the network"
     p_fix="allow network in the tool's own sandbox setting (your choice), then set agent_command_$2 in delivery.yml"
-  elif matches 'access is denied|createprocess|operation not permitted|blocked by (the )?sandbox'; then
+    [ "$2" = codex ] && p_fix="$p_fix (for codex: -c sandbox_workspace_write.network_access=true)"
+  elif matches 'access is denied|createprocess|operation not permitted|permission denied|blocked by (the )?sandbox'; then
     p_msg="the tool's sandbox blocks running commands"
     p_fix="use the tool's documented sandbox setting for this machine (your choice; never a bypass option), then set agent_command_$2"
   elif [ "$rc" = 0 ]; then

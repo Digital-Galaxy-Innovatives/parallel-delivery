@@ -174,8 +174,9 @@ for (const kind of ['sh', 'ps1']) {
     });
 
     // ---- agents and the probe ----
-    const agentsOpts = (agents, behaviours, extra = '') => ({
-      deliveryExtra: `agents: ${agents}\npreflight_timeout_seconds: 5${extra ? `\n${extra}` : ''}`,
+    // A 60 s limit: a busy machine can take more than 5 s for a fake probe. Only the hang test uses 5 s.
+    const agentsOpts = (agents, behaviours, extra = '', limit = 60) => ({
+      deliveryExtra: `agents: ${agents}\npreflight_timeout_seconds: ${limit}${extra ? `\n${extra}` : ''}`,
       agents: behaviours,
     });
 
@@ -200,9 +201,13 @@ for (const kind of ['sh', 'ps1']) {
       model: [/model refused/, /choose another model/],
       lazy: [/the probe did not finish its steps/, null],
       hang: [/no answer within 5 s/, /rerun with -{1,2}[Aa]gent codex/],
+      // Texts the real tools printed (Claude in acceptEdits mode; Codex in its workspace-write sandbox).
+      approval: [/the tool's permission mode stops it running commands/, /never a bypass option/],
+      gitdir: [/the tool's sandbox cannot write the repository's \.git folder/, /--add-dir/],
+      proxy: [/the tool's sandbox blocks the network/, /network_access=true/],
     };
     for (const [beh, [message, fix]] of Object.entries(causes)) {
-      scenario(`probe_${beh}`, agentsOpts('codex', { codex: beh }), async (p) => {
+      scenario(`probe_${beh}`, agentsOpts('codex', { codex: beh }, '', beh === 'hang' ? 5 : 60), async (p) => {
         const r = p.run();
         assert.equal(r.code, 1, r.all);
         assert.match(r.stdout, new RegExp(`^FAIL agent codex: ${message.source}`, 'm'));
@@ -214,6 +219,15 @@ for (const kind of ['sh', 'ps1']) {
         p.untouched();
       });
     }
+
+    // gh's own "Failed to log in" inside a probe is not the agent tool's sign-in; gemini has no sign-in check of its own.
+    scenario('gh_signin_not_tool', agentsOpts('gemini', { gemini: 'ghsignin' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.doesNotMatch(r.stdout, /not signed in/);
+      assert.match(r.stdout, /^FAIL agent gemini: the probe did not finish its steps/m);
+      assert.match(r.stdout, /^ {7}\| .*Failed to log in to github\.com/m);
+    });
 
     scenario('signed_out', agentsOpts('codex', { codex: 'signedout' }), (p) => {
       const r = p.run();
@@ -287,7 +301,14 @@ for (const kind of ['sh', 'ps1']) {
       assert.doesNotMatch(r.all, /ghp_/);
     });
 
-    scenario('leftover_worktree', agentsOpts('codex', { codex: 'ok' }), (p) => {
+    scenario('ansi_colours_stripped', agentsOpts('gemini', { gemini: 'ansi' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^ {7}\| Gemini CLI is not running in a trusted directory\.$/m);
+      assert.doesNotMatch(r.stdout, /\x1b/);
+    });
+
+    scenario('leftover_worktree',agentsOpts('codex', { codex: 'ok' }), (p) => {
       const left = path.join(path.dirname(p.root), `${path.basename(p.root)}-preflight-codex`);
       p.git('worktree', 'add', '-q', '-b', 'preflight/codex', left, 'origin/dev');
       const r = p.run();

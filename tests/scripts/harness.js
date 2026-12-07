@@ -157,6 +157,27 @@ switch (beh) {
   case 'model': console.log("ERROR: The model 'gpt-test' does not exist or you do not have access to it."); process.exit(1);
   case 'lazy': console.log('PREFLIGHT-OK'); process.exit(0);
   case 'token': console.log('request failed: token ghp_' + 'a'.repeat(36) + ' rejected'); process.exit(1);
+  // The texts below are what the real tools printed in the pre-flight runs of 7 December 2026.
+  case 'approval':
+    console.log('PREFLIGHT-FAILED');
+    console.log('The commit step failed because \x60git add preflight-probe.txt\x60 needs approval in this session, and the run stopped there: "This command requires approval".');
+    process.exit(0);
+  case 'gitdir':
+    console.log('PREFLIGHT-FAILED');
+    console.log('- \x60git add\x60: Permission denied creating the worktree \x60index.lock\x60. The escalation request failed.');
+    console.log('- \x60git ls-remote origin\x60 and \x60git push --dry-run\x60: Could not connect to \x60github.com:443\x60 through proxy \x60127.0.0.1\x60.');
+    process.exit(0);
+  case 'proxy':
+    console.log('PREFLIGHT-FAILED');
+    console.log('- \x60git ls-remote origin\x60: Could not connect to \x60github.com:443\x60 through proxy \x60127.0.0.1\x60.');
+    process.exit(0);
+  case 'ansi': console.log('\x1b[31mGemini CLI is not running in a trusted directory.\x1b[0m'); process.exit(1);
+  case 'ghsignin':
+    console.log('github.com');
+    console.log('  X Failed to log in to github.com account someone (keyring)');
+    console.log('  - The token in the keyring is invalid.');
+    console.log('PREFLIGHT-FAILED gh auth status');
+    process.exit(0);
   case 'hang': {
     const child = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     fs.writeFileSync(o + '/' + tool + '-childpid', String(child.pid));
@@ -166,7 +187,8 @@ switch (beh) {
 }
 `;
 
-// A fake agent tool on PATH. behaviour: ok | sandbox | network | signedout | credits | model | hang | lazy | token.
+// A fake agent tool on PATH. behaviour: ok | sandbox | network | signedout | credits | model | hang | lazy | token |
+// approval | gitdir | proxy | ghsignin.
 // It answers --version and its sign-in status command; any other call is a probe run, logged to <outside>/<tool>-log
 // (one JSON array of args per line), with its pid in <outside>/<tool>-pid. "ok" really does the probe's steps.
 function fakeAgent(bin, outside, tool, behaviour) {

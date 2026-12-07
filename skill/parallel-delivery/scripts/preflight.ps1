@@ -147,7 +147,7 @@ else { Write-Line WARN monitor 'the agent monitor is not installed' 'run install
 
 # ---- agents ----
 $BuiltinRun = @{
-  claude = 'claude -p --permission-mode acceptEdits --model {model}'
+  claude = 'claude -p --permission-mode auto --model {model}'
   codex = 'codex exec --sandbox workspace-write -m {model}'
   gemini = 'gemini --approval-mode auto_edit -m {model} -p'
   opencode = 'opencode run -m {model}'
@@ -183,9 +183,9 @@ $Redactions = @(
   @('(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth)[A-Za-z0-9_]*["'']?\s*[:=]\s*["'']?)[^\s"'',;)}\]]{4,}', '$1[redacted]')
 )
 function Get-Redacted([string]$Text) { foreach ($r in $Redactions) { $Text = [regex]::Replace($Text, $r[0], $r[1]) }; $Text }
-# The last 10 lines of a probe's output, redacted, as report lines.
+# The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
 function Write-ProbeOutput([string]$Text) {
-  $keep = @((Get-Redacted $Text) -split "`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_.Trim() } | Select-Object -Last 10)
+  $keep = @((Get-Redacted ($Text -replace '\x1b\[[0-9;]*[A-Za-z]', '')) -split "`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_.Trim() } | Select-Object -Last 10)
   foreach ($l in $keep) { [Console]::Out.WriteLine("       | $l") }
 }
 
@@ -270,18 +270,28 @@ function Invoke-Probe([string]$Item, [string]$Tool, [string[]]$Words) {
   if ($done) { $r.Ok = $true; return $r }
   $r.Output = $text
   if ($timed) {
-    $r.Message = "no answer within $timeoutS s"; $r.Fix = "rerun with -Agent $Item and check the tool interactively"
-  } elseif ($text -match 'not logged in|log in|login required|unauthorized|(^|[^0-9])401([^0-9]|$)') {
+    $r.Message = "no answer within $timeoutS s"
+    $r.Fix = "rerun with -Agent $Item and check the tool interactively; raise preflight_timeout_seconds if it is only slow"
+  } elseif ($text -match 'not logged in|login required|not authenticated|authentication required|please (log|sign) in|unauthorized|(^|[^0-9])401([^0-9]|$)') {
+    # Not a bare "log in": gh's own "Failed to log in" inside the probe is not the agent tool's sign-in.
     $f = $SigninFix[$Tool]; if (-not $f) { $f = "sign in to $Tool" }
     $r.Message = 'not signed in'; $r.Fix = "$f (for you to run)"
   } elseif ($text -match 'credit|quota|usage limit|rate limit|(^|[^0-9])429([^0-9]|$)') {
     $r.Message = 'out of allowance'; $r.Fix = 'wait for the reset or give its jobs to an agent that passed'
   } elseif ($text -match 'model.*(not found|not supported|does not exist|unknown|invalid)') {
     $r.Message = 'model refused'; $r.Fix = 'update the tool (with your yes) or choose another model'
-  } elseif ($text -match 'could not resolve host|network is unreachable|connection refused|unable to access') {
+  } elseif ($text -match 'requires approval|needs approval|approval required|was not approved') {
+    $r.Message = "the tool's permission mode stops it running commands"
+    $r.Fix = "set agent_command_$Tool in delivery.yml with a permission mode that runs commands unattended (your choice; never a bypass option)"
+  } elseif ($text -match 'index\.lock') {
+    $r.Message = "the tool's sandbox cannot write the repository's .git folder, which worktrees share"
+    $r.Fix = "let the tool's sandbox write $root/.git (your choice)"
+    if ($Tool -eq 'codex') { $r.Fix += ": add --add-dir $root/.git to agent_command_codex" }
+  } elseif ($text -match 'could not resolve host|network is unreachable|connection refused|unable to access|could not connect|failed to connect|through proxy') {
     $r.Message = "the tool's sandbox blocks the network"
     $r.Fix = "allow network in the tool's own sandbox setting (your choice), then set agent_command_$Tool in delivery.yml"
-  } elseif ($text -match 'access is denied|createprocess|operation not permitted|blocked by (the )?sandbox') {
+    if ($Tool -eq 'codex') { $r.Fix += ' (for codex: -c sandbox_workspace_write.network_access=true)' }
+  } elseif ($text -match 'access is denied|createprocess|operation not permitted|permission denied|blocked by (the )?sandbox') {
     $r.Message = "the tool's sandbox blocks running commands"
     $r.Fix = "use the tool's documented sandbox setting for this machine (your choice; never a bypass option), then set agent_command_$Tool"
   } elseif ($code -eq 0) {

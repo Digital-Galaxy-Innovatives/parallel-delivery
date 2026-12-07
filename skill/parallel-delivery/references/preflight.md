@@ -76,7 +76,9 @@ The first match wins, over the tool's output:
 | `not signed in` | the tool's sign-in expired or was never done | the sign-in command shown, for them to run |
 | `out of allowance` | credits, quota, usage or rate limit reached | wait for the reset, or give its jobs to an agent that passed |
 | `model refused` | the tool does not offer that model (any more) | choose another model, or update the tool with their yes |
-| `the tool's sandbox blocks the network` | the tool runs commands but cannot reach GitHub | allow network in the tool's own sandbox setting, if they choose, then set `agent_command_<tool>` |
+| `the tool's permission mode stops it running commands` | the tool asked for approval nobody can give in an unattended run | a permission mode that runs commands unattended, in `agent_command_<tool>`, if they choose; never a bypass option |
+| `the tool's sandbox cannot write the repository's .git folder` | a worktree keeps its git data in the main repository's `.git` folder, outside the worktree, so the tool cannot commit; story jobs in worktrees fail the same way | let the sandbox write that folder, if they choose (for codex: `--add-dir <repo>/.git`) |
+| `the tool's sandbox blocks the network` | the tool runs commands but cannot reach GitHub | allow network in the tool's own sandbox setting, if they choose (for codex: `-c sandbox_workspace_write.network_access=true`), then set `agent_command_<tool>` |
 | `the tool's sandbox blocks running commands` | the tool cannot run git or other programs (common on Windows) | use the tool's documented sandbox setting for this machine, if they choose, then set `agent_command_<tool>`; never a bypass option |
 | `the probe did not finish its steps` | the tool exited without doing the whole task (no file, no commit, or no `PREFLIGHT-OK`) | read the output lines; try another model, or run it by hand |
 | `the probe failed` | anything else | read the output lines |
@@ -93,7 +95,7 @@ Built-in commands for the known tools (no bypass option in any of them):
 
 | Tool | Unattended run | Signed-in check | Sign-in |
 |---|---|---|---|
-| claude | `claude -p --permission-mode acceptEdits --model {model}` | `claude auth status` | `claude auth login` |
+| claude | `claude -p --permission-mode auto --model {model}` | `claude auth status` | `claude auth login` |
 | codex | `codex exec --sandbox workspace-write -m {model}` | `codex login status` | `codex login` |
 | gemini | `gemini --approval-mode auto_edit -m {model} -p` | (the probe) | run `gemini` and sign in |
 | opencode | `opencode run -m {model}` | `opencode providers list` | `opencode auth login` |
@@ -113,6 +115,18 @@ Command rules:
 
 Example: `agent_command_mytool: mytool go --model {model} --effort {effort}` with `agents: mytool:m1` runs
 `mytool go --model m1 "<task>"` for the probe.
+
+## Tested on the real tools (7 December 2026, Windows 11)
+
+Both scripts were run with `--agent` for each tool from a real project; the probe worktrees and branches were gone
+afterwards and the project was unchanged.
+
+| Tool and version | Result | Notes |
+|---|---|---|
+| claude 2.1.327 | passed (bash and PowerShell, about 45 to 70 s) | in `acceptEdits` mode it stopped at the first shell command ("This command requires approval"), so the built-in command uses `auto`; where auto mode is not offered, the probe fails with the tool's own message |
+| codex-cli 0.174.0 | FAIL, a real limit of its `workspace-write` sandbox on Windows | runs differed: Windows refused to start PowerShell inside the sandbox (`CreateProcessAsUserW failed: 5`), or commands ran but `git add` could not write the worktree's `index.lock` in the main repository's `.git`, the network went through a blocking proxy, and `gh` could not read its stored sign-in. Settings the user may choose, not run here: `--add-dir <repo>/.git` and `-c sandbox_workspace_write.network_access=true` in `agent_command_codex` |
+| gemini 0.59.0 | FAIL, a real account limit | Google answered that this client is no longer supported for the free "Gemini Code Assist for individuals" tier. Headless runs also need the folder trusted (`--skip-trust` or `GEMINI_CLI_TRUST_WORKSPACE=true`): the user's choice, not in the built-in command |
+| opencode 1.18.32 | passed (bash and PowerShell, 100 to 160 s on a busy machine) | its `--auto` option is labelled dangerous by the tool itself and is not used |
 
 ## Settings it reads
 
