@@ -55,6 +55,7 @@ repository splits into areas that rarely touch each other:
 | The scripts and their tests | `skill/parallel-delivery/scripts/`, `tests/scripts/` |
 | The tester skill | `skill/log-defect/` |
 | The agent monitor | `monitor/`, `install-monitor.sh`, `install-monitor.ps1` |
+| The team hub | `hub/` (the monitor's side of it, its reporter, is in `monitor/src/`) |
 | The installers | `install.sh`, `install.ps1` |
 
 **Shared files**: claim these on the issue before changing them, and check nobody else holds them:
@@ -72,19 +73,20 @@ into `## <version> (<date>)`.
 
 ## Checks
 
-Both must pass before a pull request is opened and again before it merges. Node 22 or later; the script tests also
-need bash and PowerShell 7.
+All three must pass before a pull request is opened and again before it merges. Node 22 or later; the script tests
+also need bash and PowerShell 7.
 
 ```
 cd tests/scripts && npm test
 cd monitor && npm test
+cd hub && npm test
 ```
 
 ## Working with coding agents
 
 - One agent session per change, started inside that change's worktree. Never point two sessions at the same worktree
   or the same files.
-- Give the session a brief: the issue, the branch and worktree, the shared files it may change, the two check
+- Give the session a brief: the issue, the branch and worktree, the shared files it may change, the three check
   commands, that the pull request goes into `dev`, and that it does not merge.
 - An agent's report is a claim. The reviewer reads the diff and the check output before approving.
 - Do not run `install.ps1` or `install.sh` against this repository itself: they would copy the skill into
