@@ -34,10 +34,10 @@ function findBash() {
   throw new Error('No Git for Windows bash found next to git: set HARNESS_BASH.');
 }
 
-function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}) {
+function makeProject({ deliveryExtra = '', checkCommand = 'node check.js', dirName = 'project' } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wam-'));
   const remote = path.join(tmp, 'remote.git');
-  const root = path.join(tmp, 'project');
+  const root = path.join(tmp, dirName);
   const outside = path.join(tmp, 'outside');
   fs.mkdirSync(root);
   fs.mkdirSync(outside);
@@ -50,6 +50,7 @@ function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}
       'working_branch: dev',
       'release_branch: main',
       'release_branch_by: product owner',
+      'merge_working_branch_by: coordinator',
       `check_command: ${checkCommand}`,
       'deploy_command: node deploy.js',
       'health_url:',
@@ -68,7 +69,9 @@ function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}
   git(root, 'remote', 'add', 'origin', remote);
   git(root, 'push', '-q', '-u', 'origin', 'dev');
   return {
+    tmp,
     root,
+    remote,
     outside,
     git: (...args) => git(root, ...args),
     read: (name) => (fs.existsSync(path.join(outside, name)) ? fs.readFileSync(path.join(outside, name), 'utf8') : ''),
@@ -86,14 +89,26 @@ function makeProject({ deliveryExtra = '', checkCommand = 'node check.js' } = {}
   };
 }
 
+// A fake command: <bin>/<name>.js, run through a sh wrapper (bash) and a .ps1 wrapper (PowerShell).
+function fakeTool(bin, name, js) {
+  const file = path.join(bin, `${name}.js`);
+  fs.writeFileSync(file, js);
+  fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nexec node "${posix(file)}" "$@"\n`, { mode: 0o755 });
+  // Splatted to a native exe, an array argument (an unquoted state,baseRefName) becomes separate arguments: do the
+  // same, so a script that relies on it fails here as it would against the real tool.
+  fs.writeFileSync(path.join(bin, `${name}.ps1`),
+    `$flat = foreach ($a in $args) { foreach ($x in @($a)) { "$x" } }\n` +
+    `& node "${file}" @flat\nexit $LASTEXITCODE\n`);
+  return file;
+}
+
 // The fake gh: logs each call to <outside>/gh-log and answers with the first rule whose regex matches the joined args.
 function fakeGh(outside, rules) {
   const bin = fs.mkdtempSync(path.join(outside, 'bin-'));
   fs.writeFileSync(path.join(outside, 'gh-rules.json'),
     JSON.stringify(rules.map((r) => ({ source: r.match.source, flags: r.match.flags, out: r.out ?? '', code: r.code ?? 0 }))));
-  const js = path.join(bin, 'gh.js');
   // A rule's out may be a list: successive calls get its answers in turn, and the last one repeats.
-  fs.writeFileSync(js, `const fs = require('fs'); const o = ${JSON.stringify(posix(outside))};
+  fakeTool(bin, 'gh', `const fs = require('fs'); const o = ${JSON.stringify(posix(outside))};
 const line = process.argv.slice(2).join(' ');
 fs.appendFileSync(o + '/gh-log', line + '\\n');
 const rules = JSON.parse(fs.readFileSync(o + '/gh-rules.json', 'utf8'));
@@ -108,22 +123,99 @@ if (Array.isArray(out)) {
 if (out) process.stdout.write(out.endsWith('\\n') ? out : out + '\\n');
 process.exit(rule.code);
 `);
-  fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nexec node "${posix(js)}" "$@"\n`, { mode: 0o755 });
-  // Splatted to a native gh.exe, an array argument (an unquoted state,baseRefName) becomes separate arguments: do the
-  // same, so a script that relies on it fails here as it would against the real gh.
-  fs.writeFileSync(path.join(bin, 'gh.ps1'),
-    `$flat = foreach ($a in $args) { foreach ($x in @($a)) { "$x" } }\n` +
-    `& node "${js}" @flat\nexit $LASTEXITCODE\n`);
   return bin;
 }
 
-function runScript(kind, args, { root, bin }) {
-  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH };
+const AGENT_JS = String.raw`const fs = require('fs'); const cp = require('child_process');
+const [o, tool, beh, ghJs] = JSON.parse(process.env.FAKE_AGENT || 'null') || __CFG__;
+const args = process.argv.slice(2); const line = args.join(' ');
+if (args[0] === '--version') { console.log(tool + ' 9.9.9'); process.exit(0); }
+if (/^(auth status|login status|providers list)/.test(line)) {
+  if (beh === 'signedout') { console.log('Not logged in'); process.exit(1); }
+  console.log(tool === 'claude' ? JSON.stringify({ loggedIn: true }, null, 2) : 'Logged in'); process.exit(0);
+}
+fs.appendFileSync(o + '/' + tool + '-log', JSON.stringify(args) + String.fromCharCode(10));
+fs.writeFileSync(o + '/' + tool + '-pid', String(process.pid));
+const prompt = args[args.length - 1] || '';
+const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { encoding: 'utf8' });
+switch (beh) {
+  case 'ok': {
+    const branch = /HEAD:refs\/heads\/([^\x60\s]+)/.exec(prompt)[1];
+    git('status', '--short');
+    fs.writeFileSync('preflight-probe.txt', 'OK');
+    git('add', 'preflight-probe.txt'); git('commit', '-q', '-m', 'preflight probe');
+    git('ls-remote', 'origin');
+    cp.execFileSync(process.execPath, [ghJs, 'auth', 'status']);
+    git('push', '--dry-run', '-q', 'origin', 'HEAD:refs/heads/' + branch);
+    console.log('PREFLIGHT-OK'); process.exit(0);
+  }
+  case 'sandbox': console.log('exec error: CreateProcessAsUserW failed: 5 (Access is denied.)'); process.exit(1);
+  case 'network':
+    console.log("fatal: unable to access 'https://github.com/x/y/': Could not resolve host: github.com");
+    console.log('PREFLIGHT-FAILED git ls-remote origin'); process.exit(0);
+  case 'credits': console.log("ERROR: You've hit your usage limit. Try again later."); process.exit(1);
+  case 'model': console.log("ERROR: The model 'gpt-test' does not exist or you do not have access to it."); process.exit(1);
+  case 'lazy': console.log('PREFLIGHT-OK'); process.exit(0);
+  case 'token': console.log('request failed: token ghp_' + 'a'.repeat(36) + ' rejected'); process.exit(1);
+  case 'hang': {
+    const child = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(o + '/' + tool + '-childpid', String(child.pid));
+    setInterval(() => {}, 1000); break;
+  }
+  default: console.log('fake agent: unknown behaviour ' + beh); process.exit(2);
+}
+`;
+
+// A fake agent tool on PATH. behaviour: ok | sandbox | network | signedout | credits | model | hang | lazy | token.
+// It answers --version and its sign-in status command; any other call is a probe run, logged to <outside>/<tool>-log
+// (one JSON array of args per line), with its pid in <outside>/<tool>-pid. "ok" really does the probe's steps.
+function fakeAgent(bin, outside, tool, behaviour) {
+  const cfg = JSON.stringify([posix(outside), tool, behaviour, posix(path.join(bin, 'gh.js'))]);
+  return fakeTool(bin, tool, AGENT_JS.replace('__CFG__', cfg));
+}
+
+// A web server in its own process (spawnSync blocks this process's event loop, so it could not answer from here).
+function startHealthServer(status) {
+  const child = require('node:child_process').spawn(process.execPath, ['-e',
+    `const s = require('http').createServer((q, r) => { r.statusCode = ${status}; r.end('x'); });
+     s.listen(0, '127.0.0.1', () => console.log(s.address().port));`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  return new Promise((resolve, reject) => {
+    child.stdout.once('data', (d) => resolve({ url: `http://127.0.0.1:${String(d).trim()}/health`, stop: () => child.kill() }));
+    child.once('error', reject);
+  });
+}
+
+// PATH with only the fake tools, git (and Git for Windows' usr/bin), node and PowerShell: no real agent tool on it.
+function minimalPath(bin) {
+  const dirs = [bin];
+  const find = (cmd) => run(process.platform === 'win32' ? 'where' : 'which', [cmd]).stdout.split(/\r?\n/).filter(Boolean);
+  for (const g of find('git')) {
+    dirs.push(path.dirname(g));
+    for (let d = path.dirname(g), i = 0; i < 3; i++, d = path.dirname(d)) if (fs.existsSync(path.join(d, 'usr', 'bin'))) { dirs.push(path.join(d, 'usr', 'bin')); break; }
+  }
+  for (const c of ['node', 'pwsh']) for (const f of find(c)) dirs.push(path.dirname(f));
+  if (process.platform === 'win32') dirs.push(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32'));
+  else dirs.push('/usr/bin', '/bin');
+  return [...new Set(dirs)].join(path.delimiter);
+}
+
+function runScript(kind, args, { root, bin, script = 'wait-and-merge', env = {} }) {
+  const e = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, ...env };
   const r = kind === 'sh'
-    ? run(findBash(), [posix(path.join(scripts, 'wait-and-merge.sh')), ...args], { cwd: root, env })
+    ? run(findBash(), [posix(path.join(scripts, `${script}.sh`)), ...args], { cwd: root, env: e })
     : run('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-      path.join(scripts, 'wait-and-merge.ps1'), ...args], { cwd: root, env });
+      path.join(scripts, `${script}.ps1`), ...args], { cwd: root, env: e });
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr };
+}
+
+// gh answers for preflight: the bash script reads --jq lines, the PowerShell script JSON.
+function preflightRules(kind, { permission = 'WRITE', labels = ['agent-ready', 'human-only', 'needs-decision'], auth = true } = {}) {
+  const sh = kind === 'sh';
+  return [
+    { match: /^auth status/, code: auth ? 0 : 1, out: auth ? 'Logged in to github.com' : 'You are not logged into any GitHub hosts.' },
+    { match: /^repo view --json viewerPermission/, out: sh ? permission : JSON.stringify({ viewerPermission: permission }) },
+    { match: /^label list/, out: sh ? labels.join('\n') : JSON.stringify(labels.map((name) => ({ name }))) },
+  ];
 }
 
 // Option spelling differs between the scripts: --deploy / -Deploy.
@@ -169,4 +261,5 @@ function setup(kind, scenario = {}, projectOpts = {}) {
   return { ...p, bin, run: (...args) => runScript(kind, args, { root: p.root, bin }) };
 }
 
-module.exports = { makeProject, fakeGh, runScript, rulesFor, setup, opt };
+module.exports = { makeProject, fakeGh, fakeTool, fakeAgent, startHealthServer, minimalPath, preflightRules, runScript,
+  rulesFor, setup, opt, findBash, git };
