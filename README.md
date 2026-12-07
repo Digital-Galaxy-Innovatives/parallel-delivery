@@ -14,7 +14,7 @@ It is instructions, templates and two small scripts. No service, no account, not
 | `skill/parallel-delivery/references/` | Planning, parallel sessions, choosing the agent and model for each job, review, merge and deploy, reporting, guardrails |
 | `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks |
 | `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
-| `skill/parallel-delivery/scripts/` | `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
+| `skill/parallel-delivery/scripts/` | `preflight` (are the project and every agent tool and model ready, with a real test run of each), `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
 | `skill/log-defect/` | A second skill, for testers: their Claude Code or Codex logs a problem as a GitHub issue in the project's defect form. `install-tester` installs it on a tester's own computer, no clone needed |
 | `install.sh`, `install.ps1` | Install or update the skill in a project |
 | `monitor/` | The agent monitor: a read-only local dashboard of every Claude Code and Codex session on the machine |
