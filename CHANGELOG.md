@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 (7 December 2026)
+
+- **Pre-flight** (`scripts/preflight.sh`, `scripts/preflight.ps1`): before stories start, checks the project (settings,
+  git, GitHub sign-in and push access, labels, the check and deploy programs, the test server, the defect form, the
+  monitor) and every agent tool and model taking part, for any tool, not only Codex. Each agent is checked for being
+  installed and signed in, then runs a small real task in a throwaway worktree (git, node, a commit, `gh`, a dry-run
+  push), so a sandbox that blocks commands or the network, an expired sign-in, a used-up allowance or a refused model
+  shows before a story fails on it. Each problem comes with a fix for the user; the script changes nothing itself.
+  `--quick` skips the real runs; `--run-check` also runs `setup_command` and `check_command` in a fresh worktree.
+- `delivery.yml`: `agents` (tool or tool:model), `agent_command_<tool>` (how a tool runs unattended; required for a tool
+  pre-flight does not know), `setup_command`, `preflight_timeout_seconds`.
+- The skill runs pre-flight before the first story and when a session is blocked; only agents and models that passed
+  get jobs, and unattended command-line jobs start with the same command pre-flight tested. New
+  `references/preflight.md`.
+- Unattended `claude` jobs started from the command line run with `--permission-mode auto` (Claude's own
+  classifier-reviewed mode, not `bypassPermissions`): in `acceptEdits` mode Claude stops at the first shell command, so
+  it could not run a story's check. Set `agent_command_claude` to choose another mode.
+
 ## 0.8.0 (7 December 2026)
 
 - New: the team hub (`hub/`). One view-only dashboard of every developer's and device's shared sessions, grouped

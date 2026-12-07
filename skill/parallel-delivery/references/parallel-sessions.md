@@ -40,7 +40,8 @@ A session you start knows only what you give it. Its brief names:
 2. the branch and worktree to use, cut from the working branch;
 3. the shared files and migration number it may use, and that anything else goes to a new issue;
 4. the check command, and that the pull request goes into the working branch with the pull request template;
-5. that it does not merge, and that it reports what it ran, what passed and what it did not verify.
+5. that it does not merge, and that it reports what it ran, what passed and what it did not verify;
+6. when `setup_command` is set in `delivery.yml`, that it runs it in the new worktree before anything else.
 
 Write the brief in your own words from what you know; do not tell it to "follow the findings above".
 
@@ -58,6 +59,10 @@ other open pull requests merge as they are, without rerunning their checks.
 
 The coordinator chooses the tool, model and effort for each build, review and check, and names them in the brief
 (`references/choosing-models.md`). The tools below are examples; any agent tool that can work in a worktree will do.
+
+Unattended command-line jobs start with the project's `agent_command_<tool>` from `delivery.yml`, or else the built-in
+command pre-flight tested (`references/preflight.md`), with the brief as the prompt: what pre-flight tested is what
+runs. Desktop sessions and subagents start as before.
 
 - **Claude Code (desktop)**: start a session per story with its own worktree, or a subagent for a piece whose result you
   need now. Reviews go to a fresh subagent given the diff.

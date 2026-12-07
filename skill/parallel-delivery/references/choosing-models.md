@@ -16,6 +16,8 @@ medium: docs-only re-check." The session that gets the brief uses exactly that a
 
 ## Choose from what is installed and offered today
 
+- Choose only from the agents and models that passed pre-flight in this run (`references/preflight.md`); one that
+  failed gets no job until it passes.
 - Ask each tool for its current models (its model list, its model picker or its `--help`), not from memory.
 - Prefer the newest generation. A model the tool calls "previous generation" or "legacy" is not a default.
 - Do not use a faster or priority tier that costs more unless the user asks for it.
