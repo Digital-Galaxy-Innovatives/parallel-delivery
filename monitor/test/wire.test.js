@@ -74,3 +74,13 @@ test('fitSnapshot drops oldest finished sessions first', () => {
   assert.deepEqual(r.sessions.map((x) => x.key).sort(), ['a', 'c']);
   assert.equal(fitSnapshot([run('a')], 4 * MB).truncated, false);
 });
+
+test('scrubs Git Bash, WSL and Cygwin forms of roots and home', () => {
+  const s = makeScrubber({ roots: ['C:\\Users\\Asha\\Git\\private-app'], home: 'C:\\Users\\Asha', user: 'Asha' });
+  assert.equal(s('cd /c/Users/Asha/Git/private-app && npm test'), 'cd <repo> && npm test');
+  assert.equal(s('ls /mnt/c/users/asha/Git/private-app/src'), 'ls <repo>/src');
+  assert.equal(s('cat /cygdrive/c/Users/Asha/notes.md'), 'cat ~/notes.md');
+  assert.equal(s('npm test 2>/c/Users/Asha/log.txt'), 'npm test 2>~/log.txt');
+  const short = makeScrubber({ roots: [], home: 'C:\\Users\\jo', user: 'jo' });
+  assert.equal(short('cd /c/Users/jo/x'), 'cd ~/x');
+});

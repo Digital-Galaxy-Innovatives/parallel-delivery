@@ -83,7 +83,13 @@ function fixture(hubUrl) {
     sum('claude:s1', shared, { task: 'Shared task' }),
     sum('claude:s2', otherhub, { task: 'Otherhub task' }),
     sum('claude:s3', priv, { task: 'Private task', branch: 'secret-branch' }),
-    sum('claude:s1/a', priv, { parentKey: 'claude:s1', subagent: { type: 'Explore' }, branch: 'secret-branch' }),
+    sum('claude:s1/a', priv, {
+      parentKey: 'claude:s1',
+      subagent: { type: 'Explore' },
+      branch: 'secret-branch',
+      // the way Claude Code's Bash tool (Git Bash) spells a Windows path
+      activity: { kind: 'tool', text: `$ cd ${priv.replace(/^([A-Za-z]):/, (_, d) => '/' + d.toLowerCase()).replace(/\\/g, '/')} && npm test` },
+    }),
     sum('claude:s3/b', shared, { parentKey: 'claude:s3', subagent: { type: 'Explore' }, task: 'Child of private' }),
     sum('claude:s4', wt, { task: 'Worktree task' }),
   ];
