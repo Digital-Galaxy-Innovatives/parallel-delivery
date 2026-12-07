@@ -48,3 +48,14 @@ secret patterns, but treat its page and its snapshot as sensitive:
 
 The monitor only reads: it never writes a file, never runs or stops an agent, and never sends input to a session.
 Its own README (`~/.agent-monitor/README.md`) lists its options and limits.
+
+## Team hub
+
+A team with more than one developer or computer can see every session together on a team hub. Each developer's
+monitor sends a short summary of the sessions of the projects they share; nothing else leaves their machine.
+
+- The project opts in: `team_hub:` in `delivery.yml` names the hub.
+- Each developer opts in, per project, in their own monitor config (`report.hubs[].projects`), with a device token
+  from whoever runs the hub. A commit cannot switch on reporting for someone else's machine.
+- Never sent: transcripts, prompts after the first, local paths, command output, file lists.
+- Setting up and running the hub: `hub/README.md` in the parallel-delivery repository.
