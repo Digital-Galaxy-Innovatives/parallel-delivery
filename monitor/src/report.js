@@ -116,7 +116,9 @@ class Reporter {
       s.backoff = 0;
     } catch (e) {
       s.ok = false;
-      s.lastError = e.status === 401 || e.status === 403 ? 'unauthorized' : e.name === 'TimeoutError' || e.name === 'AbortError' ? 'timeout' : String(e.message || e).slice(0, 200);
+      const refused = e.status === 401 || e.status === 403;
+      s.lastError = refused ? 'unauthorized' : e.name === 'TimeoutError' || e.name === 'AbortError' ? 'timeout' : String(e.message || e).slice(0, 200);
+      if (refused) s.deviceId = null; // retry with the body-less device probe, not the sessions
       s.needFull = true;
       s.backoff = Math.min(Math.max(this.o.minBackoffMs, s.backoff * 2), this.o.maxBackoffMs);
       s.nextAt = this.now() + s.backoff;
@@ -131,6 +133,7 @@ class Reporter {
       headers: { Authorization: `Bearer ${h.token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(this.o.timeoutMs),
+      redirect: 'error', // never follow the hub elsewhere: only the URL both sides named may get sessions
     });
     if (!res.ok) {
       const e = new Error(`hub answered ${res.status}`);

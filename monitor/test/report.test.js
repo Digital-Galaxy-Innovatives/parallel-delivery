@@ -197,3 +197,56 @@ test('store.gitOf gives a session\'s own git info; meta carries the reporter sta
   assert.deepEqual(store.meta().report, [{ url: 'x', ok: true }]);
   store.stop();
 });
+
+function scriptedHub(answer) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let data = '';
+    req.on('data', (c) => (data += c));
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, body: data });
+      const [code, headers, body] = answer(req, seen);
+      res.writeHead(code, { 'Content-Type': 'application/json', ...headers });
+      res.end(body || '{}');
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${server.address().port}`, seen, server })));
+}
+
+test('a redirect is a failed send: nothing goes to the other host', async () => {
+  const elsewhere = await scriptedHub(() => [200, {}, '{"ok":true,"deviceId":"dev1"}']);
+  const hub = await scriptedHub(() => [307, { Location: elsewhere.url + '/api/ingest' }]);
+  const { store } = fixture(hub.url);
+  const r = new Reporter(store, cfgFor(hub.url), FAST);
+  r.start();
+  try {
+    await wait(400);
+    assert.equal(elsewhere.seen.length, 0);
+    assert.equal(r.status()[0].ok, false);
+  } finally {
+    r.stop();
+    hub.server.close();
+    elsewhere.server.close();
+  }
+});
+
+test('after a 401 the reporter only probes the device, never re-posts sessions', async () => {
+  let revoked = false;
+  const hub = await scriptedHub((req) => (revoked ? [401, {}] : [200, {}, '{"ok":true,"deviceId":"dev1"}']));
+  const { store } = fixture(hub.url);
+  const r = new Reporter(store, cfgFor(hub.url), FAST);
+  r.start();
+  try {
+    await until(() => hub.seen.some((x) => x.method === 'POST'));
+    revoked = true;
+    const at = hub.seen.length;
+    await wait(700);
+    const after = hub.seen.slice(at + 1); // the request in flight when revoked may be a POST
+    assert.ok(after.length >= 1);
+    assert.ok(after.every((x) => x.method === 'GET'), after.map((x) => x.method).join(','));
+    assert.equal(r.status()[0].lastError, 'unauthorized');
+  } finally {
+    r.stop();
+    hub.server.close();
+  }
+});
