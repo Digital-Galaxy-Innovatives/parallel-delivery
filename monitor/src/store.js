@@ -155,6 +155,12 @@ class Store extends EventEmitter {
     return toDetail(rec.state, { now, cfg: this.cfg, git: this._gitFor(rec.state) });
   }
 
+  /** Git info of a session's own folder (not borrowed from its parent), or null for an unknown session. */
+  gitOf(key) {
+    const rec = this.sessions.get(key);
+    return rec ? this.git.get(rec.state.cwd) : null;
+  }
+
   meta() {
     return {
       now: this.now(),
@@ -165,6 +171,7 @@ class Store extends EventEmitter {
       processScan: { ok: this.procs.ok, error: this.procs.error, updatedAt: this.procs.updatedAt },
       sessions: this.sessions.size,
       stats: { ...this.stats, errors: this.stats.errors.slice(-5) },
+      report: this.reportStatus ? this.reportStatus() : null,
     };
   }
 
