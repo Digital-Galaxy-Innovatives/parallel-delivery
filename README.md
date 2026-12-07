@@ -18,6 +18,7 @@ It is instructions, templates and two small scripts. No service, no account, not
 | `skill/log-defect/` | A second skill, for testers: their Claude Code or Codex logs a problem as a GitHub issue in the project's defect form. `install-tester` installs it on a tester's own computer, no clone needed |
 | `install.sh`, `install.ps1` | Install or update the skill in a project |
 | `monitor/` | The agent monitor: a read-only local dashboard of every Claude Code and Codex session on the machine |
+| `hub/` | The team hub: one view-only dashboard of every developer's and device's shared sessions, fed by their monitors |
 | `install-monitor.sh`, `install-monitor.ps1` | Install or update the monitor once per machine, in `~/.agent-monitor` |
 
 ## Install in a project
@@ -63,6 +64,14 @@ stalled, failed, completed), branch, plan progress, last test result and blocker
 127.0.0.1 only, and needs Node 22 or later and nothing else. The skill's coordinator uses its `--once` snapshot to
 see which sessions need attention (`skill/parallel-delivery/references/monitoring.md`). Its own README is
 `monitor/README.md`; its tests run with `npm test` in `monitor/`.
+
+## Run a team hub (optional)
+
+When a project has more than one developer or computer, one team hub shows all their sessions together, grouped
+project → developer → device. Each developer's monitor sends a summary of only the projects they share, and only
+when the project's `delivery.yml` names the hub too: no transcripts, local paths, later prompts or command output.
+The hub is view-only, needs TLS off its own machine, and gives each computer its own token. How to run it:
+`hub/README.md`; what a monitor sends: "Reporting to a team hub" in `monitor/README.md`.
 
 ## Use
 

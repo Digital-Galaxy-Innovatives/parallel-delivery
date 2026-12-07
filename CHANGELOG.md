@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0 (7 December 2026)
+
+- New: the team hub (`hub/`). One view-only dashboard of every developer's and device's shared sessions, grouped
+  project → developer → device, live. Sign-in with one team password; a token per device; TLS required off the hub's
+  own machine. A device silent for 3 minutes shows as offline.
+- The agent monitor can report to team hubs (`report` in its config). A session is sent only when its repository's
+  `origin` is listed for that hub by the developer and `delivery.yml` names the hub (`team_hub:`) in both the
+  session's checkout and the main checkout. Subagents follow the session that started them.
+- What is sent is an explicit allow-list of summary fields, redacted, with local paths rewritten (`<repo>`, `~`,
+  `…/last/two`), the OS user name removed and session keys hashed. Transcripts, later prompts, final messages,
+  command output and file lists never leave the machine.
+- Cards being sent are marked "shared" on the local dashboard; a hub that fails shows in the banner.
+- `delivery.example.yml`: `team_hub:`. `references/monitoring.md`: "Team hub".
+- Not built: sending messages to, or stopping, sessions from the hub.
+
 ## 0.7.0 (7 December 2026)
 
 - The agent monitor shows background commands: Bash and PowerShell commands run with `run_in_background`, and Monitor
