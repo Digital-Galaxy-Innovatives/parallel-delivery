@@ -233,6 +233,12 @@
     return h('span', { class: 'chip ' + (bad ? 'warn' : ok ? 'ok' : ''), title: `${t.kind}: ${t.summary}\n${t.command}` }, `${bad ? '✕' : ok ? '✓' : '·'} ${t.kind} ${t.summary}`.slice(0, 60));
   }
 
+  /** Team hubs this session is being sent to (from the reporter's status in meta). */
+  function sharedTo(key) {
+    const r = state.meta && state.meta.report;
+    return r ? r.filter((x) => (x.sharedKeys || []).includes(key)).map((x) => x.url) : [];
+  }
+
   function card(s) {
     const st = STATUS[s.status] || STATUS.ended;
     const act = s.activity || {};
@@ -248,6 +254,7 @@
         h('span', { class: 'agent ' + s.agent, text: AGENT_NAME[s.agent] || s.agent }),
         s.headless ? h('span', { class: 'chip', text: 'headless' }) : null,
         s.subagent ? h('span', { class: 'chip subc', title: [s.subagent.type, s.subagent.background ? 'background' : 'foreground', s.subagent.workflow ? `workflow ${s.subagent.workflow}` : null].filter(Boolean).join(' · '), text: s.subagent.workflow ? 'workflow agent' : 'subagent' }) : null,
+        sharedTo(s.key).length ? h('span', { class: 'chip shared', title: `Sent to ${sharedTo(s.key).join(', ')}`, text: 'shared' }) : null,
         kids.total ? h('span', { class: 'chip subc', title: `${kids.total} subagent(s) in the last ${state.meta ? state.meta.historyHours : 24}h`, text: kids.live ? `${kids.live} subagent${kids.live === 1 ? '' : 's'} running` : `${kids.total} subagent${kids.total === 1 ? '' : 's'}` }) : null,
         h('span', { class: 'spacer' }),
         h('span', { class: 'pill' }, h('span', { class: 'g', 'aria-hidden': 'true', text: st.glyph }), st.label),
@@ -365,7 +372,11 @@
     if (m && m.processScan && !m.processScan.ok && m.processScan.error) {
       b.hidden = false;
       b.textContent = 'Process scan unavailable — liveness is being inferred from log activity only. ' + (m.processScan.error || '');
-    } else b.hidden = true;
+    } else {
+      const bad = ((m && m.report) || []).filter((x) => !x.ok && x.lastError);
+      b.hidden = !bad.length;
+      if (bad.length) b.textContent = bad.map((x) => `Team hub ${x.url}: ${x.lastError}`).join(' · ');
+    }
   }
 
   // ---- drawer ----
