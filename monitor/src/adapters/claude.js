@@ -1,9 +1,10 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { SessionState, onToolStart, onToolResult } = require('../session');
+const { SessionState, onToolStart, onToolResult, recordTest } = require('../session');
 const { Tailer } = require('../tail');
-const { clip, parseTs, shortPath, filetimeToMs } = require('../util');
+const { classifyCommand } = require('../testparse');
+const { clip, parseTs, shortPath, filetimeToMs, stripAnsi } = require('../util');
 
 /**
  * Claude Code adapter.
@@ -69,6 +70,8 @@ function summarizeTool(name, input, cwd) {
       return `Skill ${i.skill || ''}`;
     case 'SubagentHandback':
       return 'Handing the result back';
+    case 'Monitor':
+      return `Monitor ${i.description || first(i.command)}`;
     default:
       return name.startsWith('mcp__') ? `${name.replace(/^mcp__/, '').replace(/__/g, '.')}` : name;
   }
@@ -92,7 +95,11 @@ function applyRecord(s, rec) {
     if (!s.name) s.name = clip(rec.agentName, 120, { oneLine: true });
     return;
   }
-  if (t === 'queue-operation') return;
+  if (t === 'queue-operation') {
+    // A notification queued while the agent was busy; the same text arrives again as a user record.
+    if (rec.operation === 'enqueue' && typeof rec.content === 'string') applyNotifications(s, rec.content, ts);
+    return;
+  }
 
   // In a subagent's own transcript every record is a sidechain record; in the parent's transcript they
   // are subagent chatter that must not overwrite the main session's state.
@@ -124,13 +131,25 @@ function applyUser(s, rec, ts) {
     for (const c of content) {
       if (c && c.type === 'tool_result') {
         sawResult = true;
-        onToolResult(s, { id: c.tool_use_id, ts, output: textOf(c.content), failed: c.is_error === true });
+        const output = textOf(c.content);
+        if (!c.is_error) backgroundStarted(s, c.tool_use_id, output, ts);
+        onToolResult(s, { id: c.tool_use_id, ts, output, failed: c.is_error === true });
       }
     }
     if (sawResult) return;
   }
   if (rec.isMeta) return;
-  const raw = cleanPrompt(textOf(content));
+  const text = textOf(content);
+  if ((rec.origin && rec.origin.kind === 'task-notification') || /^\s*<task-notification>/.test(text)) {
+    // Not a prompt from the person: Claude Code telling the agent a background task ended. The agent
+    // answers it, so a turn opens, but it is not counted as a prompt or shown as one.
+    applyNotifications(s, text, ts);
+    s.turnOpen = true;
+    s.turnEnd = null;
+    s.finalMessage = null;
+    return;
+  }
+  const raw = cleanPrompt(text);
   if (!raw) return;
   if (/^\[Request interrupted by user/.test(raw)) {
     s.turnOpen = false;
@@ -192,7 +211,17 @@ function applyAssistant(s, rec, ts) {
       else if (/update_plan$/.test(name)) planDone(s, ts, s.plan.fromUpdatePlan(input, ts));
       const file = input.file_path || input.notebook_path;
       if (file && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(name)) s.addFile(String(file));
-      onToolStart(s, { id: b.id, ts, name, command: commandOf(name, input), summary: summarizeTool(name, input, s.cwd) });
+      const background = name === 'Monitor' || ((name === 'Bash' || name === 'PowerShell') && input.run_in_background === true);
+      onToolStart(s, {
+        id: b.id,
+        ts,
+        name,
+        command: name === 'Monitor' ? null : commandOf(name, input),
+        summary: summarizeTool(name, input, s.cwd),
+        background,
+        description: background ? input.description || null : null,
+        bgCommand: background && typeof input.command === 'string' ? input.command : null,
+      });
     }
   }
   // Text with no tool call is the end of a turn; stop_reason is not always present in the transcript.
@@ -212,6 +241,173 @@ function applyAssistant(s, rec, ts) {
     s.turnEnd = 'completed';
     s.finalMessage = s.lastAssistantText;
     s.endedAt = ts;
+  }
+}
+
+// ---- background commands -------------------------------------------------------------------
+
+const BG_START = /Command running in background with ID: ([\w-]+)\.(?:\s*Output is being written to: (.+?\.output)\b)?/;
+const MONITOR_START = /^Monitor started \(task ([\w-]+)/;
+const NOTIFICATION = /<task-notification>([\s\S]*?)<\/task-notification>/g;
+const ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&apos;': "'" };
+const unescapeXml = (t) => t.replace(/&(?:amp|lt|gt|quot|apos|#39);/g, (e) => ENTITIES[e]);
+const tag = (body, name) => {
+  const m = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body);
+  return m ? unescapeXml(m[1].trim()) : null;
+};
+// What Claude Code writes as the last line of a background command's output file when it ends.
+const EXIT_LINE = /^\[(?:exited with code (-?\d+)|killed)\]$/;
+
+/**
+ * Claude Code delivers a subagent's task notifications to the transcript of the session that started the
+ * subagent, so a notification is routed to whichever session or subagent started that task id. One read
+ * before its start (the parent's transcript is often read first) waits in `unclaimed` until the start is.
+ */
+const taskOwners = new Map(); // task id -> SessionState that started it
+const unclaimed = new Map(); // task id -> [{ body, ts }] notifications whose start has not been read yet
+function remember(map, k, v, cap = 5000) {
+  map.delete(k);
+  map.set(k, v);
+  if (map.size > cap) map.delete(map.keys().next().value);
+}
+
+/**
+ * The tool result of a backgrounded Bash/PowerShell call or a Monitor watch names the task id. The pending
+ * entry's command is dropped first, so "Command running in background…" is not read as a test result or a
+ * commit; the real result comes with the task's notification.
+ */
+function backgroundStarted(s, toolUseId, output, ts) {
+  const p = s.pending.get(toolUseId);
+  if (!p || !p.background) return;
+  const m = BG_START.exec(output);
+  const mon = !m && MONITOR_START.exec(output);
+  if (!m && !mon) return;
+  p.command = null;
+  const id = m ? m[1] : mon[1];
+  s.bgStart({
+    id,
+    kind: mon ? 'monitor' : 'command',
+    command: p.bgCommand || null,
+    description: p.description,
+    ts: p.ts || ts,
+    outputFile: m && m[2] ? m[2].replace(/\\\\/g, '\\') : null,
+  });
+  remember(taskOwners, id, s);
+  const waiting = unclaimed.get(id);
+  if (waiting) {
+    unclaimed.delete(id);
+    for (const w of waiting) applyNotification(s, id, w.body, w.ts);
+  }
+}
+
+function applyNotifications(s, text, ts) {
+  if (!text || text.indexOf('<task-notification>') < 0) return;
+  for (const m of String(text).matchAll(NOTIFICATION)) {
+    const body = m[1];
+    const id = tag(body, 'task-id');
+    if (!id) continue;
+    const summary = tag(body, 'summary') || '';
+    const owner = s.background.has(id) ? s : taskOwners.get(id);
+    // An agent's notification ("Agent … finished") is not a background command; a known task id is one,
+    // whatever the wording (e.g. "Background shell command didn't finish before the previous session ended").
+    if (!owner && !/^(?:Background|Monitor) /.test(summary)) continue;
+    if (owner) applyNotification(owner, id, body, ts);
+    else {
+      const list = unclaimed.get(id) || [];
+      if (list.length < 20) list.push({ body, ts });
+      remember(unclaimed, id, list);
+    }
+  }
+}
+
+function applyNotification(s, id, body, ts) {
+  const summary = tag(body, 'summary') || '';
+  const raw = (tag(body, 'status') || '').toLowerCase();
+  const cmd = /^Background command "([\s\S]*)" (?:completed|failed)/.exec(summary);
+  const mon = /^Monitor "([\s\S]*)" (stream ended|.*)$/.exec(summary);
+  if (/^Monitor event/.test(summary)) {
+    const t = s.background.get(id);
+    const ev = summary.replace(/^Monitor event:\s*/, '').replace(/^"|"$/g, '');
+    if (t && ev && ev !== t.description) t.lastLine = clip(ev, 200, { oneLine: true });
+    return;
+  }
+  const prev = s.background.get(id);
+  if (prev && prev.status !== 'running' && prev.endedAt) return; // queued copy already applied
+  const exit = /exit code (-?\d+)/.exec(summary);
+  const status = raw === 'killed' || raw === 'stopped' ? 'stopped' : raw === 'failed' ? 'failed' : 'completed';
+  const t = s.bgEnd({
+    id,
+    status,
+    exitCode: exit ? Number(exit[1]) : null,
+    ts,
+    description: cmd ? cmd[1] : mon ? mon[1] : null,
+    kind: mon ? 'monitor' : 'command',
+    outputFile: tag(body, 'output-file'),
+  });
+  s.timelineAdd(ts, status === 'failed' ? 'error' : 'tool', `Background ${t.kind === 'monitor' ? 'watch' : 'command'} ${status}: ${t.description || t.command || id}`);
+  backgroundTestResult(s, t, ts);
+}
+
+/** A background test/lint/build run reports its result only in its output file: read its end. */
+function backgroundTestResult(s, t, ts) {
+  if (t.kind !== 'command' || !t.command || !t.outputFile || t.status === 'stopped') return;
+  if (!classifyCommand(t.command)) return;
+  const out = readTail(t.outputFile, 64 * 1024);
+  if (out == null) return;
+  recordTest(s, { command: t.command, output: out, failed: t.status === 'failed', ts, durationMs: t.startedAt && ts ? ts - t.startedAt : null });
+}
+
+/** The last `bytes` of a file, read-only; null when it cannot be read. */
+function readTail(file, bytes, stat = null) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const st = fs.fstatSync(fd);
+    if (stat) stat.mtimeMs = st.mtimeMs;
+    const size = st.size;
+    const len = Math.min(size, bytes);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = fs.readSync(fd, buf, got, len - got, size - len + got);
+      if (!n) break;
+      got += n;
+    }
+    return buf.subarray(0, got).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/**
+ * Called on every tick for a session with running background commands: the last line each printed.
+ * A command whose notification never reached this transcript (common inside subagents) still ends its
+ * output file with "[exited with code N]" or "[killed]": that ends it here too.
+ */
+function refreshBackground(s) {
+  for (const t of s.background.values()) {
+    if (t.status !== 'running' || !t.outputFile) continue;
+    const stat = {};
+    const out = readTail(t.outputFile, 4096, stat);
+    if (out == null) continue;
+    const lines = stripAnsi(out).split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
+    const last = lines[lines.length - 1];
+    const end = last && EXIT_LINE.exec(last);
+    if (end) {
+      const code = end[1] != null ? Number(end[1]) : null;
+      const before = lines[lines.length - 2];
+      if (before) t.lastLine = clip(before, 200, { oneLine: true });
+      s.bgEnd({ id: t.id, status: code == null ? 'stopped' : code === 0 ? 'completed' : 'failed', exitCode: code, ts: stat.mtimeMs || null });
+      backgroundTestResult(s, t, stat.mtimeMs || null);
+    } else if (last) t.lastLine = clip(last, 200, { oneLine: true });
   }
 }
 
@@ -485,6 +681,7 @@ module.exports = {
     }
   },
   applyRecord,
+  refreshBackground,
   // exported for tests
   _cleanPrompt: cleanPrompt,
 };

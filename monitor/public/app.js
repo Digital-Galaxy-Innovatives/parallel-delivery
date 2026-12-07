@@ -130,6 +130,46 @@
     }
   }
   const LIVE = new Set(['running', 'waiting', 'stalled']);
+
+  // ---- background commands (Bash/PowerShell run_in_background, Monitor watches) ----
+  const BG = {
+    running: { glyph: '▶', cls: 'act', label: 'running' },
+    completed: { glyph: '✓', cls: 'done', label: 'completed' },
+    failed: { glyph: '✕', cls: 'bad', label: 'failed' },
+    stopped: { glyph: '■', cls: 'pend', label: 'stopped' },
+    ended: { glyph: '–', cls: 'pend', label: 'no longer running' },
+  };
+  const bgName = (t) => t.description || (t.command || '').split('\n')[0] || t.id;
+  const dur = (ms) => {
+    if (ms == null || ms < 0) return null;
+    const sec = Math.round(ms / 1000);
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    return m < 60 ? `${m}m ${sec % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+  };
+  function bgChips(s) {
+    const b = s.background;
+    if (!b || !b.total) return [];
+    return [
+      b.running ? h('span', { class: 'chip bgc', title: 'Background shell commands and Monitor watches still running', text: `${b.running} command${b.running === 1 ? '' : 's'} running` }) : null,
+      b.recentFailed ? h('span', { class: 'chip warn', title: `Background commands that exited non-zero in the last hour (${b.failed} in all)`, text: `${b.recentFailed} command${b.recentFailed === 1 ? '' : 's'} failed` }) : null,
+    ];
+  }
+  function bgRunning(s) {
+    const b = s.background;
+    if (!b || !b.running) return null;
+    const items = b.items.filter((t) => t.status === 'running').slice(0, 3);
+    return h('div', { class: 'bgl' }, items.map((t) =>
+      h('div', { class: 'bgi', title: [t.command, t.lastLine].filter(Boolean).join('\n') },
+        h('span', { class: 'k', text: t.kind === 'monitor' ? '◉ ' : '⟳ ' }),
+        h('span', { class: 'n', text: bgName(t) }),
+        t.startedAt ? h('span', { class: 'm', text: ` · ${ago(t.startedAt).replace(' ago', '')}` }) : null,
+        t.lastLine ? h('span', { class: 'm', text: ` · ${t.lastLine}` }) : null,
+      )),
+      b.running > items.length ? h('div', { class: 'bgi m', text: `+${b.running - items.length} more` }) : null,
+    );
+  }
+
   function childCounts(key) {
     const kids = state.children.get(key) || [];
     return { total: kids.length, live: kids.filter((k) => LIVE.has(k.status)).length };
@@ -219,9 +259,11 @@
         s.worktree ? h('span', { class: 'chip', title: s.cwd || '', text: 'wt ' + s.worktree }) : null,
         pidLabel ? h('span', { class: 'chip', title: pidTitle, text: pidLabel }) : null,
         s.model ? h('span', { class: 'chip', text: s.model }) : null,
+        ...bgChips(s),
       ),
       s.statusReason && (live || s.status === 'failed' || s.status === 'interrupted') ? h('div', { class: 'reason' + (s.status === 'failed' || s.status === 'interrupted' ? ' bad' : ''), text: s.statusReason }) : null,
       act.text ? h('div', { class: 'activity', title: act.text }, h('span', { class: 'k', text: act.inFlight && live ? '▸ ' : '' }), act.text) : null,
+      bgRunning(s),
       planBlock(s),
       s.blockers.length ? h('div', { class: 'bl', title: s.blockers.map((b) => b.text).join('\n'), text: `⚠ ${s.blockers[s.blockers.length - 1].text}` }) : null,
       h('div', { class: 'foot' },
@@ -385,6 +427,15 @@
     const tests = s.tests && s.tests.length ? h('ul', { class: 'list' }, [...s.tests].reverse().map((t) => h('li', { title: t.command }, h('span', { class: 'ic ' + (t.status === 'passed' ? 'done' : t.status === 'failed' ? 'bad' : 'pend'), text: t.status === 'passed' ? '✓' : t.status === 'failed' ? '✕' : '·' }), h('span', { class: 'tx', text: `${t.kind}: ${t.summary}${t.durationMs ? ` · ${(t.durationMs / 1000).toFixed(1)}s` : ''}` }), h('span', { class: 't', text: clock(t.ts) })))) : null;
     const blk = s.blockers && s.blockers.length ? h('ul', { class: 'list' }, [...s.blockers].reverse().map((b) => h('li', null, h('span', { class: 'ic ' + (b.open ? (b.severity === 'blocking' ? 'bad' : 'warn') : 'pend'), text: b.open ? '⚠' : '✓' }), h('span', { class: 'tx', text: `${b.kind}: ${b.text}${b.open ? '' : ' (resolved)'}` }), h('span', { class: 't', text: clock(b.ts) })))) : null;
     const tl = s.timeline && s.timeline.length ? h('ul', { class: 'list tl' }, [...s.timeline].reverse().slice(0, 80).map((e) => h('li', null, h('span', { class: 'k ' + e.kind, text: e.kind }), h('span', { class: 'tx', text: `${clock(e.ts)}  ${e.text}` })))) : null;
+    const bgItems = s.background && s.background.items.length ? h('ul', { class: 'list' }, s.background.items.map((t) => {
+      const b = BG[t.status] || BG.ended;
+      const took = dur(t.endedAt && t.startedAt ? t.endedAt - t.startedAt : t.status === 'running' && t.startedAt ? Date.now() - t.startedAt : null);
+      const meta = [t.kind === 'monitor' ? 'watch' : null, b.label, t.exitCode != null ? `exit ${t.exitCode}` : null, took].filter(Boolean).join(' · ');
+      return h('li', { title: [t.command, t.lastLine].filter(Boolean).join('\n') },
+        h('span', { class: 'ic ' + b.cls, text: b.glyph }),
+        h('span', { class: 'tx' }, bgName(t), h('span', { class: 'bgm', text: `  ${meta}` }), t.lastLine ? h('span', { class: 'bgo', text: t.lastLine }) : null),
+        h('span', { class: 't', text: clock(t.startedAt) }));
+    })) : null;
     const files = s.files && s.files.length ? h('ul', { class: 'list' }, s.files.slice(0, 40).map((f) => h('li', null, h('span', { class: 'ic pend', text: '✎' }), h('span', { class: 'tx', text: f }), h('span')))) : null;
 
     const link = (k) => {
@@ -418,6 +469,7 @@
       section('Blockers', blk, s.unresolvedAtEnd ? `${s.unresolvedAtEnd} issue(s) were still open when this session ended.` : null),
       section('Tests & checks', tests),
       section('Milestones', ms),
+      section(`Background commands · ${s.background ? s.background.total : 0}`, bgItems, s.background && s.background.total > s.background.items.length ? `Showing ${s.background.items.length} of ${s.background.total}` : null),
       section('Files changed', files, s.counts.files > 40 ? `Showing 40 of ${s.counts.files}` : null),
       section('Where', kv([
         ['Project', s.project], ['Worktree', s.worktree], ['Branch', s.branch ? s.branch + (s.detached ? ' (detached)' : '') : null], ['Directory', s.cwd],

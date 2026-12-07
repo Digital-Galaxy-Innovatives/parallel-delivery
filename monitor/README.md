@@ -9,7 +9,7 @@ It lives outside every project repository and has **no dependencies** (Node 22+;
 ```powershell
 node src/index.js            # then open http://127.0.0.1:4317
 node src/index.js --once     # print a JSON snapshot and exit
-npm test                     # 42 tests, no network, no real session data
+npm test                     # 49 tests, no network, no real session data
 ```
 
 ## What you see
@@ -22,7 +22,14 @@ timeline.
 Claude **subagents** (the Agent tool, background or not, and workflow agents) get a card of their own, placed right
 after the session that started it and marked *subagent* with "↳ from <parent>". The parent's card says how many of its
 subagents are running, and its detail lists them; a subagent's detail links back to its parent. **Show / Hide
-subagents** in the toolbar hides them all. Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
+subagents** in the toolbar hides them all.
+
+**Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) stay on the card of the
+session or subagent that started them: "N commands running" (and "N failed"), with up to three running ones under the
+current activity, each with its age and the last line it printed. The detail lists all of them with status, exit code
+and duration. A long-running dev server does not keep a card "running": the card's status is unchanged by them.
+
+Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
 
 Statuses: **running**, **waiting** (needs you: a question is open, or an edit/read has been pending
 long enough to look like an approval prompt), **stalled** (a turn is open but the transcript has been
@@ -35,6 +42,7 @@ silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupte
 | Claude Code | `~/.claude/sessions/<pid>.json` (PID, name, busy/idle, start time) and `~/.claude/projects/*/<id>.jsonl`; transcripts with no registry entry (e.g. headless runs) are found by modification time | PID + `procStart` is checked against the live process table, so a reused PID is not mistaken for a live session |
 | Claude subagents | `~/.claude/projects/*/<id>/subagents/agent-*.jsonl` and `…/subagents/workflows/<run>/agent-*.jsonl`, only for a tracked parent session `<id>` and only if the file moved within `--history-hours`. The `agent-*.meta.json` next to each gives its description (the card's name), type, and `finished` | A subagent has no process of its own: the PID shown is its parent's. It is finished once its meta file says so (or it called `SubagentHandback`, whose message is its final message), unless its transcript moved on afterwards because it was resumed; until then it is alive as long as the parent process is. A stopped subagent reads as **ended**, not failed; one whose parent exited mid-work reads as **interrupted** |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Codex records no PID. A running `codex exec` process is matched to its rollout by start time and shown as `~pid` (**best effort**). Desktop/app-server threads have no process of their own, so their liveness is unknown and inferred from log activity |
+| Background commands | In the transcript: the tool result "Command running in background with ID: …" (or "Monitor started (task …)"), then a `<task-notification>` with its status and exit code. A notification is not counted as a prompt. Claude Code delivers a subagent's notifications to its parent's transcript, so each is routed to whichever session or subagent started that task id. While one runs, the last 4 KB of its output file (named in the tool result, under Claude's temp folder) is read on each poll, read-only | Its last line is shown without colour codes and redacted. A command whose notification never reaches the transcript (common inside subagents) is ended by the `[exited with code N]` or `[killed]` line Claude writes at the end of its output file. When a test, lint or build command ends, the last 64 KB of its output give its test result. A running one in a session that has finished or exited reads as **no longer running** |
 | Git | `.git/HEAD`, following a worktree's `.git` file and `commondir` | `git` is never run |
 | Processes | Windows: one long-lived PowerShell helper answering WMI queries (~150 ms CPU per scan, every 15 s, plus a free `kill(pid, 0)` existence probe in between); elsewhere `ps` | Only used for liveness and Codex PID matching. Claude removes its registry file when a session exits, so a vanished entry whose PID is gone reads as dead (or *interrupted* if it died mid-turn) |
 
@@ -109,7 +117,8 @@ API: `GET /api/sessions`, `GET /api/sessions/<key>`, `GET /api/events` (SSE: `sn
 * The log formats are those of the installed Claude Code 2.1.x and Codex 0.15x–0.17x. They are undocumented, so
   unknown record types are ignored rather than fatal; a format change degrades fields, not the whole dashboard.
 * A subagent started more than `--history-hours` ago that is still running but has written nothing since is not shown.
-* Background shell commands (`run_in_background`) are not tracked: they have no transcript of their own.
+* A background command started before the part of a very large transcript that was read is not shown: its notification has no start to attach to.
+* The card's "N commands failed" counts the last hour; the detail lists every failure in the history window.
 * Tested against Windows. The `ps` path for macOS/Linux is implemented but has only been unit-tested (etime parsing).
 * Headless Claude runs (`claude -p`) were not available to observe. They are discovered through their transcript like any other, but get no PID unless the command line names the session id, and their liveness is inferred from log activity.
 * Codex PID matching was verified against real process start times and unit tests, not against a live `codex exec` run during development.

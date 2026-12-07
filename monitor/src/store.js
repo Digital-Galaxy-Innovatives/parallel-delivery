@@ -109,6 +109,8 @@ class Store extends EventEmitter {
     for (const l of r.head) apply(l);
     if (r.head.length) s.resetDynamic();
     for (const l of r.lines) apply(l);
+    // Running background commands write to their own output files, not the transcript: read their last line.
+    if (adapter.refreshBackground && s.background && s.background.size) adapter.refreshBackground(s);
     s.ready = true;
   }
 
