@@ -3,7 +3,7 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { makeProject, fakeGh, fakeAgent, preflightRules, runScript, startHealthServer, minimalPath } = require('./harness');
+const { makeProject, fakeGh, fakeAgent, preflightRules, runScript, startHealthServer, minimalPath, opt } = require('./harness');
 
 // A throwaway project with a fake gh and fake agents, and a monitor install the script can find.
 // opts: deliveryExtra (replaces the default agents lines), rules (preflightRules options), agents ({tool: behaviour}),
@@ -306,7 +306,40 @@ for (const kind of ['sh', 'ps1']) {
       p.untouched();
     });
 
-    scenario('probe_path_with_space', { ...agentsOpts('codex', { codex: 'ok' }), project: { dirName: 'my project' } }, (p) => {
+    // ---- --run-check ----
+    const runCheck = () => [quick(kind), opt(kind, 'run-check')];
+
+    scenario('run_check_passes', (p) => {
+      const r = p.run(...runCheck());
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, /^OK   check: check_command passed in a fresh worktree/m);
+      assert.equal(p.read('check-log'), 'ran\n');
+      p.untouched();
+    });
+
+    scenario('run_check_fails', (p) => {
+      p.write('check-exit', '1');
+      const r = p.run(...runCheck());
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL check: check_command failed in a fresh worktree/m);
+      assert.match(r.stdout, /^\s+fix: .*setup_command/m);
+      p.untouched();
+    });
+
+    scenario('setup_runs_first', { more: 'setup_command: node setup.js' }, (p) => {
+      // setup.js leaves merged.txt in the worktree, so check.js logs "ran on merged" only when setup ran first, there.
+      const out = JSON.stringify(p.outside.replace(/\\/g, '/'));
+      fs.writeFileSync(path.join(p.root, 'setup.js'),
+        `const fs = require('fs'); fs.writeFileSync('merged.txt', 'x'); fs.appendFileSync(${out} + '/setup-log', 'setup\\n');\n`);
+      p.git('add', 'setup.js'); p.git('commit', '-q', '-m', 'setup'); p.git('push', '-q', 'origin', 'dev');
+      const r = p.run(...runCheck());
+      assert.equal(r.code, 0, r.all);
+      assert.equal(p.read('setup-log'), 'setup\n');
+      assert.equal(p.read('check-log'), 'ran on merged\n');
+      p.untouched();
+    });
+
+    scenario('probe_path_with_space',{ ...agentsOpts('codex', { codex: 'ok' }), project: { dirName: 'my project' } }, (p) => {
       const r = p.run();
       assert.equal(r.code, 0, r.all);
       assert.match(r.stdout, line('OK', 'agent codex'));

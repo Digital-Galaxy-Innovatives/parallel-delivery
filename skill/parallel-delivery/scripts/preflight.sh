@@ -205,30 +205,36 @@ read -r -d '' PROMPT <<'EOF'
 In this folder: run `git status --short` and `node --version` (if `node` is missing, run `git --version`). Create a file named `preflight-probe.txt` containing `OK` and commit it with the message `preflight probe`. Run `git ls-remote origin` and `gh auth status`. Run `git push --dry-run origin HEAD:refs/heads/<branch>`. Then reply with exactly `PREFLIGHT-OK` and nothing else; if any step failed, reply `PREFLIGHT-FAILED` and the step's error instead.
 EOF
 
-# A word in any letter case, as a sed pattern (BSD sed has no case-insensitive flag).
+# A word in any letter case, as a sed pattern in REPLY (BSD sed has no case-insensitive flag). Pure bash: starting a
+# program per letter costs seconds on Windows.
 ci() {
-  local s=$1 out="" c i
+  local s=$1 c i k L=abcdefghijklmnopqrstuvwxyz U=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+  REPLY=""
   for ((i = 0; i < ${#s}; i++)); do
-    c=${s:i:1}
-    case "$c" in [a-z]) out="$out[$c$(printf '%s' "$c" | tr a-z A-Z)]" ;; *) out="$out$c" ;; esac
+    c=${s:i:1}; k=${L%%"$c"*}
+    if [ ${#k} -lt 26 ]; then REPLY="$REPLY[$c${U:${#k}:1}]"; else REPLY="$REPLY$c"; fi
   done
-  printf '%s' "$out"
 }
 # The monitor's redaction patterns (monitor/src/util.js REDACTIONS), in portable sed -E.
-B='(^|[^A-Za-z0-9_])'
-SECRET_WORDS="$(ci password)|$(ci passwd)|$(ci pwd)|$(ci secret)|$(ci token)|$(ci api)[_-]?$(ci key)|$(ci apikey)|$(ci access)[_-]?$(ci key)|$(ci private)[_-]?$(ci key)|$(ci client)[_-]?$(ci secret)|$(ci auth)"
 redact() {
+  local B='(^|[^A-Za-z0-9_])' words="" w bearer schemes
+  for w in password passwd pwd secret token api+key apikey access+key private+key client+secret auth; do
+    ci "$w"; words="$words${words:+|}${REPLY//+/[_-]?}"
+  done
+  ci bearer; bearer=$REPLY
+  schemes=""
+  for w in 'postgres(ql)?' mysql 'mongodb(\+srv)?' redis 'amqps?'; do ci "$w"; schemes="$schemes${schemes:+|}$REPLY"; done
   sed -E \
-    -e "s/${B}sk-(ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}/\\1[redacted-key]/g" \
-    -e "s/${B}[spr]k_(live|test)_[A-Za-z0-9]{16,}/\\1[redacted-key]/g" \
-    -e "s/${B}gh[pousr]_[A-Za-z0-9]{20,}/\\1[redacted-token]/g" \
-    -e "s/${B}github_pat_[A-Za-z0-9_]{20,}/\\1[redacted-token]/g" \
-    -e "s/${B}AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\\1[redacted-key]\\2/g" \
-    -e "s/${B}xox[baprs]-[A-Za-z0-9-]{10,}/\\1[redacted-token]/g" \
-    -e "s/${B}eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/\\1[redacted-jwt]/g" \
-    -e "s/($(ci bearer)[[:space:]]+)[A-Za-z0-9._~+\\/=-]{16,}/\\1[redacted]/g" \
-    -e "s#(($(ci postgres)($(ci ql))?|$(ci mysql)|$(ci mongodb)(\\+$(ci srv))?|$(ci redis)|$(ci amqp)[sS]?)://)[^[:space:]:@/]+:[^[:space:]@]+@#\\1[redacted]@#g" \
-    -e "s/(($SECRET_WORDS)[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}]{4,}/\\1[redacted]/g"
+    -e "s/${B}sk-(ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}/\1[redacted-key]/g" \
+    -e "s/${B}[spr]k_(live|test)_[A-Za-z0-9]{16,}/\1[redacted-key]/g" \
+    -e "s/${B}gh[pousr]_[A-Za-z0-9]{20,}/\1[redacted-token]/g" \
+    -e "s/${B}github_pat_[A-Za-z0-9_]{20,}/\1[redacted-token]/g" \
+    -e "s/${B}AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\1[redacted-key]\2/g" \
+    -e "s/${B}xox[baprs]-[A-Za-z0-9-]{10,}/\1[redacted-token]/g" \
+    -e "s/${B}eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/\1[redacted-jwt]/g" \
+    -e "s/(${bearer}[[:space:]]+)[A-Za-z0-9._~+\/=-]{16,}/\1[redacted]/g" \
+    -e "s#((${schemes})://)[^[:space:]:@/]+:[^[:space:]@]+@#\1[redacted]@#g" \
+    -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}]{4,}/\1[redacted]/g"
 }
 # The last 10 lines of a probe's output, redacted, as report lines.
 show_output() {
@@ -371,5 +377,30 @@ for raw in "${items[@]}"; do
     [ -n "$p_out" ] && show_output "$p_out"
   fi
 done
+
+# ---- 9. the check in a fresh worktree (--run-check) ----
+if [ "$runcheck" = 1 ] && [ -n "$check" ]; then
+  setup=$(get setup_command)
+  dir="$repo_parent/$repo_name-preflight-check"; branch="preflight/check"
+  if ! remove_probe "$dir" "$branch"; then
+    say FAIL check "a folder that is not a check worktree is in the way: $dir" "move or remove it, then run pre-flight again"
+  elif ! out=$(git -C "$root" worktree add -q -b "$branch" "$dir" "origin/$working" 2>&1); then
+    say FAIL check "could not create the check worktree" "check that origin/$working exists (git fetch origin)"
+    show_output "$out"
+  else
+    if [ -n "$setup" ] && ! out=$(cd "$dir" && bash -c "$setup" </dev/null 2>&1); then
+      say FAIL check "setup_command failed in a fresh worktree of origin/$working" "correct setup_command in delivery.yml"
+      show_output "$out"
+    elif out=$(cd "$dir" && bash -c "$check" </dev/null 2>&1); then
+      say OK check "check_command passed in a fresh worktree of origin/$working"
+    else
+      fix="fix the check on $working"
+      [ -z "$setup" ] && fix="if the check needs dependencies installed first, set setup_command in delivery.yml (for example npm ci); else $fix"
+      say FAIL check "check_command failed in a fresh worktree of origin/$working" "$fix"
+      show_output "$out"
+    fi
+    remove_probe "$dir" "$branch"
+  fi
+fi
 
 summary

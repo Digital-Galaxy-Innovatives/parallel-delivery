@@ -320,4 +320,42 @@ foreach ($raw in ($agents -split ',')) {
   }
 }
 
+# ---- 9. the check in a fresh worktree (-RunCheck) ----
+# Runs a setting's command in the folder through a fresh pwsh; returns its exit code and output.
+function Invoke-InFolder([string]$Dir, [string]$Command) {
+  Push-Location -LiteralPath $Dir
+  try { $o = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $Command 2>&1; $c = $LASTEXITCODE }
+  finally { Pop-Location }
+  @{ Code = $c; Output = (($o | ForEach-Object { "$_" }) -join "`n") }
+}
+if ($RunCheck -and $check) {
+  $setup = Get-Setting 'setup_command'
+  $dir = Join-Path $repoParent "$repoName-preflight-check"; $branch = 'preflight/check'
+  if (-not (Remove-Probe $dir $branch)) {
+    Write-Line FAIL check "a folder that is not a check worktree is in the way: $dir" 'move or remove it, then run pre-flight again'
+  } else {
+    $out = git -C $root worktree add -q -b $branch $dir "origin/$working" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      Write-Line FAIL check 'could not create the check worktree' "check that origin/$working exists (git fetch origin)"
+      Write-ProbeOutput (($out | ForEach-Object { "$_" }) -join "`n")
+    } else {
+      $s = if ($setup) { Invoke-InFolder $dir $setup } else { @{ Code = 0 } }
+      if ($s.Code -ne 0) {
+        Write-Line FAIL check "setup_command failed in a fresh worktree of origin/$working" 'correct setup_command in delivery.yml'
+        Write-ProbeOutput $s.Output
+      } else {
+        $c = Invoke-InFolder $dir $check
+        if ($c.Code -eq 0) { Write-Line OK check "check_command passed in a fresh worktree of origin/$working" }
+        else {
+          $fix = "fix the check on $working"
+          if (-not $setup) { $fix = "if the check needs dependencies installed first, set setup_command in delivery.yml (for example npm ci); else $fix" }
+          Write-Line FAIL check "check_command failed in a fresh worktree of origin/$working" $fix
+          Write-ProbeOutput $c.Output
+        }
+      }
+      [void](Remove-Probe $dir $branch)
+    }
+  }
+}
+
 Write-Summary
