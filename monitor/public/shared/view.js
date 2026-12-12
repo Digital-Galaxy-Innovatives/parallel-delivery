@@ -1,0 +1,213 @@
+'use strict';
+// Pure view logic for the monitor page. Loads as window.AMView in the browser
+// and through module.exports in Node (unit-tested in test/view.test.js).
+(function () {
+  const NO_PROJECT = '(no git repository)';
+  const FALLBACK = 'No details yet';
+  const URGENCY = { need: 0, fail: 1, stuck: 2, run: 3, idle: 4, done: 5 };
+  const FILTER_STATES = { need: ['need'], run: ['run'], fail: ['fail', 'stuck'], idle: ['idle'], done: ['done'] };
+  const LABELS = { need: 'Needs you', run: 'Working', stuck: 'Stuck', fail: 'Failed', idle: 'Idle', done: 'Done' };
+
+  const str = (v) => (typeof v === 'string' ? v : '');
+
+  function stateOf(s) {
+    const st = s.status;
+    if (st === 'failed' || st === 'interrupted') return 'fail';
+    if (st === 'completed' || st === 'ended') return 'done';
+    if (st === 'waiting') return 'need';
+    if ((s.blockers || []).some((b) => b && b.open && b.severity === 'blocking')) return 'need';
+    if (st === 'running') return 'run';
+    if (st === 'stalled') return 'stuck';
+    return 'idle';
+  }
+
+  function stateLabel(s) {
+    if (s.status === 'interrupted') return 'Stopped';
+    return LABELS[stateOf(s)];
+  }
+
+  // ---- markdown: only [text](https://…) links; everything else is plain text ----
+  const LINK = /\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))*)\)/g;
+  const plain = (t) => t.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+
+  function mdSegments(input) {
+    const src = str(input);
+    const out = [];
+    const push = (text, href) => {
+      if (!text) return;
+      out.push(href ? { text, href } : { text });
+    };
+    let last = 0;
+    let m;
+    LINK.lastIndex = 0;
+    while ((m = LINK.exec(src))) {
+      push(plain(src.slice(last, m.index)));
+      const https = /^https:\/\/[^\s]+$/i.test(m[2]);
+      push(plain(m[1]) || (https ? m[2] : ''), https ? m[2] : undefined);
+      last = m.index + m[0].length;
+    }
+    push(plain(src.slice(last)));
+    return out;
+  }
+
+  const mdToText = (input) => mdSegments(input).map((x) => x.text).join('');
+
+  function shortModel(model, agent) {
+    const m = str(model).toLowerCase();
+    if (agent === 'codex' || /codex/.test(m)) return 'Codex';
+    const hit = /(opus|sonnet|haiku)/.exec(m);
+    if (hit) return hit[1][0].toUpperCase() + hit[1].slice(1);
+    return m ? str(model) : null;
+  }
+
+  function ago(ts, now = Date.now()) {
+    if (!ts) return '';
+    const sec = Math.max(0, Math.floor((now - ts) / 1000));
+    if (sec < 10) return 'just now';
+    if (sec < 60) return `${sec} s ago`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} min ago`;
+    const hr = Math.floor(min / 60);
+    if (hr < 48) return `${hr} h ago`;
+    return `${Math.floor(hr / 24)} d ago`;
+  }
+
+  const title = (s) => (s.name || str(s.task).split('\n')[0] || str(s.id).slice(0, 8)).slice(0, 160);
+
+  // ---- bubble ----
+  function clip(text) {
+    const t = mdToText(text).replace(/\s+/g, ' ').trim();
+    return t.length > 160 ? t.slice(0, 159) + '…' : t;
+  }
+  const firstSentence = (t) => {
+    const flat = mdToText(t).replace(/\s+/g, ' ').trim();
+    const m = /^.*?[.!?](?=\s|$)/.exec(flat);
+    return m ? m[0] : flat;
+  };
+  const stripQuestion = (t) => str(t).replace(/^Waiting for your answer:\s*/, '').replace(/^Asking:\s*/, '');
+
+  function bubbleFor(s) {
+    const make = (heading, text, tone) => {
+      const c = clip(text || '');
+      return { heading, text: c || FALLBACK, tone };
+    };
+    const state = stateOf(s);
+    const reason = str(s.statusReason);
+    if (state === 'need') {
+      const b = (s.blockers || []).find((x) => x && x.open && x.severity === 'blocking');
+      if (b && b.kind === 'question') return make('Asking you', stripQuestion(b.text), 'ask');
+      if (s.status === 'waiting') return make('Waiting for approval', reason, 'ask');
+      return make('Blocked', b && b.text ? b.text : reason, 'ask');
+    }
+    if (state === 'fail') {
+      const t = s.lastTest;
+      if (t && t.status === 'failed') return make('What went wrong', `${t.kind || 'test'}: ${str(t.summary) || 'failed'}`.trim(), 'err');
+      const bg = ((s.background && s.background.items) || []).find((i) => i && i.status === 'failed');
+      if (bg) {
+        const code = bg.exitCode != null ? ` (exit ${bg.exitCode})` : '';
+        return make('What went wrong', `${str(bg.description) || str(bg.command) || 'Background task'} failed${code}`, 'err');
+      }
+      return make('What went wrong', reason || (s.status === 'interrupted' ? 'Stopped before finishing' : ''), 'err');
+    }
+    if (state === 'stuck') return make('Stuck', reason, 'err');
+    if (state === 'run') {
+      const bgRun = ((s.background && s.background.items) || []).find((i) => i && i.status === 'running');
+      const text = (s.plan && s.plan.active)
+        || (bgRun && (bgRun.description || bgRun.command))
+        || (s.activity && s.activity.text)
+        || str(s.task).split('\n')[0];
+      return make('Doing now', text, 'now');
+    }
+    const fm = firstSentence(s.finalMessage);
+    if (fm) return make('Last message', fm, 'quiet');
+    return make('Task', str(s.task).split('\n')[0], 'quiet');
+  }
+
+  // ---- ordering and grouping ----
+  const urgencyOf = (e) => URGENCY[e.state || stateOf(e)];
+  const sessionOf = (e) => e.s || e;
+  const byUrgency = (a, b) =>
+    urgencyOf(a) - urgencyOf(b) || (sessionOf(b).lastActivityAt || 0) - (sessionOf(a).lastActivityAt || 0);
+
+  function foldFamilies(list) {
+    const byKey = new Map(list.map((s) => [s.key, s]));
+    const isHelper = (s) => !!(s.subagent && s.parentKey);
+    // Topmost reachable ancestor of a helper, or null on a cycle.
+    const rootOf = (s) => {
+      const seen = new Set([s.key]);
+      let cur = s;
+      while (isHelper(cur) && byKey.has(cur.parentKey)) {
+        cur = byKey.get(cur.parentKey);
+        if (seen.has(cur.key)) return null;
+        seen.add(cur.key);
+      }
+      return cur;
+    };
+    const entries = new Map();
+    const entryFor = (s, orphan) => {
+      if (!entries.has(s.key)) entries.set(s.key, { s, state: stateOf(s), helpers: [], orphan });
+      return entries.get(s.key);
+    };
+    for (const s of list) {
+      const root = isHelper(s) ? rootOf(s) : s;
+      if (root === s || !root) entryFor(s, !!s.subagent);
+    }
+    for (const s of list) {
+      if (entries.has(s.key)) continue;
+      const root = rootOf(s);
+      entryFor(root, !!root.subagent).helpers.push({ s, state: stateOf(s) });
+    }
+    return [...entries.values()].sort(byUrgency);
+  }
+
+  function helperNote(helpers) {
+    if (!helpers || !helpers.length) return null;
+    const n = {};
+    for (const h of helpers) n[h.state] = (n[h.state] || 0) + 1;
+    const words = [['need', 'needs you', 'need you'], ['fail', 'failed'], ['stuck', 'stuck'], ['run', 'working'], ['idle', 'idle'], ['done', 'finished']];
+    const parts = [];
+    for (const [k, one, many] of words) {
+      if (n[k]) parts.push(`${n[k]} helper${n[k] > 1 ? 's' : ''} ${n[k] > 1 ? many || one : one}`);
+    }
+    return parts.join(', ');
+  }
+
+  function counts(entries) {
+    const c = { need: 0, run: 0, fail: 0, idle: 0, done: 0 };
+    for (const e of entries) c[e.state === 'stuck' ? 'fail' : e.state]++;
+    return c;
+  }
+
+  function groupRooms(entries) {
+    const rooms = new Map();
+    for (const e of entries) {
+      const project = e.s.project || NO_PROJECT;
+      if (!rooms.has(project)) rooms.set(project, { project, active: [], shelf: [], all: [] });
+      const r = rooms.get(project);
+      r.all.push(e);
+      (e.state === 'idle' || e.state === 'done' ? r.shelf : r.active).push(e);
+    }
+    const stat = (r) => ({
+      urgency: Math.min(...r.all.map(urgencyOf)),
+      last: Math.max(...r.all.map((e) => e.s.lastActivityAt || 0)),
+    });
+    return [...rooms.values()]
+      .map((r) => ({ r, k: stat(r) }))
+      .sort((a, b) => a.k.urgency - b.k.urgency || b.k.last - a.k.last)
+      .map(({ r }) => ({ project: r.project, active: r.active, shelf: r.shelf, counts: counts(r.all) }));
+  }
+
+  function roomLine(c) {
+    return [['need', 'needs you'], ['run', 'working'], ['fail', 'failed'], ['idle', 'idle'], ['done', 'finished']]
+      .filter(([k]) => c[k])
+      .map(([k, w]) => `${c[k]} ${w}`)
+      .join(' · ');
+  }
+
+  const api = {
+    stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
+    URGENCY, byUrgency, foldFamilies, helperNote, counts, FILTER_STATES, groupRooms, roomLine,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else globalThis.AMView = api;
+})();

@@ -1,0 +1,108 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago,
+  foldFamilies, helperNote, counts, groupRooms, roomLine,
+} = require('../public/shared/view.js');
+
+let seq = 0;
+const sess = (over) => ({
+  key: 's' + ++seq,
+  id: 'id' + seq + '-0000000000',
+  status: 'running',
+  blockers: [],
+  plan: { total: 0, done: 0, active: null, items: [] },
+  activity: { text: '' },
+  background: { running: 0, items: [] },
+  lastTest: null,
+  counts: {},
+  ...over,
+});
+
+test('state_mapping', () => {
+  assert.equal(stateOf(sess({ status: 'failed', blockers: [{ open: true, severity: 'blocking', kind: 'question' }] })), 'fail');
+  assert.equal(stateOf(sess({ status: 'waiting' })), 'need');
+  assert.equal(stateOf(sess({ status: 'running', blockers: [{ open: true, severity: 'blocking', kind: 'rate-limit' }] })), 'need');
+  assert.equal(stateOf(sess({ status: 'running', blockers: [{ open: true, severity: 'warning', kind: 'error' }] })), 'run');
+  assert.equal(stateOf(sess({ status: 'stalled' })), 'stuck');
+  assert.equal(stateOf(sess({ status: 'ended' })), 'done');
+  assert.equal(stateLabel(sess({ status: 'interrupted' })), 'Stopped');
+});
+test('bubble_need_kinds', () => {
+  assert.deepEqual(bubbleFor(sess({ status: 'running', blockers: [{ open: true, severity: 'blocking', kind: 'question', text: 'Waiting for your answer: Asking: Who can sign in?' }] })), { heading: 'Asking you', text: 'Who can sign in?', tone: 'ask' });
+  assert.equal(bubbleFor(sess({ status: 'waiting', statusReason: 'Edit has been pending 40s — probably waiting for approval' })).heading, 'Waiting for approval');
+  assert.equal(bubbleFor(sess({ status: 'running', blockers: [{ open: true, severity: 'blocking', kind: 'permission', text: 'Bash: Access is denied' }] })).heading, 'Blocked');
+});
+test('bubble_failure_prefers_specific', () => {
+  const base = { status: 'failed', statusReason: 'Last turn ended with an error' };
+  assert.equal(bubbleFor(sess({ ...base, lastTest: { status: 'failed', kind: 'test', summary: '2 of 6 failed' } })).text, 'test: 2 of 6 failed');
+  assert.equal(bubbleFor(sess({ ...base, background: { running: 0, items: [{ status: 'failed', description: 'npm run check', exitCode: 1 }] } })).text, 'npm run check failed (exit 1)');
+  assert.equal(bubbleFor(sess(base)).text, 'Last turn ended with an error');
+  assert.equal(bubbleFor(sess(base)).heading, 'What went wrong');
+});
+test('bubble_doing_now_order', () => {
+  assert.equal(bubbleFor(sess({ plan: { total: 3, done: 1, active: 'Write tests', items: [] }, activity: { text: 'Bash: npm test' } })).text, 'Write tests');
+  assert.equal(bubbleFor(sess({ background: { running: 1, items: [{ status: 'running', description: 'Full check' }] }, activity: { text: 'Bash: npm test' } })).text, 'Full check');
+  assert.equal(bubbleFor(sess({ activity: { text: 'Bash: npm test' }, task: 'Build it' })).text, 'Bash: npm test');
+  assert.equal(bubbleFor(sess({ task: 'Build it\nmore' })).text, 'Build it');
+});
+test('bubble_never_empty', () => {
+  for (const status of ['running', 'waiting', 'stalled', 'idle', 'failed', 'interrupted', 'completed', 'ended']) {
+    const b = bubbleFor(sess({ status, task: null, name: null, model: null, project: null, activity: {}, plan: { total: 0, done: 0, items: [] } }));
+    assert.ok(b.heading && b.text && !/undefined|null/.test(b.text), status);
+  }
+});
+test('bubble_idle_and_long_text', () => {
+  assert.deepEqual(bubbleFor(sess({ status: 'completed', finalMessage: 'All **done**. Next steps follow.' })), { heading: 'Last message', text: 'All done.', tone: 'quiet' });
+  const t = bubbleFor(sess({ activity: { text: 'x'.repeat(300) } })).text;
+  assert.equal(t.length, 160);
+  assert.ok(t.endsWith('…'));
+});
+test('md_only_https_links', () => {
+  assert.deepEqual(mdSegments('see [repo#5](https://github.com/o/r/pull/5) now'), [{ text: 'see ' }, { text: 'repo#5', href: 'https://github.com/o/r/pull/5' }, { text: ' now' }]);
+  assert.deepEqual(mdSegments('[x](javascript:alert(1))'), [{ text: 'x' }]);
+  assert.deepEqual(mdSegments('[x](http://a.b)'), [{ text: 'x' }]);
+  assert.equal(mdToText('**bold** `code` <img onerror=x>'), 'bold code <img onerror=x>');
+});
+test('short_model_and_ago', () => {
+  assert.equal(shortModel('claude-opus-5-5', 'claude'), 'Opus');
+  assert.equal(shortModel('claude-sonnet-5-5', 'claude'), 'Sonnet');
+  assert.equal(shortModel('gpt-5-codex', 'codex'), 'Codex');
+  assert.equal(shortModel(null, 'claude'), null);
+  assert.equal(ago(1000, 3000), 'just now');
+  assert.equal(ago(0 + 1, 3 * 60000 + 1), '3 min ago');
+  assert.equal(ago(1, 2 * 3600000 + 1), '2 h ago');
+  assert.equal(ago(1, 30000 + 1), '30 s ago');
+  assert.equal(ago(1, 72 * 3600000 + 1), '3 d ago');
+});
+test('orphan_helper_stands_alone', () => {
+  const p = sess({ key: 'p', status: 'idle' });
+  const k1 = sess({ key: 'k1', parentKey: 'p', subagent: {}, status: 'failed' });
+  const k2 = sess({ key: 'k2', parentKey: 'gone', subagent: {}, status: 'running' });
+  const fam = foldFamilies([p, k1, k2]);
+  assert.equal(fam.length, 2);
+  assert.equal(fam.find((e) => e.s.key === 'p').helpers.length, 1);
+  assert.equal(fam.find((e) => e.s.key === 'p').state, 'idle'); // a helper does not raise its parent
+  assert.equal(fam.find((e) => e.s.key === 'k2').orphan, true);
+  assert.equal(helperNote(fam.find((e) => e.s.key === 'p').helpers), '1 helper failed');
+});
+test('counts_match_entries', () => {
+  const fam = foldFamilies([sess({ key: 'a', status: 'stalled' }), sess({ key: 'b', status: 'failed' }), sess({ key: 'c', parentKey: 'b', subagent: {}, status: 'running' })]);
+  assert.deepEqual(counts(fam), { need: 0, run: 0, fail: 2, idle: 0, done: 0 });
+});
+test('room_puts_idle_and_done_on_shelf', () => {
+  const list = [sess({ key: 'r', project: 'A' }), ...Array.from({ length: 120 }, (_, i) => sess({ key: 'd' + i, project: 'A', status: 'completed' })), sess({ key: 'w', project: 'B', status: 'waiting' })];
+  const rooms = groupRooms(foldFamilies(list));
+  assert.deepEqual(rooms.map((r) => r.project), ['B', 'A']);
+  assert.equal(rooms[1].active.length, 1);
+  assert.equal(rooms[1].shelf.length, 120);
+  assert.equal(roomLine(rooms[1].counts), '1 working · 120 finished');
+});
+test('family_cycle_and_missing_project', () => {
+  const a = sess({ key: 'a', parentKey: 'b', subagent: {} });
+  const b = sess({ key: 'b', parentKey: 'a', subagent: {} });
+  const fam = foldFamilies([a, b]);
+  assert.equal(fam.length + fam.reduce((n, e) => n + e.helpers.length, 0), 2);
+  assert.equal(groupRooms(foldFamilies([sess({ project: null })]))[0].project, '(no git repository)');
+});
