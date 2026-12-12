@@ -5,38 +5,39 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>Agent Monitor</title>
+  <link rel="stylesheet" href="/shared/tokens.css">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <span class="logo" aria-hidden="true"></span>
       <h1>Agent Monitor</h1>
       <span class="ro" title="This dashboard only reads session logs. It never writes to, signals, or controls a session.">read-only</span>
+    </div>
+    <label class="search"><span class="sr">Search sessions</span><input id="q" type="search" placeholder="Search sessions, branches, tasks…" autocomplete="off" aria-keyshortcuts="/"><kbd class="kbd" aria-hidden="true" title="Press / to search">/</kbd></label>
+    <details class="filters" id="filters">
+      <summary>Filters<span id="filters-n" class="n"></span></summary>
+      <div class="menu">
+        <label>Project
+          <select id="project"><option value="">All projects</option></select>
+        </label>
+        <label>Agent
+          <select id="agent"><option value="">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option></select>
+        </label>
+      </div>
+    </details>
+    <div class="switch" role="group" aria-label="View">
+      <button type="button" id="v-floor" data-view="floor" aria-pressed="true">Floor</button>
+      <button type="button" id="v-cards" data-view="cards" aria-pressed="false">Cards</button>
     </div>
     <div id="conn" class="conn" role="status" aria-live="polite"><span class="dot"></span><span id="conn-text">Connecting…</span></div>
   </header>
 
-  <div id="banner" class="banner" hidden></div>
+  <div id="banner" class="notice" hidden></div>
 
-  <section class="controls" aria-label="Filters">
-    <div class="tabs" id="tabs" role="tablist" aria-label="Session filter"></div>
-    <div class="tools">
-      <label class="search"><span class="sr">Search sessions</span><input id="q" type="search" placeholder="Search name, branch, task, path…" autocomplete="off"></label>
-      <label class="select"><span class="sr">Project</span>
-        <select id="project"><option value="">All projects</option></select>
-      </label>
-      <label class="select"><span class="sr">Agent</span>
-        <select id="agent"><option value="">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option></select>
-      </label>
-      <label class="select"><span class="sr">Subagents</span>
-        <select id="subs"><option value="show">Show subagents</option><option value="hide">Hide subagents</option></select>
-      </label>
-      <label class="select"><span class="sr">Group by</span>
-        <select id="group"><option value="project">Group by project</option><option value="none">No grouping</option></select>
-      </label>
-    </div>
-  </section>
+  <section id="summary" class="summary" aria-label="Sessions by state"></section>
+
+  <section id="needs" class="needs" aria-label="Sessions that need you" hidden></section>
 
   <main id="main" tabindex="-1"></main>
 
@@ -45,6 +46,10 @@
     <div id="drawer-body"></div>
   </aside>
 
+  <script src="/shared/view.js"></script>
+  <script src="/shared/robot.js"></script>
+  <script src="/ui.js"></script>
+  <script src="/panel.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
