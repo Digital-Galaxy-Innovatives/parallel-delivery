@@ -129,10 +129,33 @@
   }
   const pose = (e) => `${e.s.agent}|${e.state}`;
 
+  /**
+   * Puts `desired` in `parent` in that order, moving only the nodes that are out of place. The node
+   * holding focus is never moved (moving a node detaches it, which sends focus to <body>): the
+   * others are arranged around it.
+   */
   function syncChildren(parent, desired) {
     const cur = parent.children;
     if (cur.length === desired.length && desired.every((n, i) => cur[i] === n)) return;
-    parent.replaceChildren(...desired);
+    const want = new Set(desired);
+    for (const c of [...cur]) if (!want.has(c)) c.remove();
+    const active = document.activeElement;
+    const at = desired.findIndex((n) => n.parentNode === parent && n.contains(active));
+    const anchor = at < 0 ? null : desired[at];
+    // Before the anchor (or everything, without one): walk backwards, each node right before the next.
+    let next = anchor;
+    for (let i = (at < 0 ? desired.length : at) - 1; i >= 0; i--) {
+      const n = desired[i];
+      if (n.parentNode !== parent || n.nextSibling !== next) parent.insertBefore(n, next);
+      next = n;
+    }
+    // After the anchor: walk forwards, each node right after the previous one.
+    let prev = anchor;
+    for (let i = at + 1; at >= 0 && i < desired.length; i++) {
+      const n = desired[i];
+      if (n.parentNode !== parent || prev.nextSibling !== n) prev.after(n);
+      prev = n;
+    }
   }
 
   function setFilter(f) {
@@ -160,11 +183,10 @@
 
   // Options are rebuilt only when the set of projects (or counts) changes, so an open dropdown is not disturbed.
   function renderProjects() {
+    // Count what is shown: entries after folding helpers into their parents, under the agent filter.
     const counts = new Map();
-    for (const s of state.sessions.values()) {
-      if (state.agent && s.agent !== state.agent) continue;
-      counts.set(projectOf(s), (counts.get(projectOf(s)) || 0) + 1);
-    }
+    const pool = [...state.sessions.values()].filter((s) => !state.agent || s.agent === state.agent);
+    for (const e of V.foldFamilies(pool)) counts.set(projectOf(e.s), (counts.get(projectOf(e.s)) || 0) + 1);
     if (state.project && !counts.has(state.project) && state.sessions.size) {
       state.project = '';
       savePref('project', '');
