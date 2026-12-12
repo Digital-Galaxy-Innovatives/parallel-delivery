@@ -349,7 +349,10 @@
         const s = e.s;
         const shared = sharedTo(key);
         const kids = e.helpers.slice().sort(V.byUrgency);
-        // Skip the whole desk when nothing it shows has changed. The time label is kept fresh by the ticker.
+        // Before the skip: a helper's small robot can have been on a shelf meanwhile (as an orphan
+        // under a search), which took the node away from this desk. A no-op when nothing moved.
+        syncChildren(helperBots, kids.slice(0, HELPER_ROBOTS).map(mini));
+        // Skip the rest of the desk when nothing it shows has changed. The time label is kept fresh by the ticker.
         const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, state.selected === key, shared.join(' ')].join('\u0000');
         if (next === sig) return;
         sig = next;
@@ -373,7 +376,6 @@
 
         helpers.hidden = !kids.length;
         note.hidden = !kids.length;
-        syncChildren(helperBots, kids.slice(0, HELPER_ROBOTS).map(mini));
         setText(helperN, plural(kids.length, 'helper'));
         setText(note, V.helperNote(kids) || '');
         note.classList.toggle('warn', kids.some((k) => k.state === 'need' || k.state === 'fail' || k.state === 'stuck'));
