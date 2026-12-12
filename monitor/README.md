@@ -66,10 +66,11 @@ with the session that started it and marked as a helper. The parent's card says 
 subagents are running, and its detail lists them; a subagent's detail links back to its parent. On the Floor they
 sit as small helper robots by their parent's desk.
 
-**Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) stay on the card of the
-session or subagent that started them: "N commands running" (and "N failed"), with up to three running ones under the
-current activity, each with its age and the last line it printed. The detail lists all of them with status, exit code
-and duration. A long-running dev server does not keep a card "running": the card's status is unchanged by them.
+**Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) belong to the session or
+subagent that started them. Its desk and card show only a tag: "N commands running" and, when any exited non-zero in
+the last hour, "N commands failed". Open the detail panel for the full list under "Background commands", each with
+its status, exit code, duration, start time and last printed line. A long-running dev server does not keep a desk or card
+"running": the session's status is unchanged by them.
 
 Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
 

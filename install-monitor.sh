@@ -15,7 +15,7 @@ major=$(node --version | sed 's/^v//; s/\..*//')
 [ "$major" -ge 22 ] || { echo "Node $major is too old: the monitor needs Node 22 or later." >&2; exit 1; }
 
 mkdir -p "$dest"
-for part in src public test; do rm -rf "${dest:?}/$part"; cp -R "$src/$part" "$dest/$part"; done
+for part in src public test demo; do rm -rf "${dest:?}/$part"; cp -R "$src/$part" "$dest/$part"; done
 cp "$src/package.json" "$src/README.md" "$dest/"
 cp "$here/VERSION" "$dest/VERSION"
 
