@@ -86,6 +86,12 @@
   };
   const stripQuestion = (t) => str(t).replace(/^Waiting for your answer:\s*/, '').replace(/^Asking:\s*/, '');
 
+  function lastOf(arr, pred) {
+    const a = arr || [];
+    for (let i = a.length - 1; i >= 0; i--) if (pred(a[i])) return a[i];
+    return undefined;
+  }
+
   function bubbleFor(s) {
     const make = (heading, text, tone) => {
       const c = clip(text || '');
@@ -94,12 +100,14 @@
     const state = stateOf(s);
     const reason = str(s.statusReason);
     if (state === 'need') {
-      const b = (s.blockers || []).find((x) => x && x.open && x.severity === 'blocking');
+      const b = lastOf(s.blockers, (x) => x && x.open && x.severity === 'blocking');
       if (b && b.kind === 'question') return make('Asking you', stripQuestion(b.text), 'ask');
       if (s.status === 'waiting') return make('Waiting for approval', reason, 'ask');
       return make('Blocked', b && b.text ? b.text : reason, 'ask');
     }
     if (state === 'fail') {
+      const ob = lastOf(s.blockers, (x) => x && x.open && str(x.text).trim());
+      if (ob) return make('What went wrong', stripQuestion(ob.text), 'err');
       const t = s.lastTest;
       if (t && t.status === 'failed') return make('What went wrong', `${t.kind || 'test'}: ${str(t.summary) || 'failed'}`.trim(), 'err');
       const bg = ((s.background && s.background.items) || []).find((i) => i && i.status === 'failed');

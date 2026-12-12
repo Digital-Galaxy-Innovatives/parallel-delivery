@@ -41,6 +41,15 @@ test('bubble_failure_prefers_specific', () => {
   assert.equal(bubbleFor(sess(base)).text, 'Last turn ended with an error');
   assert.equal(bubbleFor(sess(base)).heading, 'What went wrong');
 });
+test('bubble_failed_uses_latest_open_blocker', () => {
+  const b = bubbleFor(sess({ status: 'failed', statusReason: 'r', lastTest: { status: 'failed', kind: 'test', summary: 'x' }, blockers: [{ open: true, severity: 'warning', kind: 'error', text: 'old' }, { open: true, severity: 'warning', kind: 'error', text: 'Waiting for your answer: newest' }, { open: false, severity: 'warning', kind: 'error', text: 'closed' }] }));
+  assert.equal(b.text, 'newest');
+  assert.equal(b.heading, 'What went wrong');
+});
+test('bubble_need_uses_latest_blocker', () => {
+  const b = bubbleFor(sess({ blockers: [{ open: true, severity: 'blocking', kind: 'permission', text: 'Bash: denied' }, { open: true, severity: 'blocking', kind: 'question', text: 'Asking: Which db?' }] }));
+  assert.deepEqual(b, { heading: 'Asking you', text: 'Which db?', tone: 'ask' });
+});
 test('bubble_doing_now_order', () => {
   assert.equal(bubbleFor(sess({ plan: { total: 3, done: 1, active: 'Write tests', items: [] }, activity: { text: 'Bash: npm test' } })).text, 'Write tests');
   assert.equal(bubbleFor(sess({ background: { running: 1, items: [{ status: 'running', description: 'Full check' }] }, activity: { text: 'Bash: npm test' } })).text, 'Full check');
