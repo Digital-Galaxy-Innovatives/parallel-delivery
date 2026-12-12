@@ -32,6 +32,7 @@
   const oneOf = (v, allowed) => (allowed.includes(v) ? v : '');
 
   const VIEWS = ['floor', 'cards'];
+  const GROUPS = ['project', 'none']; // how the Cards view groups its cards
   const FILTERS = Object.keys(V.FILTER_STATES); // need, run, fail, idle, done
   const state = {
     sessions: new Map(),
@@ -41,8 +42,9 @@
     agent: oneOf(loadPref('agent'), Object.keys(AGENT_NAME)),
     project: loadPref('project'),
     view: oneOf(loadPref('view'), VIEWS) || 'floor',
+    group: oneOf(loadPref('group'), GROUPS) || 'project',
     filter: oneOf(loadPref('filter'), FILTERS),
-    expanded: new Set(), // projects whose shelf is shown as desks
+    expanded: new Set(), // projects whose shelf is shown as desks; '*' for the Cards end row
     children: new Map(), // parentKey -> [subagent summaries], rebuilt on every render
     selected: null,
     detail: null,
@@ -112,10 +114,14 @@
   // updated, and a container is touched only when its child order changed. Sessions update every
   // second or so (a pending approval's reason counts up each second); rebuilding the nodes would
   // drop clicks and focus mid-interaction.
-  const cardCache = new Map(); // key -> row: the view's desks
-  const needCache = new Map(); // key -> row: the needs-you banner's rows
+  // Each view has its own caches (a desk and a card are laid out differently). Only one view is shown at
+  // a time, and the other view's nodes are dropped when the view switches (dropView).
+  const deskCache = new Map(); // key -> row: the Floor's desks
   const roomCache = new Map(); // project -> row: the Floor's rooms
-  const miniCache = new Map(); // key -> row: small robots (helpers on a desk, robots on a shelf)
+  const cardCache = new Map(); // key -> row: the Cards view's cards
+  const groupCache = new Map(); // project -> row: the Cards view's project groups
+  const needCache = new Map(); // key -> row: the needs-you banner's rows
+  // Small robots are not cached here: each row of them (a desk's helpers, a shelf) owns its nodes (miniRow).
 
   function rowFor(cache, key, create) {
     let row = cache.get(key);
@@ -150,8 +156,8 @@
   /**
    * Focus is inside `leaving`, which is about to be removed from `parent` (a session that finished
    * and went to the shelf, or left the summary filter). Removing it would send focus to <body>, so
-   * move it first: the next or previous sibling that stays, else the room's shelf button, else the
-   * room's heading, else <main>.
+   * move it first: the next or previous sibling that stays, else the shelf button of the room (or of
+   * the Cards end row), else the room's or group's heading, else <main>.
    */
   function rehomeFocus(parent, leaving, want) {
     const sibs = [...parent.children];
@@ -159,8 +165,9 @@
     const stays = (n) => want.has(n) && n.parentNode === parent;
     const after = sibs.slice(i + 1).filter(stays).map(focusIn);
     const before = sibs.slice(0, i).filter(stays).reverse().map(focusIn);
-    const room = parent.closest('.room');
-    focusFirst([...after, ...before, room && room.querySelector('.shelf-btn'), room && room.querySelector('h2'), $('#main')]);
+    const box = parent.closest('.room, .cgroup, .cards-view');
+    const view = parent.closest('.cards-view');
+    focusFirst([...after, ...before, box && box.querySelector('.shelf-btn'), box && box.querySelector('h2'), view && view.querySelector('.cards-end .shelf-btn'), $('#main')]);
   }
 
   /**
@@ -202,9 +209,19 @@
     render();
   }
 
+  /** Switches Floor/Cards. The filters, the search and an open panel stay as they are. */
   function setView(v) {
-    state.view = oneOf(v, VIEWS) || 'floor';
-    savePref('view', state.view === 'floor' ? '' : state.view);
+    const next = oneOf(v, VIEWS) || 'floor';
+    if (next === state.view) return;
+    state.view = next;
+    savePref('view', next === 'floor' ? '' : next);
+    render();
+    dropView(next === 'floor' ? 'cards' : 'floor'); // after the render, so it is no longer on the page
+  }
+
+  function setGroup(g) {
+    state.group = oneOf(g, GROUPS) || 'project';
+    savePref('group', state.group === 'project' ? '' : state.group);
     render();
   }
 
@@ -330,11 +347,23 @@
   const SHELF_ROBOTS = 12;
   const HELPER_ROBOTS = 8;
 
-  /** A small robot that keeps its node while its pose holds (helpers on a desk, robots on a shelf). */
-  function mini(e) {
-    const row = rowFor(miniCache, e.s.key, () => ({ node: h('span', { class: 'mini' }) }));
-    fill(row.node, pose(e), () => UI.robot(e, 'xs'));
-    return row.node;
+  /**
+   * A row of small robots in `el` (a desk's helpers, a shelf, the Cards end row). Returns the function
+   * that puts a list of entries in it. Each row owns its nodes, so a node is never wanted in two rows
+   * at once (a helper can be both on its parent's desk and, as an orphan under a search, on a shelf).
+   * A robot keeps its node while its pose holds.
+   */
+  function miniRow(el) {
+    const cache = new Map(); // key -> node
+    return (list) => {
+      const keys = new Set(list.map((e) => e.s.key));
+      for (const k of [...cache.keys()]) if (!keys.has(k)) cache.delete(k);
+      syncChildren(el, list.map((e) => {
+        const node = rowFor(cache, e.s.key, () => h('span', { class: 'mini' }));
+        fill(node, pose(e), () => UI.robot(e, 'xs'));
+        return node;
+      }));
+    };
   }
 
   /** "2 commands running", "1 command failed": today's wording for background commands. */
@@ -347,34 +376,54 @@
     ].filter(Boolean);
   }
 
-  function desk(key) {
-    const id = `desk-${++uid}`;
+  /**
+   * What differs between a Floor desk and a card; everything else is the same tile.
+   * - desk: robot `md`; title, then the state word; the footer has branch · model and the time.
+   * - card: robot `lg`; the state word, the title, then project · branch · model; "N helpers · note" on
+   *   one line; the footer has the time and an action ("Open" for need, "See error" for fail).
+   */
+  const TILES = {
+    desk: { cls: 'desk', bot: 'md', card: false },
+    card: { cls: 'desk card', bot: 'lg', card: true },
+  };
+  const ACTIONS = { need: { text: 'Open', cls: 'btn sm' }, fail: { text: 'See error', cls: 'btn sm ghost' } };
+
+  /** One session as a desk or a card, created once per key and then updated in place. */
+  function tile(key, kind) {
+    const L = TILES[kind];
+    const id = `${kind}-${++uid}`;
     const bot = h('span', { class: 'slot' });
-    const title = h('b', { class: 'desk-title' });
+    const title = h('b', { class: kind + '-title' });
     const word = h('span', { class: 'slot' });
     const head = h('small');
     const sayText = h('span', { class: 'say-text' });
     const say = h('div', { class: 'say', id: id + '-say' }, head, sayText);
     const prog = h('div', { class: 'slot' });
     const helperBots = h('span', { class: 'helper-bots', 'aria-hidden': 'true' });
+    const helperRow = miniRow(helperBots);
     const helperN = h('span', { class: 'helper-n' });
-    const helpers = h('div', { class: 'helpers' }, helperBots, helperN);
-    const note = h('div', { class: 'helper-note' });
+    const note = h(L.card ? 'span' : 'div', { class: 'helper-note' });
+    const helpers = h('div', { class: 'helpers' }, helperBots, helperN, L.card ? note : null);
     const tags = h('div', { class: 'tags' });
     const where = h('span', { class: 'where' });
     const time = timeEl(null);
+    // The whole tile is the button that opens the panel, so the action is a visual label, not a second
+    // (nested) button; screen readers get the tile's own label.
+    const action = h('span', { 'aria-hidden': 'true', hidden: true });
     const open = () => globalThis.AMPanel.open(key);
     const node = h('article', {
-      class: 'desk', tabindex: '0', role: 'button', 'data-key': key, 'aria-describedby': id + '-say',
+      class: L.cls, tabindex: '0', role: 'button', 'data-key': key, 'aria-describedby': id + '-say',
       onclick: open,
       onkeydown: (ev) => {
         if (ev.target !== node || ev.altKey || ev.ctrlKey || ev.metaKey) return;
         if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
       },
     },
-    h('div', { class: 'desk-top' }, bot, h('div', { class: 'who' }, title, word)),
-    say, prog, helpers, note, tags,
-    h('div', { class: 'foot' }, where, time));
+    L.card
+      ? h('div', { class: 'card-top' }, bot, h('div', { class: 'who' }, word, title, where))
+      : h('div', { class: 'desk-top' }, bot, h('div', { class: 'who' }, title, word)),
+    say, prog, helpers, L.card ? null : note, tags,
+    L.card ? h('div', { class: 'foot' }, time, action) : h('div', { class: 'foot' }, where, time));
     let sig = '';
     return {
       node,
@@ -382,19 +431,17 @@
         const s = e.s;
         const shared = sharedTo(key);
         const kids = e.helpers.slice().sort(V.byUrgency);
-        // Before the skip: a helper's small robot can have been on a shelf meanwhile (as an orphan
-        // under a search), which took the node away from this desk. A no-op when nothing moved.
-        syncChildren(helperBots, kids.slice(0, HELPER_ROBOTS).map(mini));
-        // Skip the rest of the desk when nothing it shows has changed. The time label is kept fresh by the ticker.
+        // Skip the tile when nothing it shows has changed. The time label is kept fresh by the ticker.
+        // (The helper robots are this tile's own nodes, so nothing else can have moved them meanwhile.)
         const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, state.selected === key, shared.join(' ')].join('\u0000');
         if (next === sig) return;
         sig = next;
 
         const t = V.title(s) || 'Untitled session';
         const label = V.stateLabel(s);
-        node.className = `desk st-${e.state}${state.selected === key ? ' sel' : ''}`;
+        node.className = `${L.cls} st-${e.state}${state.selected === key ? ' sel' : ''}`;
         setAttr(node, 'aria-label', `${AGENT_NAME[s.agent] || 'Agent'} session ${t}, ${label}`);
-        fill(bot, pose(e), () => UI.robot(e, 'md'));
+        fill(bot, pose(e), () => UI.robot(e, L.bot));
         setText(title, t);
         fill(word, `${e.state}|${label}`, () => UI.stateWord(e));
 
@@ -407,10 +454,12 @@
         const p = s.plan || {};
         fill(prog, `${Number(p.done) || 0}/${Number(p.total) || 0}`, () => UI.progress(e));
 
+        helperRow(kids.slice(0, HELPER_ROBOTS));
         helpers.hidden = !kids.length;
         note.hidden = !kids.length;
         setText(helperN, plural(kids.length, 'helper'));
-        setText(note, V.helperNote(kids) || '');
+        const kidNote = V.helperNote(kids) || '';
+        setText(note, L.card && kidNote ? `· ${kidNote}` : kidNote);
         note.classList.toggle('warn', kids.some((k) => k.state === 'need' || k.state === 'fail' || k.state === 'stuck'));
 
         const tagList = [
@@ -425,23 +474,58 @@
           return f;
         });
 
-        setText(where, [s.branch, V.shortModel(s.model, s.agent)].filter(Boolean).join(' · '));
+        setText(where, [L.card ? s.project : null, s.branch, V.shortModel(s.model, s.agent)].filter(Boolean).join(' · '));
         const ts = String(s.lastActivityAt || '');
         if (time.dataset.ts !== ts) { time.dataset.ts = ts; time.textContent = agoText(s.lastActivityAt); }
+
+        const act = L.card && ACTIONS[e.state];
+        action.hidden = !act;
+        if (act) {
+          setText(action, act.text);
+          if (action.className !== act.cls) action.className = act.cls;
+        }
       },
     };
   }
 
   const deskNode = (e) => {
-    const row = rowFor(cardCache, e.s.key, () => desk(e.s.key));
+    const row = rowFor(deskCache, e.s.key, () => tile(e.s.key, 'desk'));
     row.update(e);
     return row.node;
   };
 
-  function toggleShelf(project) {
-    if (state.expanded.has(project)) state.expanded.delete(project);
-    else state.expanded.add(project);
+  /** Shows or hides a room's shelf (key: the project) or the Cards end row (key '*') as desks or cards. */
+  function toggleExpanded(key) {
+    if (state.expanded.has(key)) state.expanded.delete(key);
+    else state.expanded.add(key);
     render();
+  }
+
+  /**
+   * The "3 idle · 41 finished · show" row: small robots, the counts and a show/hide button. A room's
+   * shelf (key: the project) and the Cards end row (key '*') share it, and state.expanded.
+   */
+  function shelfRow(key, cls, where) {
+    const bots = h('span', { class: 'shelf-bots', 'aria-hidden': 'true' });
+    const botRow = miniRow(bots);
+    const text = h('span', { class: 'shelf-text' });
+    const btn = h('button', { type: 'button', class: 'shelf-btn', 'aria-expanded': 'false', onclick: () => toggleExpanded(key) });
+    const node = h('div', { class: cls }, bots, text, btn);
+    return {
+      node,
+      /** `list`: the idle and finished entries it stands for (none hides it). */
+      update(list) {
+        node.hidden = !list.length;
+        const open = state.expanded.has(key);
+        botRow(open || !list.length ? [] : list.slice(0, SHELF_ROBOTS));
+        if (!list.length) return;
+        const c = V.counts(list);
+        setText(text, [c.idle ? `${c.idle} idle` : null, c.done ? `${c.done} finished` : null].filter(Boolean).join(' · ') + ' ·');
+        setText(btn, open ? 'hide' : 'show');
+        setAttr(btn, 'aria-expanded', String(open));
+        setAttr(btn, 'aria-label', `${open ? 'Hide' : 'Show'} the idle and finished sessions${where}`);
+      },
+    };
   }
 
   function room(project) {
@@ -449,11 +533,8 @@
     const name = h('h2', { id, tabindex: '-1', text: project }); // focusable from script only (rehomeFocus)
     const line = h('span', { class: 'room-line' });
     const desks = h('div', { class: 'desks' });
-    const bots = h('span', { class: 'shelf-bots', 'aria-hidden': 'true' });
-    const text = h('span', { class: 'shelf-text' });
-    const btn = h('button', { type: 'button', class: 'shelf-btn', 'aria-expanded': 'false', onclick: () => toggleShelf(project) });
-    const shelf = h('div', { class: 'shelf' }, bots, text, btn);
-    const node = h('section', { class: 'room', 'aria-labelledby': id }, h('div', { class: 'room-h' }, name, line), desks, shelf);
+    const shelf = shelfRow(project, 'shelf', ` in ${project}`);
+    const node = h('section', { class: 'room', 'aria-labelledby': id }, h('div', { class: 'room-h' }, name, line), desks, shelf.node);
     return {
       node,
       /** `direct`: a summary filter of idle or done is on, so those sessions are desks and there is no shelf. */
@@ -463,15 +544,7 @@
         const list = direct || open ? r.active.concat(r.shelf) : r.active;
         // The shelf first: a focused desk that leaves for the shelf hands its focus to the shelf
         // button when no desk is left, so the button must already be shown.
-        shelf.hidden = direct || !r.shelf.length;
-        if (!shelf.hidden) {
-          syncChildren(bots, open ? [] : r.shelf.slice(0, SHELF_ROBOTS).map(mini));
-          const parts = [r.counts.idle ? `${r.counts.idle} idle` : null, r.counts.done ? `${r.counts.done} finished` : null].filter(Boolean);
-          setText(text, parts.join(' · ') + ' ·');
-          setText(btn, open ? 'hide' : 'show');
-          setAttr(btn, 'aria-expanded', String(open));
-          setAttr(btn, 'aria-label', `${open ? 'Hide' : 'Show'} the idle and finished sessions in ${project}`);
-        }
+        shelf.update(direct ? [] : r.shelf);
         syncChildren(desks, list.map(deskNode));
         desks.hidden = !list.length; // after the sync, so focus has left a desk before its list is hidden
       },
@@ -492,6 +565,78 @@
     return floorEl;
   }
 
+  // ---- the view: Cards (a uniform grid of cards, optionally grouped by project) ----
+  const cardsEl = h('div', { class: 'cards-view' });
+  const flatGrid = h('div', { class: 'cards' }); // the grid when cards are not grouped
+  const endRow = shelfRow('*', 'shelf cards-end', '');
+
+  const cardNode = (e) => {
+    const row = rowFor(cardCache, e.s.key, () => tile(e.s.key, 'card'));
+    row.update(e);
+    return row.node;
+  };
+
+  function cardGroup(project) {
+    const id = `group-${++uid}`;
+    const name = h('h2', { id, tabindex: '-1', text: project }); // focusable from script only (rehomeFocus)
+    const line = h('span', { class: 'room-line' });
+    const grid = h('div', { class: 'cards' });
+    const node = h('section', { class: 'cgroup', 'aria-labelledby': id }, h('div', { class: 'room-h' }, name, line), grid);
+    return {
+      node,
+      update(r) {
+        setText(line, V.roomLine(r.counts));
+        syncChildren(grid, r.active.concat(r.shelf).map(cardNode)); // groupRooms keeps the urgency order within each
+      },
+    };
+  }
+
+  /**
+   * The Cards view. With no summary filter, idle and finished sessions are left out and an end row
+   * stands for them ("3 idle · 41 finished · show"), like a room's shelf; "show" adds them as cards.
+   * With a summary filter, its sessions are all cards. Groups count only the cards they show.
+   */
+  function renderCards(entries) {
+    const quiet = (e) => e.state === 'idle' || e.state === 'done';
+    const rest = state.filter ? [] : entries.filter(quiet);
+    const list = state.filter || state.expanded.has('*') ? entries : entries.filter((e) => !quiet(e));
+    // The end row first, for the same reason as a room's shelf (focus can go to its button). It stays
+    // in place, hidden when not needed, so it can take focus during the sync below.
+    endRow.update(rest);
+    let blocks;
+    if (state.group === 'project') {
+      const groups = V.groupRooms(list);
+      const names = new Set(groups.map((r) => r.project));
+      for (const k of [...groupCache.keys()]) if (!names.has(k)) groupCache.delete(k);
+      blocks = groups.map((r) => {
+        const row = rowFor(groupCache, r.project, () => cardGroup(r.project));
+        row.update(r);
+        return row.node;
+      });
+    } else {
+      groupCache.clear();
+      syncChildren(flatGrid, list.map(cardNode));
+      flatGrid.hidden = !list.length;
+      blocks = [flatGrid];
+    }
+    syncChildren(cardsEl, [...blocks, endRow.node]);
+    return cardsEl;
+  }
+
+  /** Drops the nodes of the view that is not shown; they are built again when it is. */
+  function dropView(v) {
+    if (v === 'floor') {
+      deskCache.clear();
+      roomCache.clear();
+      floorEl.replaceChildren();
+    } else {
+      cardCache.clear();
+      groupCache.clear();
+      flatGrid.replaceChildren();
+      cardsEl.replaceChildren();
+    }
+  }
+
   function emptyState() {
     const any = state.sessions.size > 0;
     const head = any ? 'No sessions match' : state.connected ? 'No sessions found yet' : 'Waiting for the monitor…';
@@ -509,15 +654,15 @@
   function renderView(shown) {
     const main = $('#main');
     main.dataset.view = state.view;
-    for (const cache of [cardCache, miniCache]) for (const k of [...cache.keys()]) if (!state.sessions.has(k)) cache.delete(k);
+    for (const cache of [deskCache, cardCache]) for (const k of [...cache.keys()]) if (!state.sessions.has(k)) cache.delete(k);
     const kids = [];
     if (state.filter) {
       const label = SUMMARY.find((x) => x.k === state.filter).label;
       setText(noteText, `Showing only: ${label} (${shown.length})`);
       kids.push(noteEl);
     }
-    // Until the Cards view lands, both views show the Floor.
-    kids.push(shown.length ? renderFloor(shown) : emptyState());
+    const view = state.view === 'cards' ? renderCards : renderFloor;
+    kids.push(shown.length ? view(shown) : emptyState());
     syncChildren(main, kids);
   }
 
@@ -714,6 +859,8 @@
   $('#project').addEventListener('change', (e) => { state.project = e.target.value; savePref('project', state.project); schedule(); });
   $('#agent').value = state.agent;
   $('#agent').addEventListener('change', (e) => { state.agent = oneOf(e.target.value, Object.keys(AGENT_NAME)); savePref('agent', state.agent); schedule(); });
+  $('#group').value = state.group;
+  $('#group').addEventListener('change', (e) => setGroup(e.target.value));
   for (const b of document.querySelectorAll('.switch [data-view]')) b.addEventListener('click', () => setView(b.dataset.view));
   // The Filters menu closes on a click outside it.
   document.addEventListener('click', (e) => {
