@@ -79,8 +79,10 @@ node $HOME\.agent-monitor\src\index.js     # then open http://127.0.0.1:4317
 node ~/.agent-monitor/src/index.js           # then open http://127.0.0.1:4317
 ```
 
-It watches every Claude Code and Codex session on the machine, for every project: status (running, waiting,
-stalled, failed, completed), branch, plan progress, last test result and blockers. It only reads, listens on
+![The monitor's Floor view: a room per project, a robot per session](docs/images/monitor-floor.png)
+
+It watches every Claude Code and Codex session on the machine, for every project: status (working, needs you,
+stuck, failed, done), branch, plan progress, last test result and blockers. It only reads, listens on
 127.0.0.1 only, and needs Node 22 or later and nothing else. It is developed on Windows; macOS and Linux are covered by
 the tests but less used. The skill's coordinator uses its `--once` snapshot to
 see which sessions need attention (`skill/parallel-delivery/references/monitoring.md`). Its own README is

@@ -14,15 +14,57 @@ npm test                     # no network, no real session data
 
 ## What you see
 
-Per session: agent, status, name/task, project → worktree → **branch**, **PID**, current activity,
-plan progress (the agent's own todo/plan list), last test/lint/build result, open blockers, token/context
-use, last activity. Click a card for the full plan, milestones, tests, blockers, changed files and a
-timeline.
+![The Floor view: a room per project, a desk and a robot per session, a needs-you banner above](../docs/images/monitor-floor.png)
 
-Claude **subagents** (the Agent tool, background or not, and workflow agents) get a card of their own, placed right
-after the session that started it and marked *subagent* with "↳ from <parent>". The parent's card says how many of its
-subagents are running, and its detail lists them; a subagent's detail links back to its parent. **Show / Hide
-subagents** in the toolbar hides them all.
+**Floor** (the default) gives each project a room. Every session sits at a desk with a robot, a one-line speech
+bubble ("Asking you", "Doing now", "What went wrong") and, when it has a plan, a progress bar. Idle and finished
+sessions go on a shelf at the bottom of the room as small robots; click **show** to see them as desks. **Cards** is the
+same sessions as a grouped list of cards (switch in the top right, or press `f` or `c`). Both have a summary row
+(Needs you, Working, Failed, Idle, Finished: click one to filter), and a banner at the top that lists the sessions
+waiting for you, each with an **Open session** button.
+
+![Cards view](../docs/images/monitor-cards.png)
+
+Orange robots are Claude Code, teal robots are Codex; small robots are helpers (subagents). The robot's pose says
+what the session is doing, and the state is always written in words next to it too:
+
+| Word | Pose |
+|---|---|
+| **Needs you** | waves one arm; a question is open or an edit/read looks like it is waiting for approval |
+| **Working** | blinks and types with both arms |
+| **Stuck** | still, eyes half-closed, orange body: a turn is open but the transcript has been silent for `--stall-minutes` |
+| **Failed** | red body, crossed-out eyes (also shown as **Stopped** when the process died mid-turn) |
+| **Idle** | faded, waiting for the next prompt |
+| **Done** | smiling; the session finished or ended |
+
+Motion stops when your system asks for reduced motion.
+
+Click a desk or card (or focus it and press `Enter`) to open the detail panel with the full story:
+
+![The detail panel on a failed session](../docs/images/monitor-panel.png)
+
+Per session the panel shows what went wrong or what it is doing, the task, blockers, tests and checks, milestones,
+the plan, changed files, and where it runs (project, worktree, branch, directory, PID), plus its subagents and
+background commands.
+
+**Keyboard**
+
+| Key | Does |
+|---|---|
+| `/` | search sessions, branches and tasks |
+| `j` / `k` (or the arrow keys on a desk or card) | move to the next / previous desk or card |
+| `Enter` | open the focused session's panel |
+| `Esc` | close the panel or the Filters menu, or clear the search |
+| `f` / `c` | Floor view / Cards view |
+
+**Try it without real sessions:** `npm run demo` (in `monitor/`) starts the monitor on made-up sessions of two
+invented projects, `acme-shop` and `atlas-api`, on http://127.0.0.1:4318, and reads nothing of yours. See
+`demo/README.md`.
+
+Claude **subagents** (the Agent tool, background or not, and workflow agents) get an entry of their own, shown
+with the session that started it and marked as a helper. The parent's card says how many of its
+subagents are running, and its detail lists them; a subagent's detail links back to its parent. On the Floor they
+sit as small helper robots by their parent's desk.
 
 **Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) stay on the card of the
 session or subagent that started them: "N commands running" (and "N failed"), with up to three running ones under the
@@ -143,7 +185,8 @@ src/server.js         HTTP, SSE, static files, security headers
 src/adapters/         claude.js, codex.js — log records → common session state
 src/session.js        session state, tool lifecycle, blockers/tests/milestones, status derivation
 src/{tail,git,procs,plan,testparse,util,config}.js
-public/               index.html, app.js, style.css (no build step)
+public/               index.html, app.js, ui.js, panel.js, style.css, shared/ (view logic, robot, tokens); no build step
+demo/                 made-up sessions for `npm run demo`
 test/                 node:test suites over synthetic fixtures
 ```
 
