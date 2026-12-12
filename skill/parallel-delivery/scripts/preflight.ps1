@@ -215,18 +215,30 @@ $quickS = [Math]::Min(30, $timeoutS)
 $repoParent = Split-Path $root -Parent; $repoName = Split-Path $root -Leaf
 $Prompt = 'In this folder: run `git status --short` and `node --version` (if `node` is missing, run `git --version`). Create a file named `preflight-probe.txt` containing `OK` and commit it with the message `preflight probe`. Run `git ls-remote origin` and `gh auth status`. Run `git push --dry-run origin HEAD:refs/heads/<branch>`. Then reply with exactly `PREFLIGHT-OK` and nothing else; if any step failed, reply `PREFLIGHT-FAILED` and the step''s error instead.'
 
-# The monitor's redaction patterns (monitor/src/util.js REDACTIONS).
+# The monitor's redaction rules (monitor/src/util.js SECRET_RULES).
+$SecretName = 'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth'
 $Redactions = @(
-  @('\bsk-(?:ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}', '[redacted-key]'),
+  @('(?m)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)', '[redacted-private-key]'),
+  @('\bsk-(?:ant|proj|svcacct|admin|or-v1)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}', '[redacted-key]'),
+  @('\bsk-(?:live-|test-)?[A-Za-z0-9_]{20,}', '[redacted-key]'),
   @('\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}', '[redacted-key]'),
   @('\bgh[pousr]_[A-Za-z0-9]{20,}', '[redacted-token]'),
   @('\bgithub_pat_[A-Za-z0-9_]{20,}', '[redacted-token]'),
-  @('\bAKIA[0-9A-Z]{16}\b', '[redacted-key]'),
-  @('\bxox[baprs]-[A-Za-z0-9-]{10,}', '[redacted-token]'),
+  @('\bglpat-[A-Za-z0-9_-]{20,}', '[redacted-token]'),
+  @('\bnpm_[A-Za-z0-9]{36}\b', '[redacted-token]'),
+  @('\bhf_[A-Za-z0-9]{30,}', '[redacted-token]'),
+  @('\bAIza[0-9A-Za-z_-]{35}', '[redacted-key]'),
+  @('\b(?:AKIA|ASIA)[0-9A-Z]{16}\b', '[redacted-key]'),
+  @('\bxox[abeprs]-[A-Za-z0-9-]{10,}', '[redacted-token]'),
+  @('\bhttps://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+', '[redacted-webhook]'),
   @('\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[redacted-jwt]'),
-  @('(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{16,}', '$1[redacted]'),
-  @('(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://)[^\s:@/]+:[^\s@]+@', '$1[redacted]@'),
-  @('(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth)[A-Za-z0-9_]*["'']?\s*[:=]\s*["'']?)[^\s"'',;)}\]]{4,}', '$1[redacted]')
+  @('(?i)(\bAuthorization["'']?\s*[:=]\s*["'']?(?:(?:Basic|Bearer|Token|Digest|Negotiate)\s+)?)(?!\[redacted)[^\s"'',;]+', '$1[redacted]'),
+  @('(?i)(\bBearer\s+)(?!\[redacted)[A-Za-z0-9._~+/=-]{16,}', '$1[redacted]'),
+  @('(?i)\b([a-z][a-z0-9+.-]*://)[^\s:@/]+:[^\s@/]+@', '$1[redacted]@'),
+  @('(\s(?:-u|--user)[\s=]*["'']?)(?!\[redacted)[^\s"'':]+:[^\s"'']+', '$1[redacted]'),
+  @('(\bmysql(?:dump|admin)?\b[^\n|;&]*?\s-p)(?!\[redacted)[^\s-]\S*', '$1[redacted]'),
+  @("(?i)(\s--?(?:with-)?(?:$SecretName)[A-Za-z0-9_-]*(?:\s+|=)[""']?)(?!\[redacted)[^\s""']+", '$1[redacted]'),
+  @("(?i)((?:$SecretName)[A-Za-z0-9_]*[""']?\s*[:=]\s*[""']?)(?!\[redacted)[^\s""',;)}\]]{4,}", '$1[redacted]')
 )
 function Get-Redacted([string]$Text) { foreach ($r in $Redactions) { $Text = [regex]::Replace($Text, $r[0], $r[1]) }; $Text }
 # The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.

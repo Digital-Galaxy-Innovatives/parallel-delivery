@@ -10,10 +10,10 @@ const SECRET_NAME =
   'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth';
 const SECRET_RULES = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted-private-key]'],
-  // a prefixed key's body may contain hyphens (sk-ant-api03-…, sk-proj-…)
-  [/\bsk-(?:ant-|proj-|live-|test-|svcacct-|admin-|or-v1-)[A-Za-z0-9_-]{20,}/g, '[redacted-key]'],
-  // a bare sk- key has no hyphen in its body, so branch names like feature/sk-24-matching-library survive
-  [/\bsk-[A-Za-z0-9_]{20,}/g, '[redacted-key]'],
+  // these keys' bodies contain hyphens (sk-ant-api03-…, sk-proj-…): with a digit, so most branch names survive
+  [/\bsk-(?:ant|proj|svcacct|admin|or-v1)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}/g, '[redacted-key]'],
+  // other sk- keys have no hyphen in their body, so branch names like feature/sk-24-matching-library survive
+  [/\bsk-(?:live-|test-)?[A-Za-z0-9_]{20,}/g, '[redacted-key]'],
   [/\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}/g, '[redacted-key]'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, '[redacted-token]'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[redacted-token]'],

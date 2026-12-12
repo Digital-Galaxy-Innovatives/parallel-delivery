@@ -106,7 +106,7 @@ be given `SKILL.md` and the page it names as instructions.
 Three suites, each `npm test` (Node 22 or later); CI runs them on Linux, macOS and Windows:
 
 - `tests/scripts/`: both versions of `preflight` and `wait-and-merge`, against a throwaway git project with a fake
-  `gh` and fake agent tools (needs bash and PowerShell 7; takes about ten minutes);
+  `gh` and fake agent tools (needs bash and PowerShell 7; takes about fifteen minutes on Windows, less elsewhere);
 - `monitor/`: the agent monitor;
 - `hub/`: the team hub.
 

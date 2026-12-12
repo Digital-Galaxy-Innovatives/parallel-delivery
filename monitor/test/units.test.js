@@ -102,7 +102,7 @@ test('redact: real key formats and the usual ways a secret is passed on a comman
   const twice = redact(redact('Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456 API_KEY=supersecret'));
   assert.ok(!/\]\]/.test(twice), twice);
   // ordinary text survives
-  for (const ok of ['git switch feature/sk-24-matching-library', 'npm test -- --grep password-reset', 'ls -p src']) {
+  for (const ok of ['git switch feature/sk-24-matching-library', 'git push origin fix/sk-test-harness-windows-timeouts', 'npm test -- --grep password-reset', 'ls -p src']) {
     assert.equal(redact(ok), ok);
   }
 });

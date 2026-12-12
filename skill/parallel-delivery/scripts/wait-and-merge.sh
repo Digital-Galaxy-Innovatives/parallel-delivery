@@ -124,7 +124,8 @@ if open=$(gh pr list --base "$working" --state open --limit 100 --json number,fi
     --jq '.[] | .number as $n | .files[] | "\($n)\t\(.path)"' 2>/dev/null); then
   overlap=$(printf '%s\n' "$open" | awk -F'\t' '
     NR == FNR { if ($0 != "") changed[$0] = 1; next }
-    ($2 in changed) { if (!($1 in paths)) order[++n] = $1; paths[$1] = ($1 in paths) ? paths[$1] ", " $2 : $2 }
+    # Not paths[$1] = ($1 in paths) ? ...: gawk and mawk create paths[$1] before testing it, giving "#8 , a.js".
+    ($2 in changed) { if (!($1 in paths)) { order[++n] = $1; paths[$1] = $2 } else paths[$1] = paths[$1] ", " $2 }
     END { for (i = 1; i <= n; i++) print "  #" order[i] " " paths[order[i]] }
   ' <(printf '%s\n' "$merged_files") -)
   if [ -n "$overlap" ]; then

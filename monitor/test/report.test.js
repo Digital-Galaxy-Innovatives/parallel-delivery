@@ -139,7 +139,8 @@ test('unsharing removes sessions from the hub', async () => {
   try {
     await until(() => hub.state.size === 2);
     cfg.report.hubs[0].projects = [];
-    await until(() => hub.state.size === 0);
+    // The hub empties its state before the reporter has read the reply: wait for both.
+    await until(() => hub.state.size === 0 && r.status()[0].shared === 0);
     assert.equal(r.status()[0].shared, 0);
   } finally {
     r.stop();

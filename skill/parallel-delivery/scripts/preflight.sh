@@ -245,26 +245,38 @@ ci() {
     if [ ${#k} -lt 26 ]; then REPLY="$REPLY[$c${U:${#k}:1}]"; else REPLY="$REPLY$c"; fi
   done
 }
-# The monitor's redaction patterns (monitor/src/util.js REDACTIONS), in portable sed -E.
+# The monitor's redaction rules (monitor/src/util.js SECRET_RULES), in portable sed -E (no lookahead: the text is
+# redacted once). A private key's lines between its BEGIN and END lines are dropped.
 redact() {
-  local B='(^|[^A-Za-z0-9_])' words="" w bearer schemes
+  local B='(^|[^A-Za-z0-9_])' words="" w auth bearer
   for w in password passwd pwd secret token api+key apikey access+key private+key client+secret auth; do
     ci "$w"; words="$words${words:+|}${REPLY//+/[_-]?}"
   done
+  ci authorization; auth=$REPLY
   ci bearer; bearer=$REPLY
-  schemes=""
-  for w in 'postgres(ql)?' mysql 'mongodb(\+srv)?' redis 'amqps?'; do ci "$w"; schemes="$schemes${schemes:+|}$REPLY"; done
   sed -E \
-    -e "s/${B}sk-(ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}/\1[redacted-key]/g" \
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\
+[redacted-private-key]' \
+    -e "s/${B}sk-(ant|proj|svcacct|admin|or-v1)-[A-Za-z0-9_-]{20,}/\1[redacted-key]/g" \
+    -e "s/${B}sk-(live-|test-)?[A-Za-z0-9_]{20,}/\1[redacted-key]/g" \
     -e "s/${B}[spr]k_(live|test)_[A-Za-z0-9]{16,}/\1[redacted-key]/g" \
     -e "s/${B}gh[pousr]_[A-Za-z0-9]{20,}/\1[redacted-token]/g" \
     -e "s/${B}github_pat_[A-Za-z0-9_]{20,}/\1[redacted-token]/g" \
-    -e "s/${B}AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\1[redacted-key]\2/g" \
-    -e "s/${B}xox[baprs]-[A-Za-z0-9-]{10,}/\1[redacted-token]/g" \
+    -e "s/${B}glpat-[A-Za-z0-9_-]{20,}/\1[redacted-token]/g" \
+    -e "s/${B}npm_[A-Za-z0-9]{36}/\1[redacted-token]/g" \
+    -e "s/${B}hf_[A-Za-z0-9]{30,}/\1[redacted-token]/g" \
+    -e "s/${B}AIza[0-9A-Za-z_-]{35}/\1[redacted-key]/g" \
+    -e "s/${B}(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\1[redacted-key]\3/g" \
+    -e "s/${B}xox[abeprs]-[A-Za-z0-9-]{10,}/\1[redacted-token]/g" \
+    -e "s#https://hooks\.slack\.com/(services|workflows|triggers)/[A-Za-z0-9/_-]+#[redacted-webhook]#g" \
     -e "s/${B}eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/\1[redacted-jwt]/g" \
+    -e "s/(${auth}[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^[:space:]\"',;]+([[:space:]]+[^[:space:]\"',;]+)?/\1[redacted]/g" \
     -e "s/(${bearer}[[:space:]]+)[A-Za-z0-9._~+\/=-]{16,}/\1[redacted]/g" \
-    -e "s#((${schemes})://)[^[:space:]:@/]+:[^[:space:]@]+@#\1[redacted]@#g" \
-    -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}]{4,}/\1[redacted]/g"
+    -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^[:space:]:@/]+:[^[:space:]@/]+@#\1[redacted]@#g" \
+    -e "s/([[:space:]](-u|--user)[[:space:]=]*[\"']?)[^[:space:]\"':]+:[^[:space:]\"']+/\1[redacted]/g" \
+    -e "s/(mysql(dump|admin)?[[:space:]][^|;&]*[[:space:]]-p)[^[:space:]-][^[:space:]]*/\1[redacted]/g" \
+    -e "s/([[:space:]]--?(with-)?(${words})[A-Za-z0-9_-]*([[:space:]]+|=)[\"']?)[^[:space:]\"'[][^[:space:]\"']*/\1[redacted]/g" \
+    -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}[][^][:space:]\"',;)}]{3,}/\1[redacted]/g"
 }
 # The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
 ESC=$(printf '\033')
