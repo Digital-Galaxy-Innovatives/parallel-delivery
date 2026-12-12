@@ -38,6 +38,7 @@ test('demo_covers_every_state', async () => {
 
     const link = list.find((s) => s.agent === 'codex' && stateOf(s) === 'done' && /\[[^\]]+\]\(https:\/\/[^)\s]+\)/.test(s.finalMessage || ''));
     assert.ok(link, 'a finished Codex session whose message links to a pull request');
+    assert.ok(/\]\(javascript:/.test(link.finalMessage), 'and a javascript: link the panel must leave as text');
 
     const shop = list.filter((s) => s.project === 'acme-shop' && stateOf(s) === 'done');
     assert.ok(shop.length >= 30, `at least 30 finished in acme-shop (got ${shop.length})`);

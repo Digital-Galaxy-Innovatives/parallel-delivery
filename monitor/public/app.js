@@ -5,20 +5,10 @@
 (() => {
   const V = globalThis.AMView;
   const UI = globalThis.AMUI;
+  const P = globalThis.AMPanel;
   const { h } = UI;
   const $ = (s) => document.querySelector(s);
 
-  const STATUS = {
-    waiting: { label: 'Needs you', glyph: '?' },
-    failed: { label: 'Failed', glyph: '✕' },
-    interrupted: { label: 'Interrupted', glyph: '!' },
-    stalled: { label: 'Stalled', glyph: '⏸' },
-    running: { label: 'Running', glyph: '▶' },
-    idle: { label: 'Idle', glyph: '●' },
-    completed: { label: 'Completed', glyph: '✓' },
-    ended: { label: 'Ended', glyph: '–' },
-  };
-  const LIVE = new Set(['running', 'waiting', 'stalled']);
   const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex' };
   const NO_REPO = '(no git repository)'; // the same name AMView.groupRooms gives
   const projectOf = (s) => s.project || NO_REPO;
@@ -46,14 +36,10 @@
     filter: oneOf(loadPref('filter'), FILTERS),
     expanded: new Set(), // projects whose shelf is shown as desks; '*' for the Cards end row
     children: new Map(), // parentKey -> [subagent summaries], rebuilt on every render
-    selected: null,
-    detail: null,
     connected: false,
   };
 
   // ---- formatting ----
-  const clock = (ts) => (ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
-  const kfmt = (n) => (n == null ? '—' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
   const agoText = (ts, now) => V.ago(ts, now) || '—';
   const timeEl = (ts, cls) => h('time', { class: 'ago ' + (cls || ''), 'data-ts': ts || '', text: agoText(ts) });
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -80,23 +66,6 @@
       state.children.get(s.parentKey).push(s);
     }
   }
-
-  // ---- background commands (Bash/PowerShell run_in_background, Monitor watches) ----
-  const BG = {
-    running: { glyph: '▶', cls: 'act', label: 'running' },
-    completed: { glyph: '✓', cls: 'done', label: 'completed' },
-    failed: { glyph: '✕', cls: 'bad', label: 'failed' },
-    stopped: { glyph: '■', cls: 'pend', label: 'stopped' },
-    ended: { glyph: '–', cls: 'pend', label: 'no longer running' },
-  };
-  const bgName = (t) => t.description || (t.command || '').split('\n')[0] || t.id;
-  const dur = (ms) => {
-    if (ms == null || ms < 0) return null;
-    const sec = Math.round(ms / 1000);
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    return m < 60 ? `${m}m ${sec % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
-  };
 
   /** Team hubs this session is being sent to (from the reporter's status in meta). */
   function sharedTo(key) {
@@ -209,14 +178,26 @@
     render();
   }
 
-  /** Switches Floor/Cards. The filters, the search and an open panel stay as they are. */
+  /** The desks or cards of the current view that are shown, in render order. */
+  const tiles = () => [...$('#main').querySelectorAll('.desk')].filter((n) => n.getClientRects().length);
+  const tileFor = (key) => tiles().find((n) => n.dataset.key === key) || null;
+
+  /**
+   * Switches Floor/Cards. The filters, the search and an open panel stay as they are. If focus was in
+   * the old view, it moves to the same session in the new one, else to its first desk or card (the
+   * old view's nodes are gone, and the new one is not on the page yet when they leave).
+   */
   function setView(v) {
     const next = oneOf(v, VIEWS) || 'floor';
     if (next === state.view) return;
+    const active = document.activeElement;
+    const wasIn = (state.view === 'cards' ? cardsEl : floorEl).contains(active);
+    const fromKey = wasIn && active.closest('[data-key]') ? active.closest('[data-key]').dataset.key : null;
     state.view = next;
     savePref('view', next === 'floor' ? '' : next);
     render();
     dropView(next === 'floor' ? 'cards' : 'floor'); // after the render, so it is no longer on the page
+    if (wasIn) focusFirst([fromKey && tileFor(fromKey), tiles()[0], $('#main')]);
   }
 
   function setGroup(g) {
@@ -303,7 +284,7 @@
     const title = h('b', { class: 'q-title' });
     const head = h('small');
     const text = h('span', { class: 'q-text' });
-    const btn = h('button', { type: 'button', class: 'btn', onclick: () => globalThis.AMPanel.open(key) }, 'Open session');
+    const btn = h('button', { type: 'button', class: 'btn', onclick: () => P.open(key) }, 'Open session');
     const node = h('div', { class: 'need-row', 'data-key': key }, robot, h('div', { class: 'q' }, title, h('span', { class: 'q-say' }, head, text)), btn);
     return {
       node,
@@ -410,7 +391,7 @@
     // The whole tile is the button that opens the panel, so the action is a visual label, not a second
     // (nested) button; screen readers get the tile's own label.
     const action = h('span', { 'aria-hidden': 'true', hidden: true });
-    const open = () => globalThis.AMPanel.open(key);
+    const open = () => P.open(key);
     const node = h('article', {
       class: L.cls, tabindex: '0', role: 'button', 'data-key': key, 'aria-describedby': id + '-say',
       onclick: open,
@@ -433,13 +414,13 @@
         const kids = e.helpers.slice().sort(V.byUrgency);
         // Skip the tile when nothing it shows has changed. The time label is kept fresh by the ticker.
         // (The helper robots are this tile's own nodes, so nothing else can have moved them meanwhile.)
-        const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, state.selected === key, shared.join(' ')].join('\u0000');
+        const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, P.current() === key, shared.join(' ')].join('\u0000');
         if (next === sig) return;
         sig = next;
 
         const t = V.title(s) || 'Untitled session';
         const label = V.stateLabel(s);
-        node.className = `${L.cls} st-${e.state}${state.selected === key ? ' sel' : ''}`;
+        node.className = `${L.cls} st-${e.state}${P.current() === key ? ' sel' : ''}`;
         setAttr(node, 'aria-label', `${AGENT_NAME[s.agent] || 'Agent'} session ${t}, ${label}`);
         fill(bot, pose(e), () => UI.robot(e, L.bot));
         setText(title, t);
@@ -691,133 +672,6 @@
     }
   }
 
-  // ---- drawer (shown through AMPanel until the panel has its own module) ----
-  let lastFocus = null;
-  function openDrawer(key) {
-    lastFocus = document.activeElement;
-    state.selected = key;
-    state.detail = null;
-    $('#drawer').hidden = false;
-    $('#scrim').hidden = false;
-    renderDrawer();
-    fetchDetail();
-    render();
-    $('#drawer').querySelector('.x')?.focus();
-  }
-  function closeDrawer() {
-    state.selected = null;
-    state.detail = null;
-    $('#drawer').hidden = true;
-    $('#scrim').hidden = true;
-    render();
-    if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
-  }
-  async function fetchDetail() {
-    const key = state.selected;
-    if (!key) return;
-    try {
-      const r = await fetch('/api/sessions/' + encodeURIComponent(key), { cache: 'no-store' });
-      if (!r.ok) throw new Error(String(r.status));
-      const d = await r.json();
-      if (state.selected === key) {
-        state.detail = d;
-        renderDrawer();
-      }
-    } catch {
-      /* the next update retries */
-    }
-  }
-  let detailTimer = 0;
-  const refreshDetailSoon = () => {
-    if (!state.selected || detailTimer) return;
-    detailTimer = setTimeout(() => { detailTimer = 0; fetchDetail(); }, 1200);
-  };
-
-  function iconFor(status) {
-    return status === 'completed' ? h('span', { class: 'ic done', text: '✓' }) : status === 'in_progress' ? h('span', { class: 'ic act', text: '▶' }) : status === 'cancelled' ? h('span', { class: 'ic pend', text: '–' }) : h('span', { class: 'ic pend', text: '○' });
-  }
-
-  function renderDrawer() {
-    const body = $('#drawer-body');
-    const s = state.detail || state.sessions.get(state.selected);
-    if (!s) return;
-    const st = STATUS[s.status] || STATUS.ended;
-    const section = (name, content, note) => (content ? h('section', { class: 'sec' }, h('h3', { text: name }), content, note ? h('div', { class: 'note', text: note }) : null) : null);
-    const detail = !!state.detail;
-
-    const plan = s.plan.items.length ? h('ul', { class: 'list' }, s.plan.items.map((i) => h('li', null, iconFor(i.status), h('span', { class: 'tx', text: i.content }), h('span')))) : null;
-    const ms = s.milestones && s.milestones.length ? h('ul', { class: 'list' }, [...s.milestones].reverse().map((m) => h('li', null, h('span', { class: 'ic done', text: '◆' }), h('span', { class: 'tx', text: m.text }), h('span', { class: 't', text: clock(m.ts) })))) : null;
-    const tests = s.tests && s.tests.length ? h('ul', { class: 'list' }, [...s.tests].reverse().map((t) => h('li', { title: t.command }, h('span', { class: 'ic ' + (t.status === 'passed' ? 'done' : t.status === 'failed' ? 'bad' : 'pend'), text: t.status === 'passed' ? '✓' : t.status === 'failed' ? '✕' : '·' }), h('span', { class: 'tx', text: `${t.kind}: ${t.summary}${t.durationMs ? ` · ${(t.durationMs / 1000).toFixed(1)}s` : ''}` }), h('span', { class: 't', text: clock(t.ts) })))) : null;
-    const blk = s.blockers && s.blockers.length ? h('ul', { class: 'list' }, [...s.blockers].reverse().map((b) => h('li', null, h('span', { class: 'ic ' + (b.open ? (b.severity === 'blocking' ? 'bad' : 'warn') : 'pend'), text: b.open ? '⚠' : '✓' }), h('span', { class: 'tx', text: `${b.kind}: ${b.text}${b.open ? '' : ' (resolved)'}` }), h('span', { class: 't', text: clock(b.ts) })))) : null;
-    const tl = s.timeline && s.timeline.length ? h('ul', { class: 'list tl' }, [...s.timeline].reverse().slice(0, 80).map((e) => h('li', null, h('span', { class: 'k ' + e.kind, text: e.kind }), h('span', { class: 'tx', text: `${clock(e.ts)}  ${e.text}` })))) : null;
-    const bgItems = s.background && s.background.items.length ? h('ul', { class: 'list' }, s.background.items.map((t) => {
-      const b = BG[t.status] || BG.ended;
-      const took = dur(t.endedAt && t.startedAt ? t.endedAt - t.startedAt : t.status === 'running' && t.startedAt ? Date.now() - t.startedAt : null);
-      const meta = [t.kind === 'monitor' ? 'watch' : null, b.label, t.exitCode != null ? `exit ${t.exitCode}` : null, took].filter(Boolean).join(' · ');
-      return h('li', { title: [t.command, t.lastLine].filter(Boolean).join('\n') },
-        h('span', { class: 'ic ' + b.cls, text: b.glyph }),
-        h('span', { class: 'tx' }, bgName(t), h('span', { class: 'bgm', text: `  ${meta}` }), t.lastLine ? h('span', { class: 'bgo', text: t.lastLine }) : null),
-        h('span', { class: 't', text: clock(t.startedAt) }));
-    })) : null;
-    const files = s.files && s.files.length ? h('ul', { class: 'list' }, s.files.slice(0, 40).map((f) => h('li', null, h('span', { class: 'ic pend', text: '✎' }), h('span', { class: 'tx', text: f }), h('span')))) : null;
-
-    const link = (k) => {
-      const o = state.sessions.get(k);
-      const ost = o ? STATUS[o.status] || STATUS.ended : null;
-      return h('li', null, h('span', { class: 'ic ' + (o && LIVE.has(o.status) ? 'act' : o && o.status === 'completed' ? 'done' : 'pend'), text: ost ? ost.glyph : '·' }),
-        h('button', { class: 'lnk', onclick: () => openDrawer(k), text: o ? V.title(o) : k }), h('span', { class: 't', text: ost ? ost.label : '' }));
-    };
-    const kidKeys = (state.children.get(s.key) || []).sort(V.byUrgency).map((k) => k.key);
-    const subList = kidKeys.length ? h('ul', { class: 'list' }, kidKeys.slice(0, 60).map(link)) : null;
-    const parentList = s.parentKey && state.sessions.has(s.parentKey) ? h('ul', { class: 'list' }, link(s.parentKey)) : null;
-
-    const kv = (pairs) => h('dl', { class: 'kv' }, pairs.filter((p) => p[1] != null && p[1] !== '').map(([k, v]) => [h('dt', { text: k }), h('dd', { text: String(v) })]));
-
-    const parts = [
-      h('div', { class: 'dh' },
-        h('div', { class: 'row' },
-          h('span', { class: 'agent ' + s.agent, text: AGENT_NAME[s.agent] || s.agent }),
-          h('span', { class: 'spacer' }),
-          h('span', { class: `pill s-${s.status}` }, h('span', { class: 'g', 'aria-hidden': 'true', text: st.glyph }), st.label),
-          h('button', { class: 'x', onclick: closeDrawer, 'aria-label': 'Close details' }, 'Close ✕'),
-        ),
-        h('h2', { text: V.title(s) }),
-        s.statusReason ? h('div', { class: 'reason' + (s.status === 'failed' ? ' bad' : ''), text: s.statusReason }) : null,
-      ),
-      section('Started by', parentList),
-      s.task ? h('section', { class: 'sec' }, h('h3', { text: s.subagent ? 'Brief' : 'Task' }), h('div', { class: 'task', text: s.task })) : null,
-      s.finalMessage ? h('section', { class: 'sec' }, h('h3', { text: 'Final message' }), h('div', { class: 'task', text: s.finalMessage })) : null,
-      section(`Plan · ${s.plan.done}/${s.plan.total}`, plan),
-      section(`Subagents · ${kidKeys.length}`, subList, kidKeys.length > 60 ? `Showing 60 of ${kidKeys.length}` : null),
-      section('Blockers', blk, s.unresolvedAtEnd ? `${s.unresolvedAtEnd} issue(s) were still open when this session ended.` : null),
-      section('Tests & checks', tests),
-      section('Milestones', ms),
-      section(`Background commands · ${s.background ? s.background.total : 0}`, bgItems, s.background && s.background.total > s.background.items.length ? `Showing ${s.background.items.length} of ${s.background.total}` : null),
-      section('Files changed', files, s.counts.files > 40 ? `Showing 40 of ${s.counts.files}` : null),
-      section('Where', kv([
-        ['Project', s.project], ['Worktree', s.worktree], ['Branch', s.branch ? s.branch + (s.detached ? ' (detached)' : '') : null], ['Directory', s.cwd],
-        ['PID', s.pid ? `${s.pid}${s.pidConfidence === 'best-effort' ? ' (best effort, matched by start time)' : s.pidConfidence === 'parent' ? ' (the parent session’s process)' : ''}` : 'unknown'],
-        ['Process', s.alive === true ? 'running' : s.alive === false ? 'not running' : 'unknown'],
-      ])),
-      section('Session', kv([
-        [s.subagent ? 'Subagent ID' : 'Session ID', s.subagent ? s.subagent.agentId : s.id],
-        ['Subagent type', s.subagent ? [s.subagent.type, s.subagent.background ? 'background' : 'foreground'].filter(Boolean).join(' · ') : null],
-        ['Workflow run', s.subagent ? s.subagent.workflow : null],
-        ['Mode', [s.kind, s.entrypoint].filter(Boolean).join(' · ')], ['Model', s.model], ['Version', s.version], ['Permissions', s.permissionMode],
-        ['Started', s.startedAt ? new Date(s.startedAt).toLocaleString() : null], ['Last activity', s.lastActivityAt ? new Date(s.lastActivityAt).toLocaleString() : null],
-        ['Tool calls', `${s.counts.tools} (${s.counts.errors} failed)`], ['Turns', s.counts.turns],
-        ['Tokens', s.tokens ? `in ${kfmt(s.tokens.input)} · cached ${kfmt(s.tokens.cacheRead)} · out ${kfmt(s.tokens.output)}` : null],
-        ['Rate limit used', s.tokens && s.tokens.rateUsedPct != null ? s.tokens.rateUsedPct + '%' : null],
-        ['Log file', s.source],
-      ]), s.historyTruncated ? 'This transcript is very large; only its beginning and most recent part were read.' : null),
-      detail ? section('Recent activity', tl) : h('section', { class: 'sec' }, h('div', { class: 'note', text: 'Loading timeline…' })),
-      h('div', { class: 'sec' }, h('div', { class: 'note', text: `Read-only view. Nothing here can send input to or stop this ${s.subagent ? 'subagent' : 'session'}.` })),
-    ];
-    body.replaceChildren(...parts.filter(Boolean)); // replaceChildren would print a literal "null"
-  }
-
-  Object.assign(globalThis.AMPanel, { open: openDrawer, close: closeDrawer, refresh: refreshDetailSoon });
-
   // ---- live connection ----
   function setConn(kind, text) {
     const c = $('#conn');
@@ -835,14 +689,14 @@
       state.raw = new Map(d.sessions.map((s) => [s.key, JSON.stringify(s)]));
       state.meta = d.meta;
       schedule();
-      if (state.selected) refreshDetailSoon();
+      if (P.isOpen()) P.refresh();
     });
     es.addEventListener('session', (e) => {
       const s = JSON.parse(e.data);
       state.sessions.set(s.key, s);
       state.raw.set(s.key, e.data);
       schedule();
-      if (state.selected === s.key) refreshDetailSoon();
+      if (P.isOpen() && (P.current() === s.key || s.parentKey === P.current())) P.refresh(); // its detail, or its subagents list
     });
     es.addEventListener('remove', (e) => {
       const k = JSON.parse(e.data).key;
@@ -867,25 +721,65 @@
     const f = $('#filters');
     if (f.open && !f.contains(e.target)) f.open = false;
   });
-  $('#scrim').addEventListener('click', closeDrawer);
+
+  // ---- keyboard ----
+  /** Moves focus to the next (+1) or previous (-1) desk or card; from elsewhere, to the first or last. */
+  function moveFocus(step) {
+    const list = tiles();
+    if (!list.length) return;
+    const at = list.findIndex((n) => n.contains(document.activeElement));
+    const next = at < 0 ? list[step > 0 ? 0 : list.length - 1] : list[Math.min(list.length - 1, Math.max(0, at + step))];
+    next.focus();
+  }
+  function clearSearch() {
+    const q = $('#q');
+    q.value = '';
+    state.q = '';
+    if (document.activeElement === q) q.blur();
+    schedule();
+  }
+  // / search · j k (or the arrows, on a desk or card) move · Enter opens (the tile's own handler) ·
+  // Esc closes the panel, the Filters menu, or clears search · f c switch Floor/Cards. While the
+  // panel is open only Esc acts here (the panel traps Tab itself).
   document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
     if (e.key === 'Escape') {
-      if (state.selected) closeDrawer();
+      if (P.isOpen()) P.close();
       else if ($('#filters').open) { $('#filters').open = false; $('#filters > summary').focus(); }
-      else if (e.target === $('#q')) { $('#q').value = ''; state.q = ''; $('#q').blur(); schedule(); }
+      else if (e.target === $('#q') || state.q) clearSearch();
+      else return;
+      e.preventDefault();
       return;
     }
-    if (e.key === '/' && !typing(e.target) && !e.ctrlKey && !e.metaKey && !e.altKey && !state.selected) {
-      e.preventDefault();
-      $('#q').focus();
+    if (P.isOpen() || typing(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+    const onTile = tiles().some((n) => n === e.target);
+    switch (e.key) {
+      case '/': $('#q').focus(); break;
+      case 'j': moveFocus(1); break;
+      case 'k': moveFocus(-1); break;
+      case 'ArrowDown': if (!onTile) return; moveFocus(1); break;
+      case 'ArrowUp': if (!onTile) return; moveFocus(-1); break;
+      case 'f': setView('floor'); break;
+      case 'c': setView('cards'); break;
+      default: return;
     }
+    e.preventDefault();
   });
+
+  // ---- legend: the agents' robots ----
+  for (const slot of document.querySelectorAll('.legend [data-agent]')) slot.replaceChildren(globalThis.AMRobot.make(document, { agent: slot.dataset.agent, state: 'run', size: 'xs' }));
+
   // keep "5 s ago" labels moving without re-rendering the whole page
   setInterval(() => {
     const now = Date.now();
     for (const t of document.querySelectorAll('time.ago')) t.textContent = agoText(Number(t.dataset.ts) || 0, now);
   }, 1000);
 
+  P.connect({
+    session: (key) => state.sessions.get(key) || null,
+    children: (key) => state.children.get(key) || [],
+    onChange: render, // the open session's desk or card is marked selected
+  });
   buildSummary();
   render();
   connect();

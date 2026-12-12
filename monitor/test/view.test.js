@@ -74,6 +74,10 @@ test('md_only_https_links', () => {
   assert.deepEqual(mdSegments('[x](http://a.b)'), [{ text: 'x' }]);
   assert.equal(mdToText('**bold** `code` <img onerror=x>'), 'bold code <img onerror=x>');
 });
+test('md_link_markdown_with_parens_and_text_after', () => {
+  assert.deepEqual(mdSegments('[a](https://x.y/p_(1)) b'), [{ text: 'a', href: 'https://x.y/p_(1)' }, { text: ' b' }]);
+  assert.deepEqual(mdSegments('no links'), [{ text: 'no links' }]);
+});
 test('short_model_and_ago', () => {
   assert.equal(shortModel('claude-opus-5-5', 'claude'), 'Opus');
   assert.equal(shortModel('claude-sonnet-5-5', 'claude'), 'Sonnet');

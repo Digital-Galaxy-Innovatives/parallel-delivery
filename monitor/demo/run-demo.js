@@ -294,7 +294,7 @@ function buildDemo(root, now = Date.now()) {
     writeClaude({ cwd, branch: `done/${i}`, title: task, end: now - (50 + i * 77) * MIN, span: 5 * MIN, events: [U(task + '.'), T('y1', 'Bash', { command: 'npm test' }), R('y1', '# tests 40\n# pass 40\n# fail 0\n'), S(say)] });
   });
 
-  // 9. A finished Codex run with a pull request link
+  // 9. A finished Codex run with a pull request link, and a javascript: link that must stay plain text
   const codexStart = now - 3 * 3600000;
   const cid = uuid();
   const cdate = new Date(codexStart);
@@ -306,7 +306,7 @@ function buildDemo(root, now = Date.now()) {
     id: cid, cwd: pagCwd, branch: 'feat/orders-pagination', start: codexStart, end: codexStart + 14 * MIN,
     task: 'Paginate GET /orders and open a pull request.',
     plan: [{ step: 'Add the cursor parameter', status: 'completed' }, { step: 'Update the OpenAPI spec', status: 'completed' }, { step: 'Open the pull request', status: 'completed' }],
-    finalMessage: 'Pagination is in and tests pass. Opened [atlas-api#42](https://github.com/example/atlas-api/pull/42) for review.',
+    finalMessage: 'Pagination is in and tests pass. Opened [atlas-api#42](https://github.com/example/atlas-api/pull/42) for review. Release notes: [draft](javascript:alert(document.domain)).',
   })));
   const ct = new Date(codexStart + 14 * MIN);
   fs.utimesSync(cfile, ct, ct);
