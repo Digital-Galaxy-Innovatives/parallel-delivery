@@ -115,3 +115,17 @@ test('family_cycle_and_missing_project', () => {
   assert.equal(fam.length + fam.reduce((n, e) => n + e.helpers.length, 0), 2);
   assert.equal(groupRooms(foldFamilies([sess({ project: null })]))[0].project, '(no git repository)');
 });
+test('robot_builds_svg', () => {
+  const { make } = require('../public/shared/robot.js');
+  const doc = {
+    createElementNS: (ns, tag) => ({ tag, ns, attrs: {}, kids: [], setAttribute(k, v) { this.attrs[k] = v; }, append(...k) { this.kids.push(...k); } }),
+  };
+  const root = make(doc, { agent: 'codex', state: 'fail', size: 'md' });
+  assert.equal(root.tag, 'svg');
+  assert.equal(root.attrs.class, 'bot bot-md a-codex st-fail');
+  assert.equal(root.attrs['aria-hidden'], 'true');
+  assert.equal(root.attrs.focusable, 'false');
+  assert.equal(root.attrs.viewBox, '0 0 40 44');
+  const all = (n) => [n, ...n.kids.flatMap(all)];
+  assert.ok(all(root).some((n) => n.attrs.class === 'arm-r'));
+});
