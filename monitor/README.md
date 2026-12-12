@@ -58,7 +58,7 @@ background commands.
 | `f` / `c` | Floor view / Cards view |
 
 **Try it without real sessions:** `npm run demo` (in `monitor/`) starts the monitor on made-up sessions of two
-invented projects, `acme-shop` and `atlas-api`, on http://127.0.0.1:4318, and reads nothing of yours. See
+invented projects, `acme-shop` and `atlas-api`, on http://127.0.0.1:4398, and reads nothing of yours. See
 `demo/README.md`.
 
 Claude **subagents** (the Agent tool, background or not, and workflow agents) get an entry of their own, shown
@@ -73,9 +73,20 @@ and duration. A long-running dev server does not keep a card "running": the card
 
 Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
 
-Statuses: **running**, **waiting** (needs you: a question is open, or an edit/read has been pending
-long enough to look like an approval prompt), **stalled** (a turn is open but the transcript has been
-silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupted** (process died mid-turn), **ended**.
+The raw `status` values in the API (`/api/sessions`) are: **running**, **waiting** (needs you: a question is open, or
+an edit/read has been pending long enough to look like an approval prompt), **stalled** (a turn is open but the
+transcript has been silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupted** (process died
+mid-turn) and **ended**. The page shows them as the words above, in this order of precedence:
+
+| API status | Shown as |
+|---|---|
+| `failed` | Failed |
+| `interrupted` | Failed (labelled **Stopped**) |
+| `completed`, `ended` | Done |
+| `waiting`, or any other live status with an open blocking blocker | Needs you |
+| `running` | Working |
+| `stalled` | Stuck |
+| `idle` (and anything else) | Idle |
 
 ## Where the data comes from
 

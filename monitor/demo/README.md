@@ -5,7 +5,7 @@ screenshots without any real session data.
 
 ```
 cd monitor
-npm run demo                              # http://127.0.0.1:4318
+npm run demo                              # http://127.0.0.1:4398
 node demo/run-demo.js --port 4400         # another port (0 picks a free one)
 node demo/run-demo.js --out ./demo-data   # keep the generated files in a folder you choose
 ```

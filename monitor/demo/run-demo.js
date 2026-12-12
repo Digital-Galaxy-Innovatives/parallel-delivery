@@ -4,7 +4,7 @@
  * Runs the monitor against made-up Claude Code and Codex transcripts, so the UI can be looked at,
  * checked in a browser and screenshotted without any real session data.
  *
- *   node demo/run-demo.js [--port 4318] [--out <dir>]
+ *   node demo/run-demo.js [--port 4398] [--out <dir>]
  *
  * Everything here is invented: two projects (acme-shop, atlas-api), their branches, tasks, plans,
  * commands and messages. Nothing is read from the real ~/.claude or ~/.codex.
@@ -332,8 +332,8 @@ async function main(argv) {
     else if (argv[i] === '--out') opt.out = argv[++i];
     else if (argv[i] === '--help') opt.help = true;
   }
-  if (opt.help) return console.log('Usage: node demo/run-demo.js [--port 4318] [--out <dir>]');
-  const port = Number.isInteger(opt.port) && opt.port >= 0 ? opt.port : 4318;
+  if (opt.help) return console.log('Usage: node demo/run-demo.js [--port 4398] [--out <dir>]');
+  const port = Number.isInteger(opt.port) && opt.port >= 0 ? opt.port : 4398;
 
   const { loadConfig } = require('../src/config');
   const { Store } = require('../src/store');
