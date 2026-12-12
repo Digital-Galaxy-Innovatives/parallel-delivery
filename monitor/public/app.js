@@ -112,8 +112,10 @@
   // updated, and a container is touched only when its child order changed. Sessions update every
   // second or so (a pending approval's reason counts up each second); rebuilding the nodes would
   // drop clicks and focus mid-interaction.
-  const cardCache = new Map(); // key -> row: the view's items
+  const cardCache = new Map(); // key -> row: the view's desks
   const needCache = new Map(); // key -> row: the needs-you banner's rows
+  const roomCache = new Map(); // project -> row: the Floor's rooms
+  const miniCache = new Map(); // key -> row: small robots (helpers on a desk, robots on a shelf)
 
   function rowFor(cache, key, create) {
     let row = cache.get(key);
@@ -121,11 +123,14 @@
     return row;
   }
   const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
-  /** Replaces a slot's content only when its signature changed. */
+  const setAttr = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
+  /** Replaces a slot's content only when its signature changed. `build` may return null for nothing. */
   function fill(slot, sig, build) {
     if (slot.dataset.sig === sig) return;
     slot.dataset.sig = sig;
-    slot.replaceChildren(build());
+    const n = build();
+    if (n) slot.replaceChildren(n);
+    else slot.replaceChildren(); // replaceChildren(null) would print a literal "null"
   }
   const pose = (e) => `${e.s.agent}|${e.state}`;
 
@@ -282,32 +287,171 @@
     syncChildren(box, rows);
   }
 
-  // ---- the view: a plain list of titles until the Floor and Cards views land ----
-  const listEl = h('ul', { class: 'plain', 'aria-label': 'Sessions' });
+  // ---- the view: the Floor (rooms of desks, with a shelf for idle and finished sessions) ----
+  const floorEl = h('div', { class: 'floor' });
   const noteText = h('span');
   const noteEl = h('div', { class: 'filter-note' }, noteText, h('button', { type: 'button', class: 'lnk', onclick: () => setFilter('') }, 'Show all'));
   let emptyEl = null;
   let emptySig = '';
+  let uid = 0; // for id/aria references inside rooms and desks
+  const SHELF_ROBOTS = 12;
+  const HELPER_ROBOTS = 8;
 
-  function item(key) {
-    const robot = h('span', { class: 'slot' });
-    const btn = h('button', { type: 'button', class: 'lnk', onclick: () => globalThis.AMPanel.open(key) });
+  /** A small robot that keeps its node while its pose holds (helpers on a desk, robots on a shelf). */
+  function mini(e) {
+    const row = rowFor(miniCache, e.s.key, () => ({ node: h('span', { class: 'mini' }) }));
+    fill(row.node, pose(e), () => UI.robot(e, 'xs'));
+    return row.node;
+  }
+
+  /** "2 commands running", "1 command failed": today's wording for background commands. */
+  function bgTags(s) {
+    const b = s.background;
+    if (!b || !b.total) return [];
+    return [
+      b.running ? { cls: 'tag', text: `${plural(b.running, 'command')} running`, tip: 'Background shell commands and Monitor watches still running' } : null,
+      b.recentFailed ? { cls: 'tag bad', text: `${plural(b.recentFailed, 'command')} failed`, tip: `Background commands that exited non-zero in the last hour (${b.failed} in all)` } : null,
+    ].filter(Boolean);
+  }
+
+  function desk(key) {
+    const id = `desk-${++uid}`;
+    const bot = h('span', { class: 'slot' });
+    const title = h('b', { class: 'desk-title' });
     const word = h('span', { class: 'slot' });
-    const meta = h('span', { class: 'meta' });
+    const head = h('small');
+    const sayText = h('span', { class: 'say-text' });
+    const say = h('div', { class: 'say', id: id + '-say' }, head, sayText);
+    const prog = h('div', { class: 'slot' });
+    const helperBots = h('span', { class: 'helper-bots', 'aria-hidden': 'true' });
+    const helperN = h('span', { class: 'helper-n' });
+    const helpers = h('div', { class: 'helpers' }, helperBots, helperN);
+    const note = h('div', { class: 'helper-note' });
+    const tags = h('div', { class: 'tags' });
+    const where = h('span', { class: 'where' });
     const time = timeEl(null);
-    const node = h('li', { class: 'item', 'data-key': key }, robot, btn, word, meta, time);
+    const open = () => globalThis.AMPanel.open(key);
+    const node = h('article', {
+      class: 'desk', tabindex: '0', role: 'button', 'data-key': key, 'aria-describedby': id + '-say',
+      onclick: open,
+      onkeydown: (ev) => {
+        if (ev.target !== node || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+      },
+    },
+    h('div', { class: 'desk-top' }, bot, h('div', { class: 'who' }, title, word)),
+    say, prog, helpers, note, tags,
+    h('div', { class: 'foot' }, where, time));
+    let sig = '';
     return {
       node,
       update(e) {
         const s = e.s;
-        fill(robot, pose(e), () => UI.robot(e, 'xs'));
-        setText(btn, V.title(s));
-        fill(word, `${e.state}|${V.stateLabel(s)}`, () => UI.stateWord(e));
-        setText(meta, [projectOf(s), e.orphan ? 'helper' : null, e.helpers.length ? plural(e.helpers.length, 'helper') : null].filter(Boolean).join(' · '));
+        const shared = sharedTo(key);
+        const kids = e.helpers.slice().sort(V.byUrgency);
+        // Skip the whole desk when nothing it shows has changed. The time label is kept fresh by the ticker.
+        const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, state.selected === key, shared.join(' ')].join('\u0000');
+        if (next === sig) return;
+        sig = next;
+
+        const t = V.title(s) || 'Untitled session';
+        const label = V.stateLabel(s);
+        node.className = `desk st-${e.state}${state.selected === key ? ' sel' : ''}`;
+        setAttr(node, 'aria-label', `${AGENT_NAME[s.agent] || 'Agent'} session ${t}, ${label}`);
+        fill(bot, pose(e), () => UI.robot(e, 'md'));
+        setText(title, t);
+        fill(word, `${e.state}|${label}`, () => UI.stateWord(e));
+
+        const b = V.bubbleFor(s);
+        const sayCls = `say t-${b.tone}`;
+        if (say.className !== sayCls) say.className = sayCls;
+        setText(head, b.heading);
+        setText(sayText, b.text);
+
+        const p = s.plan || {};
+        fill(prog, `${Number(p.done) || 0}/${Number(p.total) || 0}`, () => UI.progress(e));
+
+        helpers.hidden = !kids.length;
+        note.hidden = !kids.length;
+        syncChildren(helperBots, kids.slice(0, HELPER_ROBOTS).map(mini));
+        setText(helperN, plural(kids.length, 'helper'));
+        setText(note, V.helperNote(kids) || '');
+        note.classList.toggle('warn', kids.some((k) => k.state === 'need' || k.state === 'fail' || k.state === 'stuck'));
+
+        const tagList = [
+          e.orphan ? { cls: 'tag', text: 'helper', tip: 'A subagent whose parent session is not shown' } : null,
+          shared.length ? { cls: 'tag shared', text: 'Shared with team', tip: `Sent to ${shared.join(', ')}` } : null,
+          ...bgTags(s),
+        ].filter(Boolean);
+        tags.hidden = !tagList.length;
+        fill(tags, JSON.stringify(tagList), () => {
+          const f = document.createDocumentFragment();
+          f.append(...tagList.map((x) => h('span', { class: x.cls, title: x.tip, text: x.text })));
+          return f;
+        });
+
+        setText(where, [s.branch, V.shortModel(s.model, s.agent)].filter(Boolean).join(' · '));
         const ts = String(s.lastActivityAt || '');
         if (time.dataset.ts !== ts) { time.dataset.ts = ts; time.textContent = agoText(s.lastActivityAt); }
       },
     };
+  }
+
+  const deskNode = (e) => {
+    const row = rowFor(cardCache, e.s.key, () => desk(e.s.key));
+    row.update(e);
+    return row.node;
+  };
+
+  function toggleShelf(project) {
+    if (state.expanded.has(project)) state.expanded.delete(project);
+    else state.expanded.add(project);
+    render();
+  }
+
+  function room(project) {
+    const id = `room-${++uid}`;
+    const name = h('h2', { id, text: project });
+    const line = h('span', { class: 'room-line' });
+    const desks = h('div', { class: 'desks' });
+    const bots = h('span', { class: 'shelf-bots', 'aria-hidden': 'true' });
+    const text = h('span', { class: 'shelf-text' });
+    const btn = h('button', { type: 'button', class: 'shelf-btn', 'aria-expanded': 'false', onclick: () => toggleShelf(project) });
+    const shelf = h('div', { class: 'shelf' }, bots, text, btn);
+    const node = h('section', { class: 'room', 'aria-labelledby': id }, h('div', { class: 'room-h' }, name, line), desks, shelf);
+    return {
+      node,
+      /** `direct`: a summary filter of idle or done is on, so those sessions are desks and there is no shelf. */
+      update(r, direct) {
+        setText(line, V.roomLine(r.counts));
+        const open = !direct && state.expanded.has(project);
+        const list = direct || open ? r.active.concat(r.shelf) : r.active;
+        desks.hidden = !list.length;
+        syncChildren(desks, list.map(deskNode));
+        shelf.hidden = direct || !r.shelf.length;
+        if (shelf.hidden) return;
+        syncChildren(bots, open ? [] : r.shelf.slice(0, SHELF_ROBOTS).map(mini));
+        const parts = [r.counts.idle ? `${r.counts.idle} idle` : null, r.counts.done ? `${r.counts.done} finished` : null].filter(Boolean);
+        setText(text, parts.join(' · ') + ' ·');
+        setText(btn, open ? 'hide' : 'show');
+        setAttr(btn, 'aria-expanded', String(open));
+        setAttr(btn, 'aria-label', `${open ? 'Hide' : 'Show'} the idle and finished sessions in ${project}`);
+      },
+    };
+  }
+
+  /** The Floor: one room per project, in AMView.groupRooms order. */
+  function renderFloor(entries) {
+    const rooms = V.groupRooms(entries);
+    const direct = state.filter === 'idle' || state.filter === 'done';
+    const names = new Set(rooms.map((r) => r.project));
+    for (const k of [...roomCache.keys()]) if (!names.has(k)) roomCache.delete(k);
+    syncChildren(floorEl, rooms.map((r) => {
+      const row = rowFor(roomCache, r.project, () => room(r.project));
+      row.update(r, direct);
+      return row.node;
+    }));
+    return floorEl;
   }
 
   function emptyState() {
@@ -327,22 +471,15 @@
   function renderView(shown) {
     const main = $('#main');
     main.dataset.view = state.view;
-    for (const k of [...cardCache.keys()]) if (!state.sessions.has(k)) cardCache.delete(k);
+    for (const cache of [cardCache, miniCache]) for (const k of [...cache.keys()]) if (!state.sessions.has(k)) cache.delete(k);
     const kids = [];
     if (state.filter) {
       const label = SUMMARY.find((x) => x.k === state.filter).label;
       setText(noteText, `Showing only: ${label} (${shown.length})`);
       kids.push(noteEl);
     }
-    if (!shown.length) kids.push(emptyState());
-    else {
-      syncChildren(listEl, shown.map((e) => {
-        const row = rowFor(cardCache, e.s.key, () => item(e.s.key));
-        row.update(e);
-        return row.node;
-      }));
-      kids.push(listEl);
-    }
+    // Until the Cards view lands, both views show the Floor.
+    kids.push(shown.length ? renderFloor(shown) : emptyState());
     syncChildren(main, kids);
   }
 
@@ -530,7 +667,7 @@
       state.raw.delete(k);
       schedule();
     });
-    es.addEventListener('meta', (e) => { state.meta = JSON.parse(e.data); renderBanner(); });
+    es.addEventListener('meta', (e) => { state.meta = JSON.parse(e.data); schedule(); }); // the desks' "Shared with team" tag reads it
   }
 
   // ---- wiring ----
