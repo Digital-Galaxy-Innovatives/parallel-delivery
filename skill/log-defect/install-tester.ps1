@@ -14,10 +14,11 @@ $ErrorActionPreference = 'Stop'
 if ("$Repo$Form$Guide" -match '\s') { throw 'The repository, form and guide paths must not contain spaces.' }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'Install the GitHub CLI first: https://cli.github.com' }
-& gh auth status *> $null
-if ($LASTEXITCODE -ne 0) { throw 'Sign the GitHub CLI in first: gh auth login' }
-& gh api "repos/$Repo/contents/$Form" -H 'Accept: application/vnd.github.raw' *> $null
-if ($LASTEXITCODE -ne 0) { throw "Cannot read $Form in $Repo. Check the repository name, the form's path, and that your GitHub account has access." }
+# Runs gh with its output dropped and returns its exit code. With 'Stop', Windows PowerShell 5.1 would turn anything gh
+# writes to stderr into an error of its own instead of the message below.
+function Test-Gh { $ErrorActionPreference = 'Continue'; & gh @args *> $null; $LASTEXITCODE }
+if ((Test-Gh auth status) -ne 0) { throw 'Sign the GitHub CLI in first: gh auth login' }
+if ((Test-Gh api "repos/$Repo/contents/$Form" -H 'Accept: application/vnd.github.raw') -ne 0) { throw "Cannot read $Form in $Repo. Check the repository name, the form's path, and that your GitHub account has access." }
 
 $skill = Get-Content -Raw -Encoding utf8 -ErrorAction SilentlyContinue (Join-Path $PSScriptRoot 'SKILL.md')
 if (-not $skill) {

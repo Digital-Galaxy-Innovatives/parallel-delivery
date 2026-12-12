@@ -4,19 +4,47 @@ const { fileURLToPath } = require('node:url');
 
 // Transcripts contain whatever the agent saw: .env files, tokens, connection strings.
 // Everything that leaves the parsers goes through redact() + clip().
+// Best effort: common key formats and the usual ways a secret is passed. Rules run in order and each
+// skips text an earlier rule already replaced, so redact() can run twice on the same text.
+const SECRET_NAME =
+  'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth';
 const SECRET_RULES = [
-  // key bodies have no hyphen runs, so branch names like feature/sk-24-matching-library survive
-  [/\bsk-(?:ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}/g, '[redacted-key]'],
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted-private-key]'],
+  // a prefixed key's body may contain hyphens (sk-ant-api03-…, sk-proj-…)
+  [/\bsk-(?:ant-|proj-|live-|test-|svcacct-|admin-|or-v1-)[A-Za-z0-9_-]{20,}/g, '[redacted-key]'],
+  // a bare sk- key has no hyphen in its body, so branch names like feature/sk-24-matching-library survive
+  [/\bsk-[A-Za-z0-9_]{20,}/g, '[redacted-key]'],
   [/\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}/g, '[redacted-key]'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, '[redacted-token]'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[redacted-token]'],
-  [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted-key]'],
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, '[redacted-token]'],
+  [/\bglpat-[A-Za-z0-9_-]{20,}/g, '[redacted-token]'],
+  [/\bnpm_[A-Za-z0-9]{36}\b/g, '[redacted-token]'],
+  [/\bhf_[A-Za-z0-9]{30,}/g, '[redacted-token]'],
+  [/\bAIza[0-9A-Za-z_-]{35}/g, '[redacted-key]'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[redacted-key]'],
+  [/\bxox[abeprs]-[A-Za-z0-9-]{10,}/g, '[redacted-token]'],
+  [/\bhttps:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]+/g, '[redacted-webhook]'],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[redacted-jwt]'],
-  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[redacted]'],
-  [/\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?):\/\/)[^\s:@/]+:[^\s@]+@/gi, '$1[redacted]@'],
+  // Authorization: Basic <b64> / Bearer <token> / <token>: the scheme stays, the credential goes
   [
-    /((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?)[^\s"',;)}\]]{4,}/gi,
+    /(\bAuthorization["']?\s*[:=]\s*["']?(?:(?:Basic|Bearer|Token|Digest|Negotiate)\s+)?)(?!\[redacted)[^\s"',;]+/gi,
+    '$1[redacted]',
+  ],
+  [/(\bBearer\s+)(?!\[redacted)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[redacted]'],
+  // user:password@ in any URL (postgres://, https://, redis://, …)
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]+@/gi, '$1[redacted]@'],
+  // curl -u user:password, --user user:password
+  [/(\s(?:-u|--user)[\s=]*["']?)(?!\[redacted)[^\s"':]+:[^\s"']+/g, '$1[redacted]'],
+  // mysql -pPASSWORD (the password is glued to the flag)
+  [/(\bmysql(?:dump|admin)?\b[^\n|;&]*?\s-p)(?!\[redacted)[^\s-][^\s]*/g, '$1[redacted]'],
+  // a secret passed as a flag value: --password hunter2, --api-key=…, --with-token X
+  [
+    new RegExp(`(\\s--?(?:with-)?(?:${SECRET_NAME})[A-Za-z0-9_-]*(?:\\s+|=)["']?)(?!\\[redacted)[^\\s"']+`, 'gi'),
+    '$1[redacted]',
+  ],
+  // NAME=value, "name": "value", name: value
+  [
+    new RegExp(`((?:${SECRET_NAME})[A-Za-z0-9_]*["']?\\s*[:=]\\s*["']?)(?!\\[redacted)[^\\s"',;)}\\]]{4,}`, 'gi'),
     '$1[redacted]',
   ],
 ];

@@ -16,12 +16,20 @@ for name in parallel-delivery log-defect; do
   [ -f "$here/skill/$name/SKILL.md" ] || { echo "The skill is missing from $here/skill/$name." >&2; exit 1; }
 done
 git -C "$target" rev-parse --show-toplevel >/dev/null 2>&1 || { echo "$target is not a git repository." >&2; exit 1; }
+# The skill's scripts read delivery.yml from the top of the repository, so that is where it goes.
+[ -z "$(git -C "$target" rev-parse --show-prefix)" ] || {
+  echo "$target is inside a git repository, not at its top. Give the top folder: $(git -C "$target" rev-parse --show-toplevel)" >&2
+  exit 1
+}
 
 for name in parallel-delivery log-defect; do
   for dest in "$target/.agents/skills/$name" "$target/.claude/skills/$name"; do
-    rm -rf "$dest"
+    # Copy beside the old one first, so a failed copy leaves the installed skill as it was.
     mkdir -p "$(dirname "$dest")"
-    cp -R "$here/skill/$name" "$dest"
+    rm -rf "$dest.new"
+    cp -R "$here/skill/$name" "$dest.new"
+    rm -rf "$dest"
+    mv "$dest.new" "$dest"
     echo "$version" > "$dest/VERSION"
     chmod +x "$dest"/*.sh "$dest"/scripts/*.sh 2>/dev/null || true
     echo "Installed $dest ($version)"
@@ -48,23 +56,45 @@ settings for it are in \`delivery.yml\`. A tester's request to log a problem fou
 agents="$target/AGENTS.md"
 crlf=0
 [ -f "$agents" ] && [ "$(tr -cd '\r' < "$agents" | wc -c)" -gt 0 ] && crlf=1
-if [ -f "$agents" ] && grep -q '<!-- parallel-delivery:start -->' "$agents"; then
+starts=0
+ends=0
+if [ -f "$agents" ]; then
+  starts=$(grep -c '<!-- parallel-delivery:start -->' "$agents" || true)
+  ends=$(grep -c '<!-- parallel-delivery:end -->' "$agents" || true)
+fi
+if [ "$starts" -gt 0 ] || [ "$ends" -gt 0 ]; then
+  # Replace only a whole, single section: with a marker missing or doubled, replacing could delete the user's text.
+  in_order=$(awk '/<!-- parallel-delivery:start -->/ { s = NR } /<!-- parallel-delivery:end -->/ { e = NR }
+    END { print (s && e && s < e) ? 1 : 0 }' "$agents")
+  if [ "$starts" != 1 ] || [ "$ends" != 1 ] || [ "$in_order" != 1 ]; then
+    echo "AGENTS.md has $starts '<!-- parallel-delivery:start -->' and $ends '<!-- parallel-delivery:end -->' lines;" \
+         "it needs exactly one of each, start first. Fix them by hand (or remove both and the text between), then run this again." >&2
+    exit 1
+  fi
   awk -v section="$section" '
     /<!-- parallel-delivery:start -->/ { print section; skip = 1; next }
     /<!-- parallel-delivery:end -->/ { skip = 0; next }
-    !skip { print }' "$agents" > "$agents.new" && mv "$agents.new" "$agents"
+    !skip { print }' "$agents" > "$agents.new"
+  # Write through the file (not mv), so an AGENTS.md that is a link stays a link.
+  cat "$agents.new" > "$agents" && rm -f "$agents.new"
   echo "Updated the section in AGENTS.md"
 else
   { [ -f "$agents" ] && [ -s "$agents" ] && printf '\n'; printf '%s\n' "$section"; } >> "$agents"
   echo "Added a section to AGENTS.md"
 fi
 # Keep the file's own line endings: a Windows (CRLF) AGENTS.md stays CRLF on every line.
-if [ "$crlf" = 1 ]; then sed 's/\r*$/\r/' "$agents" > "$agents.new" && mv "$agents.new" "$agents"; fi
+if [ "$crlf" = 1 ]; then
+  awk '{ sub(/\r*$/, ""); printf "%s\r\n", $0 }' "$agents" > "$agents.new" && cat "$agents.new" > "$agents" && rm -f "$agents.new"
+fi
 
 attributes="$target/.gitattributes"
 rule='*.sh text eol=lf'
-if ! { [ -f "$attributes" ] && grep -qxF "$rule" "$attributes"; }; then
-  printf '%s\n' "$rule" >> "$attributes"
+if ! { [ -f "$attributes" ] && tr -d '\r' < "$attributes" | grep -qxF "$rule"; }; then
+  eol='\n'
+  if [ -f "$attributes" ] && [ "$(tr -cd '\r' < "$attributes" | wc -c)" -gt 0 ]; then eol='\r\n'; fi
+  # A last line without its newline would otherwise get the rule glued onto it.
+  if [ -s "$attributes" ] && [ -n "$(tail -c 1 "$attributes")" ]; then printf "$eol" >> "$attributes"; fi
+  printf "%s$eol" "$rule" >> "$attributes"
   echo "Added '$rule' to .gitattributes (shell scripts keep LF line endings on Windows)"
 fi
 if git -C "$target" check-ignore -q .claude/skills/parallel-delivery/SKILL.md; then

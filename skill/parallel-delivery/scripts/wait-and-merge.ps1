@@ -1,6 +1,7 @@
-# Wait for a pull request's checks, then squash-merge it into the working branch, and optionally redeploy the test
+# Wait for a pull request's checks, then merge it (squash by default) into the working branch, and optionally redeploy the test
 # server. Refuses the release branch, a failing or missing check, a conflict, and a commit pushed while waiting.
-# Reads delivery.yml. Needs git and gh.
+# Reads delivery.yml. Needs git, gh and PowerShell 7.
+#Requires -Version 7
 param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [switch]$Help)
 $ErrorActionPreference = 'Stop'
 if ($Help -or -not $Pr) {
@@ -12,6 +13,7 @@ Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait]
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
 then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks.
 Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the working branch fails its checks,
 4 merged but the working branch was not checked, so nothing was deployed.
 
@@ -36,6 +38,9 @@ function Get-Setting([string]$Key) {
   return (($line -replace "^$Key\s*:\s*", '') -replace '\s+#.*$', '').Trim()
 }
 $working = Get-Setting 'working_branch'; $release = Get-Setting 'release_branch'
+$method = Get-Setting 'merge_method'; if (-not $method) { $method = 'squash' }
+if ($method -notin 'squash', 'merge', 'rebase') { Stop-With "merge_method in delivery.yml is '$method': use squash, merge or rebase." }
+$timeoutMin = 60; $t = Get-Setting 'checks_timeout_minutes'; if ($t -match '^\d+$') { $timeoutMin = [int]$t }
 
 $view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid' | ConvertFrom-Json
 $head = $view.headRefOid
@@ -57,9 +62,17 @@ foreach ($i in 1..12) {
 }
 if ($count -eq 0) { Stop-With "No check has run on #${Pr}: not merging." }
 
+# Wait until no check is pending or one has failed, for at most checks_timeout_minutes: a stuck or queued check would
+# otherwise keep the coordinator waiting forever. Whatever is still pending then is named below and nothing merges.
 if (-not $NoWait) {
-  "Waiting for the checks of #$Pr..."
-  & gh pr checks $Pr --watch --fail-fast --interval 20 *> $null
+  "Waiting for the checks of #$Pr (at most $timeoutMin minutes)..."
+  $deadline = (Get-Date).AddMinutes($timeoutMin)
+  while ($true) {
+    $line = Get-Checks '"WAIT \([.[] | select(.bucket == "pending")] | length) \([.[] | select(.bucket == "fail" or .bucket == "cancel")] | length)"'
+    if ($line -notmatch '^WAIT (\d+) (\d+)$' -or $Matches[1] -eq '0' -or $Matches[2] -ne '0') { break }
+    if ((Get-Date) -ge $deadline) { [Console]::Error.WriteLine("Stopped waiting after $timeoutMin minutes."); break }
+    Start-Sleep -Seconds 20
+  }
 }
 $line = Get-Checks '"BAD " + ([.[] | select(.bucket != "pass" and .bucket != "skipping") | "\(.name): \(.bucket)"] | join(", "))'
 if ($line -notmatch '^BAD ?(.*)$') { Stop-With "Could not read the checks of #${Pr}: not merging." }
@@ -81,9 +94,15 @@ $mergedFiles = @((Invoke-Gh pr view $Pr --json files | ConvertFrom-Json).files |
 
 # --match-head-commit: GitHub refuses the merge if the branch moved after these checks. A branch that is only behind
 # merges, unless the repository requires branches to be up to date: only then is it refused, and that is explained.
-& gh pr merge $Pr --squash --delete-branch --match-head-commit $head
-if ($LASTEXITCODE -ne 0) {
-  $code = $LASTEXITCODE
+& gh pr merge $Pr "--$method" --delete-branch --match-head-commit $head
+$code = $LASTEXITCODE
+# gh also deletes the local branch, which fails while a worktree still has it checked out: the merge itself may have
+# happened, so GitHub's answer decides.
+if ($code -ne 0 -and "$(& gh pr view $Pr --json state --jq '"STATE \(.state)"' 2>$null | Select-Object -First 1)" -eq 'STATE MERGED') {
+  [Console]::Error.WriteLine("gh reported an error after merging #$Pr (exit $code), most likely deleting its branch; GitHub shows it merged.")
+  $code = 0
+}
+if ($code -ne 0) {
   if ($now.mergeStateStatus -eq 'BEHIND') {
     Stop-With "GitHub refused #${Pr}: it is behind $working and the repository requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
   }

@@ -2,9 +2,11 @@
 name: parallel-delivery
 description: >-
   Run a project as small stories built in parallel, each reviewed, merged only when its checks pass, and deployed to
-  the test server, with plain status reports. Use when asked to plan work into stories or issues, to run or split
-  stories across sessions, to review or merge pull requests, to redeploy the test server after a merge, to say how much
-  is done and what is left, or to write a message or task list for testers or teammates.
+  the test server, with plain status reports. Use in a project that has a delivery.yml at its root, or when asked to
+  set up parallel delivery: to plan work into stories or issues, to run or split stories across sessions, to review or
+  merge pull requests, to redeploy the test server after a merge, to say how much is done and what is left, or to
+  write a message or task list for testers or teammates. Without a delivery.yml, ordinary requests such as "review
+  this pull request" are not for this skill.
 ---
 
 # Parallel delivery
@@ -16,14 +18,23 @@ person in charge always knows what is done, what is left for them, and what wait
 ## Before anything: the project's settings
 
 Read `delivery.yml` at the repository root. It names the branches, the check command, who may merge where, the labels,
-the shared files, the data rules and the test server. If it is missing, run the installer again or copy
-`delivery.example.yml` from this skill's folder, fill it in with the user, and stop until it is filled. Project rules
-in `AGENTS.md` (or `CLAUDE.md`) come first; this skill never overrides them.
+the shared files, the data rules and the test server. If there is none, the project does not use this skill: do what
+was asked in the ordinary way and do not mention the skill. Only when the user asks to set up parallel delivery, copy
+`delivery.example.yml` from this skill's folder to `delivery.yml` at the root and fill it in with them before anything
+else. Project rules in `AGENTS.md` (or `CLAUDE.md`) come first; this skill never overrides them.
+
+**Paths in this skill.** `scripts/`, `references/`, `templates/` and `delivery.example.yml` are in this skill's own
+folder (the one holding this file, such as `.claude/skills/parallel-delivery/` or `.agents/skills/parallel-delivery/`),
+not the project's folders of the same name. Run the scripts with the project root as the working directory, for
+example `bash .claude/skills/parallel-delivery/scripts/status.sh`. The `.ps1` versions need PowerShell 7 (`pwsh`), not
+Windows PowerShell; where only Windows PowerShell is installed, use the `.sh` versions in Git Bash.
 
 ## Before starting stories: pre-flight
 
-Run `scripts/preflight.sh` (or `preflight.ps1`) from the project before the first story of a delivery run, and again
-when a session is blocked, a tool or model joins, or the user fixed something it reported. A FAIL outside the `agent`
+Run `scripts/preflight.sh` (or `preflight.ps1`) before the first story of a delivery run, and again when a session is
+blocked, a tool or model joins, or the user fixed something it reported. The full run starts a small real task in each
+agent tool, which spends a little of its allowance: say so the first time, and use `--quick` (`-Quick`) when only
+installs and sign-ins need checking. A FAIL outside the `agent`
 lines stops the run until fixed; an agent or model that FAILs gets no jobs until it passes. Tell the user each fix it
 names; never apply one that needs their yes. Read `references/preflight.md` the first time.
 
@@ -57,8 +68,8 @@ Do the stage the request needs; a request like "build these stories" runs 2 to 6
 4. **Review.** Before merge, someone who did not write it reviews the diff: another agent session given the diff and the
    story, not the builder's summary, or a person. Real defects are fixed on the branch and checked again. Read
    `references/review.md` when reviewing.
-5. **Merge.** When every check passes and review is done: squash-merge into the working branch and delete the branch
-   (`scripts/wait-and-merge`). The script then names the open pull requests that change the same files, and runs
+5. **Merge.** When every check passes and review is done: merge into the working branch (squash unless
+   `merge_method` says otherwise) and delete the branch (`scripts/wait-and-merge`). The script then names the open pull requests that change the same files, and runs
    `check_command` on the working branch. If that fails, nothing else merges or deploys until a pull request (a
    revert or a fix) makes it green again.
 6. **Deploy and verify.** After each merge whose working-branch check passed, redeploy the test server with
@@ -76,7 +87,8 @@ Do the stage the request needs; a request like "build these stories" runs 2 to 6
 
 ## When the agent can start other sessions
 
-Claude Code in the desktop app can start sessions and subagents; Codex can run `codex exec` in another worktree. Use
+Claude Code can start subagents (and, in the desktop app, whole sessions); Codex can run `codex exec` in another
+worktree. Use
 them for stories that passed the split test in stage 2, give each a brief that stands alone (the issue, the branch,
 the shared files it may touch, the check command, what done looks like, and the agent tool, model and effort you chose
 for it), and stay the coordinator: you review, merge and deploy. You choose the tool, model and effort for every build,

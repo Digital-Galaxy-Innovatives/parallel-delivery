@@ -220,6 +220,13 @@ for (const kind of ['sh', 'ps1']) {
       });
     }
 
+    // A tool that waits at --version (a custom tool that starts interactively) is stopped, not waited for forever.
+    scenario('version_hang_is_stopped', agentsOpts('codex', { codex: 'versionhang' }, '', 3), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent codex: codex --version gave no answer within 3 s/m);
+    });
+
     // gh's own "Failed to log in" inside a probe is not the agent tool's sign-in; gemini has no sign-in check of its own.
     scenario('gh_signin_not_tool', agentsOpts('gemini', { gemini: 'ghsignin' }), (p) => {
       const r = p.run();

@@ -1,0 +1,7 @@
+node_modules/
+# Local agent working folders
+.superpowers/
+# Configuration and device tokens of a local monitor or hub: never commit them
+agent-monitor.config.json
+hub.config.json
+hub-devices.json
