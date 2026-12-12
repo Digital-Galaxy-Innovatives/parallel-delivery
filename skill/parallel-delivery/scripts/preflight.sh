@@ -194,8 +194,11 @@ bounded() { # seconds command...
   local secs=$1 out pid start rc
   shift
   out=$(mktemp)
+  # Its own process group (set -m), so kill_tree stops what it started too, not only the launcher.
+  set -m
   "$@" </dev/null >"$out" 2>&1 &
   pid=$!
+  set +m
   start=$SECONDS
   while kill -0 "$pid" 2>/dev/null; do
     if [ $((SECONDS - start)) -ge "$secs" ]; then
@@ -248,10 +251,12 @@ ci() {
 # The monitor's redaction rules (monitor/src/util.js SECRET_RULES), in portable sed -E (no lookahead: the text is
 # redacted once). A private key's lines between its BEGIN and END lines are dropped.
 redact() {
-  local B='(^|[^A-Za-z0-9_])' words="" w auth bearer
+  local B='(^|[^A-Za-z0-9_])' words="" flags w auth bearer
   for w in password passwd pwd secret token api+key apikey access+key private+key client+secret auth; do
     ci "$w"; words="$words${words:+|}${REPLY//+/[_-]?}"
   done
+  # As a flag name, a bare "auth" would also catch --author.
+  ci 'auth+token'; flags="${words%|*}|${REPLY//+/[_-]?}"
   ci authorization; auth=$REPLY
   ci bearer; bearer=$REPLY
   sed -E \
@@ -272,10 +277,10 @@ redact() {
     -e "s/${B}eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/\1[redacted-jwt]/g" \
     -e "s/(${auth}[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^[:space:]\"',;]+([[:space:]]+[^[:space:]\"',;]+)?/\1[redacted]/g" \
     -e "s/(${bearer}[[:space:]]+)[A-Za-z0-9._~+\/=-]{16,}/\1[redacted]/g" \
-    -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^[:space:]:@/]+:[^[:space:]@/]+@#\1[redacted]@#g" \
+    -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^[:space:]:@/]+:[^[:space:]@]+@#\1[redacted]@#g" \
     -e "s/([[:space:]](-u|--user)[[:space:]=]*[\"']?)[^[:space:]\"':]+:[^[:space:]\"']+/\1[redacted]/g" \
     -e "s/(mysql(dump|admin)?[[:space:]][^|;&]*[[:space:]]-p)[^[:space:]-][^[:space:]]*/\1[redacted]/g" \
-    -e "s/([[:space:]]--?(with-)?(${words})[A-Za-z0-9_-]*([[:space:]]+|=)[\"']?)[^[:space:]\"'[][^[:space:]\"']*/\1[redacted]/g" \
+    -e "s/([[:space:]]--?(with-)?(${flags})[A-Za-z0-9_-]*([[:space:]]+|=)[\"']?)[^[:space:]\"'[][^[:space:]\"']*/\1[redacted]/g" \
     -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}[][^][:space:]\"',;)}]{3,}/\1[redacted]/g"
 }
 # The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
@@ -306,13 +311,13 @@ build_cmd() { # template model
 }
 
 # Stop a probe and everything it started: on Windows through the process's Windows pid, elsewhere its process group.
+# Both, on Windows: taskkill stops the Windows programs, the process group the Git Bash ones (an MSYS sh's children).
 kill_tree() {
   if [ -r "/proc/$1/winpid" ] && has taskkill; then
     taskkill //T //F //PID "$(cat "/proc/$1/winpid")" >/dev/null 2>&1
-  else
-    kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
-    sleep 1; kill -KILL -- "-$1" 2>/dev/null
   fi
+  kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
+  sleep 1; kill -KILL -- "-$1" 2>/dev/null
   kill -KILL "$1" 2>/dev/null
   return 0
 }

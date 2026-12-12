@@ -42,6 +42,7 @@ method=$(get merge_method); method=${method:-squash}
 case "$method" in squash|merge|rebase) ;; *) die "merge_method in delivery.yml is '$method': use squash, merge or rebase." ;; esac
 timeout_min=$(get checks_timeout_minutes)
 case "$timeout_min" in ''|*[!0-9]*) timeout_min=60 ;; esac
+timeout_min=$((10#$timeout_min))   # 08 is eight, not an octal error
 
 view=$(gh pr view "$pr" --json state,baseRefName,headRefOid --jq '"\(.state) \(.baseRefName) \(.headRefOid)"') ||
   die "Could not read #$pr."
@@ -70,14 +71,17 @@ done
 if [ "$wait" = 1 ]; then
   echo "Waiting for the checks of #$pr (at most $timeout_min minutes)..."
   deadline=$((SECONDS + timeout_min * 60))
+  misses=0
   while :; do
     line=$(checks '"WAIT \([.[] | select(.bucket == "pending")] | length) \([.[] | select(.bucket == "fail" or .bucket == "cancel")] | length)"' | head -1)
     case "$line" in
       "WAIT 0 "*) break ;;
       WAIT\ *\ 0) ;;
       WAIT\ *) break ;;
-      *) break ;;
+      # gh failed to answer: a network blip should not end a long wait, three in a row do.
+      *) misses=$((misses + 1)); [ "$misses" -lt 3 ] || break ;;
     esac
+    case "$line" in WAIT\ *) misses=0 ;; esac
     if [ "$SECONDS" -ge "$deadline" ]; then echo "Stopped waiting after $timeout_min minutes." >&2; break; fi
     sleep 20
   done
@@ -111,7 +115,7 @@ if [ "$code" != 0 ]; then
   # gh also deletes the local branch, which fails while a worktree still has it checked out: the merge itself may
   # have happened, so GitHub's answer decides.
   if [ "$(gh pr view "$pr" --json state --jq '"STATE \(.state)"' 2>/dev/null | head -1)" = "STATE MERGED" ]; then
-    echo "gh reported an error after merging #$pr (exit $code), most likely deleting its branch; GitHub shows it merged." >&2
+    echo "gh reported an error after merging #$pr (exit $code), most likely deleting its branch; GitHub shows it merged. If its branch is still on GitHub, delete it there." >&2
   else
     [ "$merge_state" != "BEHIND" ] || die "GitHub refused #$pr: it is behind $working and the repository requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
     die "The merge of #$pr failed (exit $code)."

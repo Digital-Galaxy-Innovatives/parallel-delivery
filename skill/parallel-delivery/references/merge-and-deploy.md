@@ -12,7 +12,7 @@ run from the project root, does the safe sequence:
    GitHub takes a few seconds to work that out: the script waits up to 15 seconds for its answer;
 4. merges exactly the commit whose checks passed (`--match-head-commit`), by `merge_method` (default `squash`), and
    deletes the branch. If gh reports an error after GitHub has merged (deleting a local branch a worktree still holds),
-   the script carries on. A branch that
+   the script carries on; the branch may then still be on GitHub, to delete there. A branch that
    is only behind merges as it is; if GitHub refuses it because the repository requires branches to be up to date,
    the script says so (see below);
 5. names the open pull requests into the working branch that change a file this one changed: only those need

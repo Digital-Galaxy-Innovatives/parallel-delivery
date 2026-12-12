@@ -76,9 +76,12 @@ if ($missing) {
 $working = Get-Setting 'working_branch'; if (-not $working) { $working = 'dev' }
 
 # ---- 2. git ----
-# No credential prompt: a dialog waiting for a password would stop pre-flight with no message.
+# No credential prompt: a dialog waiting for a password would stop pre-flight with no message. Put back after, as a
+# script run in the user's own pwsh session changes that session's environment.
+$saved = $env:GIT_TERMINAL_PROMPT, $env:GCM_INTERACTIVE
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
-git -C $root ls-remote --exit-code origin "refs/heads/$working" *> $null
+try { git -C $root ls-remote --exit-code origin "refs/heads/$working" *> $null }
+finally { $env:GIT_TERMINAL_PROMPT, $env:GCM_INTERACTIVE = $saved }
 if ($LASTEXITCODE -eq 0) { Write-Line OK git "origin answers and has $working" }
 else { Write-Line FAIL git "origin does not answer, or has no branch $working" 'check the remote (git remote -v), the network, and working_branch' }
 
@@ -217,6 +220,8 @@ $Prompt = 'In this folder: run `git status --short` and `node --version` (if `no
 
 # The monitor's redaction rules (monitor/src/util.js SECRET_RULES).
 $SecretName = 'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth'
+$FlagName = $SecretName -replace '\|auth$', '|auth[_-]?token'
+$Done = '(?!\[redacted|(?:Basic|Bearer|Token|Digest|Negotiate)\s+\[redacted)'
 $Redactions = @(
   @('(?m)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)', '[redacted-private-key]'),
   @('\bsk-(?:ant|proj|svcacct|admin|or-v1)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}', '[redacted-key]'),
@@ -234,11 +239,11 @@ $Redactions = @(
   @('\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[redacted-jwt]'),
   @('(?i)(\bAuthorization["'']?\s*[:=]\s*["'']?(?:(?:Basic|Bearer|Token|Digest|Negotiate)\s+)?)(?!\[redacted)[^\s"'',;]+', '$1[redacted]'),
   @('(?i)(\bBearer\s+)(?!\[redacted)[A-Za-z0-9._~+/=-]{16,}', '$1[redacted]'),
-  @('(?i)\b([a-z][a-z0-9+.-]*://)[^\s:@/]+:[^\s@/]+@', '$1[redacted]@'),
+  @('(?i)\b([a-z][a-z0-9+.-]*://)[^\s:@/]+:[^\s@]+@', '$1[redacted]@'),
   @('(\s(?:-u|--user)[\s=]*["'']?)(?!\[redacted)[^\s"'':]+:[^\s"'']+', '$1[redacted]'),
   @('(\bmysql(?:dump|admin)?\b[^\n|;&]*?\s-p)(?!\[redacted)[^\s-]\S*', '$1[redacted]'),
-  @("(?i)(\s--?(?:with-)?(?:$SecretName)[A-Za-z0-9_-]*(?:\s+|=)[""']?)(?!\[redacted)[^\s""']+", '$1[redacted]'),
-  @("(?i)((?:$SecretName)[A-Za-z0-9_]*[""']?\s*[:=]\s*[""']?)(?!\[redacted)[^\s""',;)}\]]{4,}", '$1[redacted]')
+  @("(?i)(\s--?(?:with-)?(?:$FlagName)[A-Za-z0-9_-]*(?:\s+|=)[""']?)(?!\[redacted)[^\s""']+", '$1[redacted]'),
+  @("(?i)((?:$SecretName)[A-Za-z0-9_]*[""']?\s*[:=]\s*[""']?)$Done[^\s""',;)}\]]{4,}", '$1[redacted]')
 )
 function Get-Redacted([string]$Text) { foreach ($r in $Redactions) { $Text = [regex]::Replace($Text, $r[0], $r[1]) }; $Text }
 # The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.

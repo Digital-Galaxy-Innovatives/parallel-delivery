@@ -8,6 +8,10 @@ const { fileURLToPath } = require('node:url');
 // skips text an earlier rule already replaced, so redact() can run twice on the same text.
 const SECRET_NAME =
   'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth';
+// As a flag name, a bare "auth" would also catch --author.
+const FLAG_NAME = SECRET_NAME.replace(/\|auth$/, '|auth[_-]?token');
+// A value already replaced, alone or after its Authorization scheme, is not replaced again.
+const DONE = '(?!\\[redacted|(?:Basic|Bearer|Token|Digest|Negotiate)\\s+\\[redacted)';
 const SECRET_RULES = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted-private-key]'],
   // these keys' bodies contain hyphens (sk-ant-api03-…, sk-proj-…): with a digit, so most branch names survive
@@ -32,19 +36,19 @@ const SECRET_RULES = [
   ],
   [/(\bBearer\s+)(?!\[redacted)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[redacted]'],
   // user:password@ in any URL (postgres://, https://, redis://, …)
-  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]+@/gi, '$1[redacted]@'],
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@]+@/gi, '$1[redacted]@'],
   // curl -u user:password, --user user:password
   [/(\s(?:-u|--user)[\s=]*["']?)(?!\[redacted)[^\s"':]+:[^\s"']+/g, '$1[redacted]'],
   // mysql -pPASSWORD (the password is glued to the flag)
   [/(\bmysql(?:dump|admin)?\b[^\n|;&]*?\s-p)(?!\[redacted)[^\s-][^\s]*/g, '$1[redacted]'],
   // a secret passed as a flag value: --password hunter2, --api-key=…, --with-token X
   [
-    new RegExp(`(\\s--?(?:with-)?(?:${SECRET_NAME})[A-Za-z0-9_-]*(?:\\s+|=)["']?)(?!\\[redacted)[^\\s"']+`, 'gi'),
+    new RegExp(`(\\s--?(?:with-)?(?:${FLAG_NAME})[A-Za-z0-9_-]*(?:\\s+|=)["']?)(?!\\[redacted)[^\\s"']+`, 'gi'),
     '$1[redacted]',
   ],
   // NAME=value, "name": "value", name: value
   [
-    new RegExp(`((?:${SECRET_NAME})[A-Za-z0-9_]*["']?\\s*[:=]\\s*["']?)(?!\\[redacted)[^\\s"',;)}\\]]{4,}`, 'gi'),
+    new RegExp(`((?:${SECRET_NAME})[A-Za-z0-9_]*["']?\\s*[:=]\\s*["']?)${DONE}[^\\s"',;)}\\]]{4,}`, 'gi'),
     '$1[redacted]',
   ],
 ];

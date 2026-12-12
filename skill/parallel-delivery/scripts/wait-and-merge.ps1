@@ -67,9 +67,13 @@ if ($count -eq 0) { Stop-With "No check has run on #${Pr}: not merging." }
 if (-not $NoWait) {
   "Waiting for the checks of #$Pr (at most $timeoutMin minutes)..."
   $deadline = (Get-Date).AddMinutes($timeoutMin)
+  $misses = 0
   while ($true) {
     $line = Get-Checks '"WAIT \([.[] | select(.bucket == "pending")] | length) \([.[] | select(.bucket == "fail" or .bucket == "cancel")] | length)"'
-    if ($line -notmatch '^WAIT (\d+) (\d+)$' -or $Matches[1] -eq '0' -or $Matches[2] -ne '0') { break }
+    if ($line -match '^WAIT (\d+) (\d+)$') {
+      $misses = 0
+      if ($Matches[1] -eq '0' -or $Matches[2] -ne '0') { break }
+    } elseif (++$misses -ge 3) { break }   # gh failed to answer: a network blip should not end a long wait
     if ((Get-Date) -ge $deadline) { [Console]::Error.WriteLine("Stopped waiting after $timeoutMin minutes."); break }
     Start-Sleep -Seconds 20
   }
@@ -99,7 +103,7 @@ $code = $LASTEXITCODE
 # gh also deletes the local branch, which fails while a worktree still has it checked out: the merge itself may have
 # happened, so GitHub's answer decides.
 if ($code -ne 0 -and "$(& gh pr view $Pr --json state --jq '"STATE \(.state)"' 2>$null | Select-Object -First 1)" -eq 'STATE MERGED') {
-  [Console]::Error.WriteLine("gh reported an error after merging #$Pr (exit $code), most likely deleting its branch; GitHub shows it merged.")
+  [Console]::Error.WriteLine("gh reported an error after merging #$Pr (exit $code), most likely deleting its branch; GitHub shows it merged. If its branch is still on GitHub, delete it there.")
   $code = 0
 }
 if ($code -ne 0) {

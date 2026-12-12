@@ -5,7 +5,8 @@
 - **Secrets:** the monitor's redactor now catches real-format Anthropic and OpenAI project keys (with hyphens),
   GitLab, npm, Hugging Face and Google keys, private keys, Slack webhooks, `Authorization: Basic`, secrets passed as
   flags (`--password x`, `--api-key x`, `--with-token x`), `curl -u user:pass`, `mysql -pPASS` and credentials in any
-  URL. Redacting twice no longer leaves `[redacted]]]`. Pre-flight's own redaction of probe output uses the same rules.
+  URL (passwords may contain `/`). `--author` and an `Authorization` header's scheme are kept. Redacting twice no
+  longer leaves `[redacted]]]`. Pre-flight's own redaction of probe output uses the same rules.
 - **Installers:** `install.ps1` no longer garbles non-ASCII text in `AGENTS.md` under Windows PowerShell 5.1. Both
   installers refuse an `AGENTS.md` whose markers are missing, doubled or out of order instead of deleting text, add the
   `.gitattributes` rule on its own line when the file has no final newline (and only once in a CRLF file), refuse a
@@ -15,13 +16,16 @@
   branch), and reads a `delivery.yml` with Windows line endings correctly on Linux and macOS. On Linux its list of
   pull requests to bring up to date no longer reads `#8 , a.js` (gawk and mawk). `preflight` gives each
   tool's `--version` and sign-in check a time limit, never waits on a git credential prompt, and no longer stops under
-  macOS's bash 3.2 when `agents:` is empty. The skill's PowerShell scripts state that they need PowerShell 7.
+  macOS's bash 3.2 when `agents:` is empty; a tool that hangs is stopped with everything it started, in Git Bash too.
+  `preflight.ps1` run from your own pwsh puts git's credential settings back afterwards. `wait-and-merge` keeps waiting
+  through a failed read of the checks (three in a row end it) and reads `checks_timeout_minutes: 08` as eight. The
+  skill's PowerShell scripts state that they need PowerShell 7.
 - **The skill** applies only in a project with a `delivery.yml` (or when asked to set it up), so installed for every
   project it leaves ordinary pull request reviews alone. It says where its scripts are once installed, and that a full
   pre-flight spends a little of each agent's allowance.
 - **Repository:** MIT `LICENSE`, `SECURITY.md`, `.gitignore`, CI on Linux, macOS and Windows, executable bits on the
   `.sh` files, and a README with requirements and a first run. A monitor test that failed about one run in four no
-  longer races the reporter.
+  longer races the reporter, and its Windows-only path checks run only on Windows: the monitor's tests pass on Linux.
 
 - `dev` is now the working branch: changes merge there by pull request, and `main` takes releases only.
 - New `CONTRIBUTING.md`: one change per issue, branch and worktree; the areas that can be built in parallel; the
