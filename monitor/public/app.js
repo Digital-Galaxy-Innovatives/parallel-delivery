@@ -134,15 +134,48 @@
   }
   const pose = (e) => `${e.s.agent}|${e.state}`;
 
+  const FOCUSABLE = 'button:not([disabled]), [tabindex="0"], a[href], input, select';
+  /** The element to focus in `n`: `n` itself when it takes focus, else its first focusable child. */
+  const focusIn = (n) => (n.matches(FOCUSABLE) ? n : n.querySelector(FOCUSABLE));
+  /** Focuses the first candidate that is shown and takes focus. */
+  function focusFirst(candidates) {
+    for (const el of candidates) {
+      if (!el || !el.isConnected || !el.getClientRects().length) continue;
+      el.focus({ preventScroll: true });
+      if (document.activeElement === el) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Focus is inside `leaving`, which is about to be removed from `parent` (a session that finished
+   * and went to the shelf, or left the summary filter). Removing it would send focus to <body>, so
+   * move it first: the next or previous sibling that stays, else the room's shelf button, else the
+   * room's heading, else <main>.
+   */
+  function rehomeFocus(parent, leaving, want) {
+    const sibs = [...parent.children];
+    const i = sibs.indexOf(leaving);
+    const stays = (n) => want.has(n) && n.parentNode === parent;
+    const after = sibs.slice(i + 1).filter(stays).map(focusIn);
+    const before = sibs.slice(0, i).filter(stays).reverse().map(focusIn);
+    const room = parent.closest('.room');
+    focusFirst([...after, ...before, room && room.querySelector('.shelf-btn'), room && room.querySelector('h2'), $('#main')]);
+  }
+
   /**
    * Puts `desired` in `parent` in that order, moving only the nodes that are out of place. The node
    * holding focus is never moved (moving a node detaches it, which sends focus to <body>): the
-   * others are arranged around it.
+   * others are arranged around it. If the node holding focus is being removed, focus moves to a
+   * neighbour first (rehomeFocus).
    */
   function syncChildren(parent, desired) {
     const cur = parent.children;
     if (cur.length === desired.length && desired.every((n, i) => cur[i] === n)) return;
     const want = new Set(desired);
+    const focused = document.activeElement;
+    const leaving = [...cur].find((c) => !want.has(c) && c.contains(focused));
+    if (leaving) rehomeFocus(parent, leaving, want);
     for (const c of [...cur]) if (!want.has(c)) c.remove();
     const active = document.activeElement;
     const at = desired.findIndex((n) => n.parentNode === parent && n.contains(active));
@@ -413,7 +446,7 @@
 
   function room(project) {
     const id = `room-${++uid}`;
-    const name = h('h2', { id, text: project });
+    const name = h('h2', { id, tabindex: '-1', text: project }); // focusable from script only (rehomeFocus)
     const line = h('span', { class: 'room-line' });
     const desks = h('div', { class: 'desks' });
     const bots = h('span', { class: 'shelf-bots', 'aria-hidden': 'true' });
@@ -428,16 +461,19 @@
         setText(line, V.roomLine(r.counts));
         const open = !direct && state.expanded.has(project);
         const list = direct || open ? r.active.concat(r.shelf) : r.active;
-        desks.hidden = !list.length;
-        syncChildren(desks, list.map(deskNode));
+        // The shelf first: a focused desk that leaves for the shelf hands its focus to the shelf
+        // button when no desk is left, so the button must already be shown.
         shelf.hidden = direct || !r.shelf.length;
-        if (shelf.hidden) return;
-        syncChildren(bots, open ? [] : r.shelf.slice(0, SHELF_ROBOTS).map(mini));
-        const parts = [r.counts.idle ? `${r.counts.idle} idle` : null, r.counts.done ? `${r.counts.done} finished` : null].filter(Boolean);
-        setText(text, parts.join(' · ') + ' ·');
-        setText(btn, open ? 'hide' : 'show');
-        setAttr(btn, 'aria-expanded', String(open));
-        setAttr(btn, 'aria-label', `${open ? 'Hide' : 'Show'} the idle and finished sessions in ${project}`);
+        if (!shelf.hidden) {
+          syncChildren(bots, open ? [] : r.shelf.slice(0, SHELF_ROBOTS).map(mini));
+          const parts = [r.counts.idle ? `${r.counts.idle} idle` : null, r.counts.done ? `${r.counts.done} finished` : null].filter(Boolean);
+          setText(text, parts.join(' · ') + ' ·');
+          setText(btn, open ? 'hide' : 'show');
+          setAttr(btn, 'aria-expanded', String(open));
+          setAttr(btn, 'aria-label', `${open ? 'Hide' : 'Show'} the idle and finished sessions in ${project}`);
+        }
+        syncChildren(desks, list.map(deskNode));
+        desks.hidden = !list.length; // after the sync, so focus has left a desk before its list is hidden
       },
     };
   }
