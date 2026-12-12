@@ -6,7 +6,8 @@
 # Without the skill's files beside it, it downloads them from the project's .agents/skills/log-defect.
 set -euo pipefail
 
-if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+if [ $# -lt 1 ]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; fi
 repo="$1"; form="${2:-.github/ISSUE_TEMPLATE/defect.yml}"; guide="${3:-}"
 case "$repo$form$guide" in *[[:space:]]*) echo "The repository, form and guide paths must not contain spaces." >&2; exit 1;; esac
 claude_skills="${CLAUDE_SKILLS:-$HOME/.claude/skills}"; agents_skills="${AGENTS_SKILLS:-$HOME/.agents/skills}"

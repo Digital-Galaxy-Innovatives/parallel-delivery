@@ -2,6 +2,7 @@
 # Reads delivery.yml. Checks the settings, git, GitHub, labels, the check and deploy commands, the test server and the
 # agent monitor, then each agent: installed, signed in, and a small real run in a throwaway worktree (the probe).
 # It reports and suggests fixes; it never installs, updates, signs in, changes a setting or pushes.
+#Requires -Version 7
 param([switch]$Quick, [string]$Agent = '', [switch]$RunCheck, [switch]$Help)
 $ErrorActionPreference = 'Continue'
 if ($Help) {
@@ -75,7 +76,12 @@ if ($missing) {
 $working = Get-Setting 'working_branch'; if (-not $working) { $working = 'dev' }
 
 # ---- 2. git ----
-git -C $root ls-remote --exit-code origin "refs/heads/$working" *> $null
+# No credential prompt: a dialog waiting for a password would stop pre-flight with no message. Put back after, as a
+# script run in the user's own pwsh session changes that session's environment.
+$saved = $env:GIT_TERMINAL_PROMPT, $env:GCM_INTERACTIVE
+$env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+try { git -C $root ls-remote --exit-code origin "refs/heads/$working" *> $null }
+finally { $env:GIT_TERMINAL_PROMPT, $env:GCM_INTERACTIVE = $saved }
 if ($LASTEXITCODE -eq 0) { Write-Line OK git "origin answers and has $working" }
 else { Write-Line FAIL git "origin does not answer, or has no branch $working" 'check the remote (git remote -v), the network, and working_branch' }
 
@@ -154,34 +160,90 @@ $BuiltinRun = @{
   opencode = 'opencode run -m {model}'
 }
 $SigninFix = @{ claude = 'claude auth login'; codex = 'codex login'; gemini = 'gemini (sign in when it asks)'; opencode = 'opencode auth login' }
-# 0 signed in, 1 not, 2 the tool cannot say without a run.
+# Runs a program with no input and a time limit, stopping it and everything it started when the time runs out.
+# Returns @{ Code; Text; TimedOut }. A .ps1 (as npm installs next to the .cmd) runs in a fresh pwsh, so it can be timed
+# and stopped like a program.
+function Invoke-Bounded([string[]]$Words, [int]$Seconds, [string]$Dir = '') {
+  $cmd = Get-Command $Words[0] -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $cmd) { return @{ Code = 127; Text = "$($Words[0]): not found"; TimedOut = $false } }
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  if ($cmd.CommandType -eq 'ExternalScript') {
+    $psi.FileName = (Get-Process -Id $PID).Path
+    foreach ($a in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $cmd.Source) { $psi.ArgumentList.Add($a) }
+  } else { $psi.FileName = $cmd.Source }
+  foreach ($a in ($Words | Select-Object -Skip 1)) { $psi.ArgumentList.Add($a) }
+  if ($Dir) { $psi.WorkingDirectory = $Dir }
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $p.StandardInput.Close()
+  $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+  $timed = -not $p.WaitForExit($Seconds * 1000)
+  if ($timed) {
+    # Stop the whole tree: the tool and everything it started.
+    if ($IsWindows) { taskkill /T /F /PID $p.Id *> $null }
+    try { $p.Kill($true) } catch { }
+    [void]$p.WaitForExit(5000)
+  }
+  [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($so, $se), 5000)
+  $outText = if ($so.IsCompleted) { $so.Result } else { '' }
+  $errText = if ($se.IsCompleted) { $se.Result } else { '' }
+  $code = if ($timed) { -1 } else { $p.ExitCode }
+  return @{ Code = $code; Text = ($outText + "`n" + $errText) -replace "`r", ''; TimedOut = $timed }
+}
+# 0 signed in, 1 not, 2 the tool cannot say without a run, 3 it did not answer in time.
 function Test-SignedIn([string]$Tool) {
-  switch ($Tool) {
-    'claude' { $o = (claude auth status 2>&1) -join "`n"; if ($LASTEXITCODE -eq 0 -and $o -match '"loggedIn":\s*true') { return 0 } else { return 1 } }
-    'codex' { $o = (codex login status 2>&1) -join "`n"; if ($LASTEXITCODE -eq 0 -and $o -notmatch '(?i)not logged in') { return 0 } else { return 1 } }
-    'opencode' { opencode providers list *> $null; if ($LASTEXITCODE -eq 0) { return 0 } else { return 1 } }
+  $words = switch ($Tool) {
+    'claude' { 'claude', 'auth', 'status' }
+    'codex' { 'codex', 'login', 'status' }
+    'opencode' { 'opencode', 'providers', 'list' }
     default { return 2 }
   }
+  $r = Invoke-Bounded $words $quickS
+  if ($r.TimedOut) { return 3 }
+  $ok = switch ($Tool) {
+    'claude' { $r.Code -eq 0 -and $r.Text -match '"loggedIn":\s*true' }
+    'codex' { $r.Code -eq 0 -and $r.Text -notmatch '(?i)not logged in' }
+    default { $r.Code -eq 0 }
+  }
+  if ($ok) { 0 } else { 1 }
 }
 function Get-Note([string]$Tool) { if ($Tool -eq 'claude') { ' (command line; desktop sessions share its sign-in and models)' } else { '' } }
 
 # ---- the probe ----
 $timeoutS = 180; $t = Get-Setting 'preflight_timeout_seconds'; if ($t -match '^\d+$') { $timeoutS = [int]$t }
+# Seconds a tool gets to print its version or sign-in status.
+$quickS = [Math]::Min(30, $timeoutS)
 $repoParent = Split-Path $root -Parent; $repoName = Split-Path $root -Leaf
 $Prompt = 'In this folder: run `git status --short` and `node --version` (if `node` is missing, run `git --version`). Create a file named `preflight-probe.txt` containing `OK` and commit it with the message `preflight probe`. Run `git ls-remote origin` and `gh auth status`. Run `git push --dry-run origin HEAD:refs/heads/<branch>`. Then reply with exactly `PREFLIGHT-OK` and nothing else; if any step failed, reply `PREFLIGHT-FAILED` and the step''s error instead.'
 
-# The monitor's redaction patterns (monitor/src/util.js REDACTIONS).
+# The monitor's redaction rules (monitor/src/util.js SECRET_RULES).
+$SecretName = 'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth'
+$FlagName = $SecretName -replace '\|auth$', '|auth[_-]?token'
+$Done = '(?!\[redacted|(?:Basic|Bearer|Token|Digest|Negotiate)\s+\[redacted)'
 $Redactions = @(
-  @('\bsk-(?:ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}', '[redacted-key]'),
+  @('(?m)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)', '[redacted-private-key]'),
+  @('\bsk-(?:ant|proj|svcacct|admin|or-v1)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}', '[redacted-key]'),
+  @('\bsk-(?:live-|test-)?[A-Za-z0-9_]{20,}', '[redacted-key]'),
   @('\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}', '[redacted-key]'),
   @('\bgh[pousr]_[A-Za-z0-9]{20,}', '[redacted-token]'),
   @('\bgithub_pat_[A-Za-z0-9_]{20,}', '[redacted-token]'),
-  @('\bAKIA[0-9A-Z]{16}\b', '[redacted-key]'),
-  @('\bxox[baprs]-[A-Za-z0-9-]{10,}', '[redacted-token]'),
+  @('\bglpat-[A-Za-z0-9_-]{20,}', '[redacted-token]'),
+  @('\bnpm_[A-Za-z0-9]{36}\b', '[redacted-token]'),
+  @('\bhf_[A-Za-z0-9]{30,}', '[redacted-token]'),
+  @('\bAIza[0-9A-Za-z_-]{35}', '[redacted-key]'),
+  @('\b(?:AKIA|ASIA)[0-9A-Z]{16}\b', '[redacted-key]'),
+  @('\bxox[abeprs]-[A-Za-z0-9-]{10,}', '[redacted-token]'),
+  @('\bhttps://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+', '[redacted-webhook]'),
   @('\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[redacted-jwt]'),
-  @('(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{16,}', '$1[redacted]'),
-  @('(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://)[^\s:@/]+:[^\s@]+@', '$1[redacted]@'),
-  @('(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth)[A-Za-z0-9_]*["'']?\s*[:=]\s*["'']?)[^\s"'',;)}\]]{4,}', '$1[redacted]')
+  @('(?i)(\bAuthorization["'']?\s*[:=]\s*["'']?(?:(?:Basic|Bearer|Token|Digest|Negotiate)\s+)?)(?!\[redacted)[^\s"'',;]+', '$1[redacted]'),
+  @('(?i)(\bBearer\s+)(?!\[redacted)[A-Za-z0-9._~+/=-]{16,}', '$1[redacted]'),
+  @('(?i)\b([a-z][a-z0-9+.-]*://)[^\s:@/]+:[^\s@]+@', '$1[redacted]@'),
+  @('(\s(?:-u|--user)[\s=]*["'']?)(?!\[redacted)[^\s"'':]+:[^\s"'']+', '$1[redacted]'),
+  @('(\bmysql(?:dump|admin)?\b[^\n|;&]*?\s-p)(?!\[redacted)[^\s-]\S*', '$1[redacted]'),
+  @("(?i)(\s--?(?:with-)?(?:$FlagName)[A-Za-z0-9_-]*(?:\s+|=)[""']?)(?!\[redacted)[^\s""']+", '$1[redacted]'),
+  @("(?i)((?:$SecretName)[A-Za-z0-9_]*[""']?\s*[:=]\s*[""']?)$Done[^\s""',;)}\]]{4,}", '$1[redacted]')
 )
 function Get-Redacted([string]$Text) { foreach ($r in $Redactions) { $Text = [regex]::Replace($Text, $r[0], $r[1]) }; $Text }
 # The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
@@ -251,32 +313,8 @@ function Invoke-Probe([string]$Item, [string]$Tool, [string[]]$Words) {
     $r.Message = 'could not create the probe worktree'; $r.Fix = "check that origin/$working exists (git fetch origin)"
     $r.Output = ($out | ForEach-Object { "$_" }) -join "`n"; return $r
   }
-  $cmd = Get-Command $Words[0] -ErrorAction SilentlyContinue | Select-Object -First 1
-  $psi = [System.Diagnostics.ProcessStartInfo]::new()
-  if ($cmd.CommandType -eq 'ExternalScript') {
-    # A .ps1 (as npm installs next to the .cmd) runs in a fresh pwsh, so it can be timed and stopped like a program.
-    $psi.FileName = (Get-Process -Id $PID).Path
-    foreach ($a in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $cmd.Source) { $psi.ArgumentList.Add($a) }
-  } else { $psi.FileName = $cmd.Source }
-  foreach ($a in ($Words | Select-Object -Skip 1)) { $psi.ArgumentList.Add($a) }
-  $psi.ArgumentList.Add($Prompt.Replace('<branch>', $branch))
-  $psi.WorkingDirectory = $dir
-  $psi.UseShellExecute = $false
-  $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-  $p = [System.Diagnostics.Process]::Start($psi)
-  $p.StandardInput.Close()
-  $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
-  $timed = -not $p.WaitForExit($timeoutS * 1000)
-  if ($timed) {
-    # Stop the whole tree: the tool and everything it started.
-    if ($IsWindows) { taskkill /T /F /PID $p.Id *> $null }
-    try { $p.Kill($true) } catch { }
-    [void]$p.WaitForExit(5000)
-  }
-  [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($so, $se), 5000)
-  $text = (($so.IsCompleted ? $so.Result : '') + "`n" + ($se.IsCompleted ? $se.Result : '')) -replace "`r", ''
-  $code = if ($timed) { -1 } else { $p.ExitCode }
+  $run = Invoke-Bounded (@($Words) + $Prompt.Replace('<branch>', $branch)) $timeoutS $dir
+  $text = $run.Text; $timed = $run.TimedOut; $code = $run.Code
   $got = ((git -C $dir show HEAD:preflight-probe.txt 2>$null) -join '').Trim()
   $count = "$(git -C $dir rev-list --count "origin/$working..HEAD" 2>$null)".Trim()
   $okLine = @($text -split "`n" | Where-Object { $_.Trim() -eq 'PREFLIGHT-OK' })
@@ -334,10 +372,15 @@ foreach ($raw in ($agents -split ',')) {
   if (-not $template) { Write-Line FAIL $area 'unknown tool' "add agent_command_${tool}: <how to run it unattended> to delivery.yml"; continue }
   $exe = Get-FirstWord $template
   $version = $null
-  if (Test-Program $exe) { $version = (& $exe --version 2>&1 | Select-Object -First 1); if ($LASTEXITCODE -ne 0) { $version = $null } }
+  if (Test-Program $exe) {
+    $v = Invoke-Bounded @($exe, '--version') $quickS
+    if ($v.TimedOut) { Write-Line FAIL $area "$exe --version gave no answer within $quickS s$note" "run $exe --version yourself and see what it waits for"; continue }
+    if ($v.Code -eq 0) { $version = @($v.Text -split "`n" | Where-Object { $_.Trim() })[0] }
+  }
   if (-not $version) { Write-Line FAIL $area "not installed ($exe not found)$note" "install $tool, then run pre-flight again"; continue }
   $version = "$version".Trim()
   $s = Test-SignedIn $tool
+  if ($s -eq 3) { Write-Line FAIL $area "its sign-in status gave no answer within $quickS s$note" "run the tool yourself and see what it waits for"; continue }
   if ($s -eq 1) { Write-Line FAIL $area "not signed in$note" "$($SigninFix[$tool]) (for you to run)"; continue }
   $signed = if ($s -eq 2) { 'sign-in is checked by the probe' } else { 'signed in' }
   if ($Quick) { Write-Line OK $area "installed ($version), $signed; probe skipped$note"; $script:passed.Add($item); continue }

@@ -28,6 +28,45 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(!merged(p));
     });
 
+    scenario('pending_checks_stop_at_the_timeout', { checks: 'pending' }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /Stopped waiting after 0 minutes/);
+      assert.match(r.stderr, /Not merging #7: lint: pending/);
+      assert.ok(!merged(p));
+    }, { deliveryExtra: 'checks_timeout_minutes: 0' });
+
+    scenario('merge_method_is_used', {}, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.match(p.read('gh-log'), /pr merge 7 --rebase --delete-branch/);
+    }, { deliveryExtra: 'merge_method: rebase' });
+
+    scenario('unknown_merge_method_refused', {}, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /merge_method in delivery.yml is 'fast'/);
+      assert.ok(!merged(p));
+    }, { deliveryExtra: 'merge_method: fast' });
+
+    scenario('merged_despite_gh_error_goes_on', { mergedAnyway: true }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stderr, /GitHub shows it merged/);
+      assert.match(r.stdout, /Merged #7 into dev/);
+      assert.match(p.read('check-log'), /ran/);
+    });
+
+    scenario('crlf_delivery_yml_still_checks', {}, (p) => {
+      const file = path.join(p.root, 'delivery.yml');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\r?\n/g, '\r\n'));
+      p.git('commit', '-q', '--allow-empty', '-am', 'crlf');
+      p.git('push', '-q', 'origin', 'dev');
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, /dev passes its checks after #7/);
+    });
+
     scenario('release_base_refused', { base: 'main' }, (p) => {
       const r = p.run('7');
       assert.equal(r.code, 1, r.all);

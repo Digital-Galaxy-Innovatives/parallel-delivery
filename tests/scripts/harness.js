@@ -129,7 +129,10 @@ process.exit(rule.code);
 const AGENT_JS = String.raw`const fs = require('fs'); const cp = require('child_process');
 const [o, tool, beh, ghJs] = JSON.parse(process.env.FAKE_AGENT || 'null') || __CFG__;
 const args = process.argv.slice(2); const line = args.join(' ');
-if (args[0] === '--version') { console.log(tool + ' 9.9.9'); process.exit(0); }
+if (args[0] === '--version') {
+  if (beh === 'versionhang') { setInterval(() => {}, 1000); return; }
+  console.log(tool + ' 9.9.9'); process.exit(0);
+}
 if (/^(auth status|login status|providers list)/.test(line)) {
   if (beh === 'signedout') { console.log('Not logged in'); process.exit(1); }
   console.log(tool === 'claude' ? JSON.stringify({ loggedIn: true }, null, 2) : 'Logged in'); process.exit(0);
@@ -257,16 +260,18 @@ function opt(kind, name) {
 // One scenario, answered the way each script asks: the bash script reads gh --jq lines, the PowerShell script JSON.
 function rulesFor(kind, s) {
   const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc', checks: 'green', mergeable: 'MERGEABLE',
-    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, ...s };
+    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, mergedAnyway: false, ...s };
   const pr = sc.pr;
   const sh = kind === 'sh';
-  const bad = sc.checks === 'green' ? 'BAD ' : 'BAD lint: fail';
+  // checks: green | red | pending (still running when the wait ends)
+  const bad = { green: 'BAD ', red: 'BAD lint: fail', pending: 'BAD lint: pending' }[sc.checks];
+  const waiting = { green: 'WAIT 0 0', red: 'WAIT 0 1', pending: 'WAIT 1 0' }[sc.checks];
   return [
     { match: new RegExp(`^pr view ${pr} --json state,baseRefName,headRefOid`),
       out: sh ? `${sc.state} ${sc.base} ${sc.head}` : JSON.stringify({ state: sc.state, baseRefName: sc.base, headRefOid: sc.head }) },
     { match: new RegExp(`^pr checks ${pr} .*COUNT`), out: 'COUNT 1' },
     { match: new RegExp(`^pr checks ${pr} .*BAD`), out: bad },
-    { match: new RegExp(`^pr checks ${pr} --watch`), code: sc.checks === 'green' ? 0 : 1 },
+    { match: new RegExp(`^pr checks ${pr} .*WAIT`), out: waiting },
     // mergeable and mergeState may be lists, one entry per read, as GitHub answers UNKNOWN until it has worked it out.
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable,mergeStateStatus`),
       out: [].concat(sc.mergeable).map((m, i) => {
@@ -277,7 +282,9 @@ function rulesFor(kind, s) {
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },
-    { match: new RegExp(`^pr merge ${pr} `), code: sc.mergeFails ? 1 : 0 },
+    // mergedAnyway: gh fails after the merge (deleting a branch a worktree holds), and GitHub shows it merged.
+    { match: new RegExp(`^pr merge ${pr} `), code: sc.mergeFails || sc.mergedAnyway ? 1 : 0 },
+    { match: new RegExp(`^pr view ${pr} --json state --jq`), out: sc.mergedAnyway ? 'STATE MERGED' : 'STATE OPEN' },
     { match: /^pr list /, code: sc.listFails ? 1 : 0,
       out: sc.listFails ? '' : sh
         ? sc.open.flatMap((p) => p.files.map((f) => `${p.number}\t${f}`)).join('\n')

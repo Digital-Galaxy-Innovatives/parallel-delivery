@@ -2,7 +2,7 @@
 
 `scripts/preflight.sh` (bash) and `scripts/preflight.ps1` (PowerShell 7) check the project and every agent tool and
 model taking part, and say what to fix. They report only: they never install, update, sign in, change a setting or
-push. Run one from the project folder.
+push. They are in this skill's `scripts/` folder; run one with the project root as the working directory.
 
 ## When to run it
 

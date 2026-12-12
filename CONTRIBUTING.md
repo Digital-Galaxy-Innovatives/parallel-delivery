@@ -68,8 +68,8 @@ A change does **not** edit `VERSION`. It adds its lines to the `## Unreleased` s
 (create the section if it is not there). When two pull requests both add lines there, the second one keeps both sets
 of lines when it resolves the conflict.
 
-At a release the owner opens one pull request from `dev` into `main` that sets `VERSION` and turns `## Unreleased`
-into `## <version> (<date>)`.
+At a release the owner opens one pull request from `dev` into `main` that sets `VERSION` (and the same version in
+`monitor/package.json` and `hub/package.json`) and turns `## Unreleased` into `## <version> (<date>)`.
 
 ## Checks
 

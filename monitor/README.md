@@ -9,7 +9,7 @@ It lives outside every project repository and has **no dependencies** (Node 22+;
 ```powershell
 node src/index.js            # then open http://127.0.0.1:4317
 node src/index.js --once     # print a JSON snapshot and exit
-npm test                     # 49 tests, no network, no real session data
+npm test                     # no network, no real session data
 ```
 
 ## What you see
@@ -89,8 +89,9 @@ monitor sends to it only when its config file has a `report` block, and only ses
   subagent type, start and last activity times, current activity text, plan (up to 30 items), the last 6 milestones,
   the last test result, up to 6 open blockers, token counts and background command counts. Session keys are hashed.
 * **What never is:** local paths, the PID, later prompts, final messages, the timeline, changed files, the output of
-  background commands, the detail view. Every text sent is redacted, and paths in it are rewritten (`<repo>`, `~`,
-  `…/last/two`); the OS user name becomes `<user>`.
+  background commands, the detail view. Every text sent goes through the redactor below, and paths in it are rewritten
+  (`<repo>`, `~`, `…/last/two`); the OS user name becomes `<user>`. Redaction is pattern matching: a secret in a form
+  it does not know can still be sent inside a command or an error line.
 * **Be aware:** a blocker's text, and the status reason while a blocker is open, is the first line of a failed tool's
   error (up to 240 characters). The test result's summary and command are sent too. Paths under your home folder keep
   their folder names after `~`, so text can name other folders there.
@@ -107,8 +108,10 @@ Transcripts contain whatever the agent saw, including `.env` files and tokens.
 * Binds to `127.0.0.1` only; a non-loopback `--host` is refused unless you pass `--allow-remote`.
 * Requests whose `Host` is not a loopback name get `403` (DNS-rebinding guard); no CORS headers.
 * Strict CSP (`default-src 'none'`, scripts/styles from self); the UI renders with `textContent`, never `innerHTML`.
-* Everything extracted from logs is truncated and run through a redactor (API keys, bearer tokens, JWTs,
-  `password=`/`token=` pairs, credentialed connection strings) before it is stored or served. Redaction is
+* Everything extracted from logs is truncated and run through a redactor (API keys and tokens in the common formats
+  of Anthropic, OpenAI, GitHub, GitLab, npm, Hugging Face, Google, AWS, Slack and Stripe; private keys; JWTs;
+  `Authorization` headers; `password=`/`token=` pairs and `--password`/`--api-key`-style flags; `curl -u`, `mysql -p`
+  and credentials in URLs) before it is stored or served. Redaction is
   best-effort pattern matching, not a guarantee: treat the dashboard as sensitive.
 
 ## Configuration

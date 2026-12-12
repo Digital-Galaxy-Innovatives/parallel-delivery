@@ -12,7 +12,8 @@ merges=10
 
 root=$(git rev-parse --show-toplevel)
 cfg="$root/delivery.yml"
-get() { [ -f "$cfg" ] && sed -n "s/^$1:[[:space:]]*//p" "$cfg" | sed 's/[[:space:]]\{1,\}#.*$//' | head -1 || true; }
+# tr -d '\r': a delivery.yml saved with Windows line endings would otherwise give values ending in a carriage return.
+get() { [ -f "$cfg" ] && tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1 || true; }
 working=$(get working_branch); working=${working:-dev}
 health=$(get health_url)
 
@@ -32,7 +33,7 @@ git -C "$root" fetch -q origin "$working" && git -C "$root" log --oneline -n "$m
 
 echo
 if [ -n "$health" ]; then
-  code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$health" || echo "no answer")
+  code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$health") || code="no answer"
   echo "== Test server health: $code ($health)"
 else
   echo "== Test server: no health_url in delivery.yml"

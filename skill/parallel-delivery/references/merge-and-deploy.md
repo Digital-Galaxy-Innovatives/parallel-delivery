@@ -2,13 +2,17 @@
 
 ## Merge
 
-`scripts/wait-and-merge <pr>` (`.sh` or `.ps1`; `--help` lists its options) does the safe sequence:
+`scripts/wait-and-merge <pr>` in this skill's folder (`.sh`, or `.ps1` in PowerShell 7; `--help` lists its options),
+run from the project root, does the safe sequence:
 
 1. refuses a pull request whose base is not the working branch;
-2. waits for every check, and stops if one fails or none ran;
+2. waits for every check, and stops if one fails, none ran, or one is still pending after `checks_timeout_minutes`
+   (default 60);
 3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts. Just after another merge,
    GitHub takes a few seconds to work that out: the script waits up to 15 seconds for its answer;
-4. squash-merges exactly the commit whose checks passed (`--match-head-commit`) and deletes the branch. A branch that
+4. merges exactly the commit whose checks passed (`--match-head-commit`), by `merge_method` (default `squash`), and
+   deletes the branch. If gh reports an error after GitHub has merged (deleting a local branch a worktree still holds),
+   the script carries on; the branch may then still be on GitHub, to delete there. A branch that
    is only behind merges as it is; if GitHub refuses it because the repository requires branches to be up to date,
    the script says so (see below);
 5. names the open pull requests into the working branch that change a file this one changed: only those need

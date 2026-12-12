@@ -1,18 +1,33 @@
 # parallel-delivery
 
-A skill for coding agents (Claude Code and Codex) that runs a project the way DataAccurly Field reached its UAT:
-small stories, built in parallel on their own branches, each reviewed by someone who did not write it, merged only
-when its checks pass, deployed to the test server after each merge, and reported in plain language.
+A skill for coding agents (Claude Code and Codex) that runs a project as small stories, built in parallel on their
+own branches, each reviewed by someone who did not write it, merged only when its checks pass, deployed to the test
+server after each merge, and reported in plain language.
 
-It is instructions, templates and two small scripts. No service, no account, nothing to pay for.
+It is instructions, templates and three small scripts. No service, no account, nothing to pay for. MIT licensed.
+
+## Requirements
+
+- A GitHub repository, and the GitHub CLI (`gh`) signed in: stories are issues and changes are pull requests.
+- bash (Linux, macOS, or Git Bash on Windows) or PowerShell 7 (`pwsh`) for the scripts. Windows PowerShell 5.1 runs the
+  installers, not the skill's scripts.
+- Node 22 or later for the agent monitor and the team hub (optional).
+
+## First run
+
+1. Install the skill in the project (below).
+2. Fill in `delivery.yml` at the project root: branches, `check_command`, who merges, the test server.
+3. Commit what the installer added.
+4. Ask your agent "run pre-flight": it checks the project and each agent tool before any story starts.
+5. Ask "plan these features as stories", then "start the ready stories in parallel".
 
 ## What is in it
 
 | Path | What |
 |---|---|
-| `skill/parallel-delivery/SKILL.md` | The playbook: the rules that always apply and the seven stages |
-| `skill/parallel-delivery/references/` | Planning, parallel sessions, choosing the agent and model for each job, review, merge and deploy, reporting, guardrails |
-| `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks |
+| `skill/parallel-delivery/SKILL.md` | The playbook: the rules that always apply and the eight stages |
+| `skill/parallel-delivery/references/` | Planning, parallel sessions, choosing the agent and model for each job, pre-flight, review, merge and deploy, monitoring, reporting, guardrails |
+| `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks, defect form |
 | `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
 | `skill/parallel-delivery/scripts/` | `preflight` (are the project and every agent tool and model ready, with a real test run of each), `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
 | `skill/log-defect/` | A second skill, for testers: their Claude Code or Codex logs a problem as a GitHub issue in the project's defect form. `install-tester` installs it on a tester's own computer, no clone needed |
@@ -59,9 +74,15 @@ once from the project's copy. The commands, and how a project sets up its defect
 node $HOME\.agent-monitor\src\index.js     # then open http://127.0.0.1:4317
 ```
 
+```bash
+./install-monitor.sh
+node ~/.agent-monitor/src/index.js           # then open http://127.0.0.1:4317
+```
+
 It watches every Claude Code and Codex session on the machine, for every project: status (running, waiting,
 stalled, failed, completed), branch, plan progress, last test result and blockers. It only reads, listens on
-127.0.0.1 only, and needs Node 22 or later and nothing else. The skill's coordinator uses its `--once` snapshot to
+127.0.0.1 only, and needs Node 22 or later and nothing else. It is developed on Windows; macOS and Linux are covered by
+the tests but less used. The skill's coordinator uses its `--once` snapshot to
 see which sessions need attention (`skill/parallel-delivery/references/monitoring.md`). Its own README is
 `monitor/README.md`; its tests run with `npm test` in `monitor/`.
 
@@ -82,8 +103,14 @@ be given `SKILL.md` and the page it names as instructions.
 
 ## Tests
 
-The script tests run both versions of `wait-and-merge` against a throwaway git project with a fake `gh`: `npm test`
-in `tests/scripts/` (Node 22 or later, bash and PowerShell 7). They are not installed into projects.
+Three suites, each `npm test` (Node 22 or later); CI runs them on Linux, macOS and Windows:
+
+- `tests/scripts/`: both versions of `preflight` and `wait-and-merge`, against a throwaway git project with a fake
+  `gh` and fake agent tools (needs bash and PowerShell 7; takes about fifteen minutes on Windows, less elsewhere);
+- `monitor/`: the agent monitor;
+- `hub/`: the team hub.
+
+They are not installed into projects.
 
 ## Contributing
 
@@ -92,4 +119,9 @@ holds releases only. `CONTRIBUTING.md` has the branches, the worktree commands a
 
 ## Versions
 
-`VERSION` holds the version; `CHANGELOG.md` says what changed. Each installed copy carries its version in `VERSION`.
+`VERSION` holds the version of the whole repository, skill, monitor and hub together; `CHANGELOG.md` says what
+changed. Each installed copy carries its version in `VERSION`.
+
+## License
+
+MIT: see `LICENSE`. Security problems: see `SECURITY.md`.

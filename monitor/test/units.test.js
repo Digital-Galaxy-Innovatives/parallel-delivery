@@ -76,13 +76,51 @@ test('redact: removes secrets but keeps branch names and ordinary text', () => {
   assert.ok(clip('x'.repeat(500), 50).length <= 50);
 });
 
+test('redact: real key formats and the usual ways a secret is passed on a command line', () => {
+  const leaks = {
+    'export K=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-abcdEFGH_ij': 'AbCdEfGhIjKlMnOp',
+    'OPENAI=sk-proj-Ab_Cd-EfGhIjKlMnOpQrSt-UvWxYz012345': 'EfGhIjKlMnOp',
+    'mysql -u root --password hunter22 db': 'hunter22',
+    'mysql -u root -phunter22 db': 'hunter22',
+    'tool --api-key abcd1234efgh': 'abcd1234efgh',
+    'gh auth login --with-token tok_ABCDEFGH': 'tok_ABCDEFGH',
+    'curl -u bob:s3cretpw https://x.example': 's3cretpw',
+    'curl https://bob:s3cretpw@x.example/a': 's3cretpw',
+    'DATABASE_URL=postgres://app:Ab/Cd+e=@db:5432/x': 'Ab/Cd',
+    'Authorization: Basic Ym9iOnMzY3JldA==': 'Ym9iOnMzY3JldA',
+    'git push https://glpat-AbCdEfGhIjKlMnOpQrSt@gitlab.com/x': 'AbCdEfGhIjKlMnOp',
+    'NPM_TOKEN npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789': 'AbCdEfGhIjKlMnOp',
+    'HF hf_AbCdEfGhIjKlMnOpQrStUvWxYz012345': 'AbCdEfGhIjKlMnOp',
+    'key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456': 'AbCdEfGhIjKlMnOp',
+    'post https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXX': 'XXXXXXXXXXXXXXXX',
+    '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----': 'b3BlbnNzaC1rZXk',
+  };
+  for (const [text, secret] of Object.entries(leaks)) {
+    const r = redact(text);
+    assert.ok(!r.includes(secret), `${JSON.stringify(text)} → ${JSON.stringify(r)}`);
+  }
+  // running it again (wire.js redacts, then clip redacts) leaves one clean marker
+  const twice = redact(redact('Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456 API_KEY=supersecret'));
+  assert.ok(!/\]\]/.test(twice), twice);
+  assert.equal(redact('Authorization: Basic Ym9iOnMzY3JldA=='), 'Authorization: Basic [redacted]');
+  // ordinary text survives
+  for (const ok of ['git switch feature/sk-24-matching-library', 'git push origin fix/sk-test-harness-windows-timeouts', 'npm test -- --grep password-reset', 'ls -p src',
+    'git commit --author "Jane Doe <j@example.com>" -m x']) {
+    assert.equal(redact(ok), ok);
+  }
+});
+
 test('util: FILETIME conversion matches a known instant; file URLs become paths', () => {
   // 2026-12-04T17:45:45Z
   assert.equal(filetimeToMs('134408799457991188') > 1796406300000, true);
   assert.equal(Math.floor(filetimeToMs("134408799457991188") / 1000), 1796406345);
   assert.equal(filetimeToMs('not a number'), null);
-  if (process.platform === 'win32') assert.equal(toPath('file:///C:/Users/x/y'), 'C:\\Users\\x\\y');
-  assert.equal(normPath('C:\\A\\b\\'), normPath('c:/a/B'));
+  // Drive letters and backslashes are paths only on Windows.
+  if (process.platform === 'win32') {
+    assert.equal(toPath('file:///C:/Users/x/y'), 'C:\\Users\\x\\y');
+    assert.equal(normPath('C:\\A\\b\\'), normPath('c:/a/B'));
+  }
+  assert.match(normPath('/a/b/'), /\/a\/b$/, 'a trailing slash is dropped');
 });
 
 test('procs: etime parsing', () => {

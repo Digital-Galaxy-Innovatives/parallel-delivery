@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wait for a pull request's checks, then squash-merge it into the working branch, and optionally redeploy the test
+# Wait for a pull request's checks, then merge it (squash by default) into the working branch, and optionally redeploy the test
 # server. Refuses the release branch, a failing or missing check, a conflict, and a commit pushed while waiting.
 # Reads delivery.yml. Needs git and gh.
 set -euo pipefail
@@ -13,6 +13,7 @@ Usage: wait-and-merge.sh <pr-number> [--deploy] [--no-wait]
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
 then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks.
 Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the working branch fails its checks,
 4 merged but the working branch was not checked, so nothing was deployed.
 
@@ -34,8 +35,14 @@ done
 root=$(git rev-parse --show-toplevel)
 cfg="$root/delivery.yml"
 [ -f "$cfg" ] || die "No delivery.yml at $root: fill it in first (delivery.example.yml)."
-get() { sed -n "s/^$1:[[:space:]]*//p" "$cfg" | sed 's/[[:space:]]\{1,\}#.*$//' | head -1; }
+# tr -d '\r': a delivery.yml saved with Windows line endings would otherwise give values ending in a carriage return.
+get() { tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1; }
 working=$(get working_branch); release=$(get release_branch)
+method=$(get merge_method); method=${method:-squash}
+case "$method" in squash|merge|rebase) ;; *) die "merge_method in delivery.yml is '$method': use squash, merge or rebase." ;; esac
+timeout_min=$(get checks_timeout_minutes)
+case "$timeout_min" in ''|*[!0-9]*) timeout_min=60 ;; esac
+timeout_min=$((10#$timeout_min))   # 08 is eight, not an octal error
 
 view=$(gh pr view "$pr" --json state,baseRefName,headRefOid --jq '"\(.state) \(.baseRefName) \(.headRefOid)"') ||
   die "Could not read #$pr."
@@ -59,9 +66,25 @@ for _ in $(seq 1 12); do
 done
 [ "$count" -gt 0 ] || die "No check has run on #$pr: not merging."
 
+# Wait until no check is pending or one has failed, for at most checks_timeout_minutes: a stuck or queued check would
+# otherwise keep the coordinator waiting forever. Whatever is still pending then is named below and nothing merges.
 if [ "$wait" = 1 ]; then
-  echo "Waiting for the checks of #$pr..."
-  gh pr checks "$pr" --watch --fail-fast --interval 20 >/dev/null 2>&1 || true
+  echo "Waiting for the checks of #$pr (at most $timeout_min minutes)..."
+  deadline=$((SECONDS + timeout_min * 60))
+  misses=0
+  while :; do
+    line=$(checks '"WAIT \([.[] | select(.bucket == "pending")] | length) \([.[] | select(.bucket == "fail" or .bucket == "cancel")] | length)"' | head -1)
+    case "$line" in
+      "WAIT 0 "*) break ;;
+      WAIT\ *\ 0) ;;
+      WAIT\ *) break ;;
+      # gh failed to answer: a network blip should not end a long wait, three in a row do.
+      *) misses=$((misses + 1)); [ "$misses" -lt 3 ] || break ;;
+    esac
+    case "$line" in WAIT\ *) misses=0 ;; esac
+    if [ "$SECONDS" -ge "$deadline" ]; then echo "Stopped waiting after $timeout_min minutes." >&2; break; fi
+    sleep 20
+  done
 fi
 line=$(checks '"BAD " + ([.[] | select(.bucket != "pass" and .bucket != "skipping") | "\(.name): \(.bucket)"] | join(", "))' | head -1)
 case "$line" in BAD\ *|BAD) ;; *) die "Could not read the checks of #$pr: not merging." ;; esac
@@ -86,11 +109,18 @@ merged_files=$(gh pr view "$pr" --json files --jq '.files[].path') || die "Could
 
 # --match-head-commit: GitHub refuses the merge if the branch moved after these checks. A branch that is only behind
 # merges, unless the repository requires branches to be up to date: only then is it refused, and that is explained.
-gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head" || {
-  code=$?
-  [ "$merge_state" != "BEHIND" ] || die "GitHub refused #$pr: it is behind $working and the repository requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
-  die "The merge of #$pr failed (exit $code)."
-}
+code=0
+gh pr merge "$pr" "--$method" --delete-branch --match-head-commit "$head" || code=$?
+if [ "$code" != 0 ]; then
+  # gh also deletes the local branch, which fails while a worktree still has it checked out: the merge itself may
+  # have happened, so GitHub's answer decides.
+  if [ "$(gh pr view "$pr" --json state --jq '"STATE \(.state)"' 2>/dev/null | head -1)" = "STATE MERGED" ]; then
+    echo "gh reported an error after merging #$pr (exit $code), most likely deleting its branch; GitHub shows it merged. If its branch is still on GitHub, delete it there." >&2
+  else
+    [ "$merge_state" != "BEHIND" ] || die "GitHub refused #$pr: it is behind $working and the repository requires branches to be up to date before merging. That rule reruns every pull request's checks after each merge; turning it off for $working is your choice (see references/merge-and-deploy.md). Otherwise bring the branch up to date and run this again."
+    die "The merge of #$pr failed (exit $code)."
+  fi
+fi
 echo "Merged #$pr into $working."
 
 # Only the open pull requests that change a file this one changed need bringing up to date; the rest merge as they are.
@@ -98,7 +128,8 @@ if open=$(gh pr list --base "$working" --state open --limit 100 --json number,fi
     --jq '.[] | .number as $n | .files[] | "\($n)\t\(.path)"' 2>/dev/null); then
   overlap=$(printf '%s\n' "$open" | awk -F'\t' '
     NR == FNR { if ($0 != "") changed[$0] = 1; next }
-    ($2 in changed) { if (!($1 in paths)) order[++n] = $1; paths[$1] = ($1 in paths) ? paths[$1] ", " $2 : $2 }
+    # Not paths[$1] = ($1 in paths) ? ...: gawk and mawk create paths[$1] before testing it, giving "#8 , a.js".
+    ($2 in changed) { if (!($1 in paths)) { order[++n] = $1; paths[$1] = $2 } else paths[$1] = paths[$1] ", " $2 }
     END { for (i = 1; i <= n; i++) print "  #" order[i] " " paths[order[i]] }
   ' <(printf '%s\n' "$merged_files") -)
   if [ -n "$overlap" ]; then
@@ -146,7 +177,7 @@ if [ "$deploy" = 1 ]; then
   bash -c "$cmd" || die "The deploy command failed."
   health=$(get health_url)
   if [ -n "$health" ]; then
-    code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$health" || echo "no answer")
+    code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$health") || code="no answer"
     echo "Health: $code ($health)"
     [ "$code" = "200" ] || exit 2
   fi
