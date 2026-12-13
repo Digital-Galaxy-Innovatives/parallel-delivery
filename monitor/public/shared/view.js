@@ -151,6 +151,9 @@
     return `no output for ${Math.floor((now - lo) / 60000)} min`;
   }
 
+  /** True when a line built as quiet (`wasQuiet`) or not no longer matches the clock. */
+  const quietFlipped = (lastOutputAt, wasQuiet, now, stallMs) => !!quietText(lastOutputAt, now, stallMs) !== !!wasQuiet;
+
   function bgLine(item, now, stallMs) {
     const it = item && typeof item === 'object' ? item : {};
     const flat = (t) => mdToText(t).replace(/\s+/g, ' ').trim();
@@ -257,7 +260,7 @@
   }
 
   const api = {
-    dur, quietText, bgLine, stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
+    dur, quietText, quietFlipped, bgLine, stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
     URGENCY, byUrgency, foldFamilies, helperNote, counts, FILTER_STATES, groupRooms, roomLine,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -361,7 +361,7 @@
     const run = (s.background && s.background.running) || 0;
     return [run, ...runningBg(s).map((i) => {
       const l = V.bgLine(i, now, stallMs());
-      return [i.id, l.progress ? l.progress.text : '', !!l.quiet].join(':');
+      return [i.id, l.name, l.progress ? l.progress.text : '', !!l.quiet, l.line || ''].join(':');
     })].join('|');
   }
 
@@ -795,6 +795,16 @@
       const d = V.dur(now - Number(t.dataset.ts));
       if (d && t.textContent !== d) t.textContent = d;
     }
+    // A line that crossed the quiet threshold (or came back) between server pushes: render once.
+    let flipped = false;
+    let inPanel = false;
+    for (const l of document.querySelectorAll('.bgl[data-lo]')) {
+      if (V.quietFlipped(Number(l.dataset.lo), l.dataset.quiet === '1', now, stallMs())) {
+        flipped = true;
+        if (l.closest('#drawer')) inPanel = true;
+      }
+    }
+    if (flipped) { schedule(); if (inPanel && P.isOpen()) P.refresh(); }
     for (const q of document.querySelectorAll('.q[data-lo]')) {
       const d = V.quietText(Number(q.dataset.lo), now, stallMs());
       if (d && q.textContent !== d) q.textContent = d;

@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago,
-  foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, dur,
+  foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, dur, quietFlipped,
 } = require('../public/shared/view.js');
 
 let seq = 0;
@@ -171,4 +171,12 @@ test('bgline_bad_times_and_missing_fields', () => {
   assert.doesNotThrow(() => bgLine(null, now, undefined));
   assert.equal(bgLine({ progress: { done: 5, total: 0 } }, now, 600000).progress, null);
   assert.equal(bgLine({ description: 'x'.repeat(100) }, now, 600000).name.length, 60);
+});
+
+test('quiet_flip_detection', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(quietFlipped(now - 9 * 60000, false, now, 600000), false);
+  assert.equal(quietFlipped(now - 11 * 60000, false, now, 600000), true);
+  assert.equal(quietFlipped(now - 11 * 60000, true, now, 600000), false);
+  assert.equal(quietFlipped(now - 1000, true, now, 600000), true);
 });

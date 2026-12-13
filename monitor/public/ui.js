@@ -74,6 +74,7 @@
    * "no output for N min", else the latest output line. The `time.el` and `.q` nodes are kept moving
    * by the page's ticker (textContent only).
    */
+  const finiteLo = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   function bgLine(item, now, stallMs) {
     const l = V.bgLine(item, now, stallMs);
     const kids = [h('span', { class: 'bgn', text: l.name })];
@@ -86,7 +87,8 @@
         h('span', { class: 'bgp', text: l.progress.text }));
     } else if (l.quiet) kids.push(h('span', { class: 'q', 'data-lo': item.lastOutputAt, text: l.quiet }));
     else if (l.line) kids.push(h('span', { class: 'bgo', text: l.line }));
-    return h('div', { class: 'bgl' }, kids);
+    const watch = item.kind === 'monitor' || finiteLo(item.lastOutputAt) == null;
+    return h('div', { class: 'bgl', 'data-lo': watch ? null : item.lastOutputAt, 'data-quiet': watch ? null : l.quiet ? '1' : '0' }, kids);
   }
 
   globalThis.AMUI = { h, robot, stateWord, bubble, progress, richText, bgLine };
