@@ -227,6 +227,36 @@ function buildDemo(root, now = Date.now()) {
     ],
   }, { live: true });
 
+  // 4b. Three background commands: one with a count, one that prints a line, one quiet for 8 minutes.
+  // Their output files are written once and never touched again, so the heartbeat keeps the quiet one quiet.
+  const apiCwd = makeWorktree(root, atlas, 'integration-suite', 'feat/integration-suite');
+  const tasksDir = path.join(root, 'tasks');
+  fs.mkdirSync(tasksDir, { recursive: true });
+  const bgOut = (id, text, ageMs) => {
+    const file = path.join(tasksDir, `${id}.output`);
+    fs.writeFileSync(file, text);
+    const t = new Date(now - ageMs);
+    fs.utimesSync(file, t, t);
+    return file;
+  };
+  const bgStarted = (id, file) => `Command running in background with ID: ${id}. Output is being written to: ${file}. You will be notified when it completes.`;
+  const buildOut = bgOut('bgbuild1', 'vite v5.4.0 building for production...\nbundling src/routes\n', 15 * SEC);
+  const devOut = bgOut('bgdev001', 'ready in 412 ms\nListening on http://localhost:5173\n', 8 * MIN);
+  const testOut = bgOut('bgtest001', '> atlas-api@2.3.0 test\nRunning 45/120\n', 10 * SEC);
+  writeClaude({
+    cwd: apiCwd, branch: 'feat/integration-suite', title: 'Run the integration suite', end: now - 8 * SEC, span: 10 * MIN,
+    events: [
+      U('Start the build, the dev server and the full test run, then tell me what fails.'),
+      T('g1', 'Bash', { command: 'npm run build', run_in_background: true, description: 'Production build' }),
+      R('g1', bgStarted('bgbuild1', buildOut)),
+      T('g2', 'Bash', { command: 'npm run dev', run_in_background: true, description: 'Dev server on :5173' }),
+      R('g2', bgStarted('bgdev001', devOut)),
+      T('g3', 'Bash', { command: 'npm test', run_in_background: true, description: 'Full test run' }),
+      R('g3', bgStarted('bgtest001', testOut)),
+      T('g4', 'Bash', { command: 'curl -s localhost:5173/health' }),
+    ],
+  }, { live: true });
+
   // 5. Stuck: marked busy by its registry file, nothing written for 4 minutes
   const hookCwd = makeWorktree(root, atlas, 'webhook-retries', 'feat/webhook-retries');
   const hook = writeClaude({
