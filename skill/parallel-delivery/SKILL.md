@@ -38,6 +38,8 @@ installs and sign-ins need checking. A FAIL outside the `agent`
 lines stops the run until fixed; an agent or model that FAILs gets no jobs until it passes. Tell the user each fix it
 names; never apply one that needs their yes. Read `references/preflight.md` the first time.
 
+Before each build, review, or check, consult local and harness usage as described in `references/choosing-models.md`.
+
 ## The rules that always apply
 
 - **Decisions belong to the product owner** (named in `delivery.yml`). A choice that changes what the product does is

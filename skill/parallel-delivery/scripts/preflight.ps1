@@ -359,6 +359,18 @@ function Invoke-Probe([string]$Item, [string]$Tool, [string[]]$Words) {
   return $r
 }
 
+# Usage is advisory, independent of whether the agents can run the probe.
+try {
+  $usageLines = & (Join-Path $PSScriptRoot 'usage.ps1') -Agent $Agent -Preflight 2>$null
+  if ($LASTEXITCODE -ne 0) { throw 'Usage reader failed' }
+  foreach ($usageLine in $usageLines) {
+    if ($usageLine.StartsWith('warning ')) {
+      Write-Line WARN usage $usageLine.Substring(8) 'see references/preflight.md for Claude usage setup'
+    } elseif ($usageLine -cmatch '^\S+ ok(?:  |$)') { Write-Line OK usage $usageLine }
+    else { Write-Line WARN usage $usageLine }
+  }
+} catch { Write-Line WARN usage 'could not read local agent usage' }
+
 $agents = if ($Agent) { $Agent } else { Get-Setting 'agents' }
 if (-not $agents) {
   Write-Line FAIL agents 'no agents listed in delivery.yml' 'add a line agents: claude, codex (the agent tools taking part, optionally tool:model)'

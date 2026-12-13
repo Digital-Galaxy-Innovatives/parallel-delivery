@@ -31,12 +31,22 @@ function setup(kind, opts = {}) {
     fs.mkdirSync(path.join(monitor, 'src'), { recursive: true });
     fs.writeFileSync(path.join(monitor, 'src', 'index.js'), '');
   }
-  const env = { AGENT_MONITOR_HOME: monitor, ...(opts.minimal ? { PATH: minimalPath(bin) } : {}), ...opts.env };
+  const usageFile = path.join(p.tmp, 'claude-usage.json');
+  const env = {
+    AGENT_MONITOR_HOME: monitor,
+    PARALLEL_DELIVERY_CODEX_HOME: path.join(p.tmp, 'codex'),
+    PARALLEL_DELIVERY_CLAUDE_PROJECTS: path.join(p.tmp, 'claude-projects'),
+    PARALLEL_DELIVERY_CLAUDE_USAGE_FILE: usageFile,
+    PARALLEL_DELIVERY_USAGE_NOW: String(Date.parse('2030-06-15T12:00:00Z') / 1000),
+    ...(opts.minimal ? { PATH: minimalPath(bin) } : {}),
+    ...opts.env,
+  };
   const branches = () => p.git('branch', '--list', '--format=%(refname:short)');
   const before = branches();
   return {
     ...p,
     bin,
+    usageFile,
     run: (...args) => runScript(kind, args, { root: p.root, bin, script: 'preflight', env }),
     // The project's working tree, branches and remote are as they were, and no probe folder is left beside it.
     untouched: () => {
@@ -65,6 +75,22 @@ for (const kind of ['sh', 'ps1']) {
       for (const area of ['settings', 'git', 'github', 'labels', 'check', 'monitor']) assert.match(r.stdout, line('OK', area), area);
       assert.match(r.stdout, /^Ready\. Agents that passed: fakeok\. Probes skipped \(--quick\)\.$/m);
       p.untouched();
+    });
+
+    scenario('usage_warnings_are_advisory', { deliveryExtra: 'agents: claude', agents: { claude: 'ok' } }, (p) => {
+      const missing = p.run(quick(kind));
+      assert.equal(missing.code, 0, missing.all);
+      assert.match(missing.stdout, /^WARN usage: Claude usage file is missing/m);
+      assert.match(missing.stdout, /^WARN usage: claude unknown /m);
+
+      fs.writeFileSync(p.usageFile, JSON.stringify({
+        updated_at: '2030-06-15T06:00:00Z',
+        seven_day: { used_percentage: 95, resets_at: '2030-06-17T12:00:00Z' },
+      }));
+      const stale = p.run(quick(kind));
+      assert.equal(stale.code, 0, stale.all);
+      assert.match(stale.stdout, /^WARN usage: Claude usage file is stale or unreadable/m);
+      assert.match(stale.stdout, /^WARN usage: claude over .*week 95%/m);
     });
 
     scenario('no_delivery_yml', (p) => {

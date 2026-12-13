@@ -419,6 +419,23 @@ probe() { # item tool
   return 1
 }
 
+# Usage is advisory, independent of whether the agents can run the probe.
+usage_args=(--preflight)
+[ -z "$only" ] || usage_args+=(--agent "$only")
+usage_script="$(dirname "${BASH_SOURCE[0]}")/usage.sh"
+if usage_lines=$(bash "$usage_script" "${usage_args[@]}" 2>/dev/null); then
+  while IFS= read -r usage_line; do
+    [ -n "$usage_line" ] || continue
+    case "$usage_line" in
+      'warning '*) say WARN usage "${usage_line#warning }" "see references/preflight.md for Claude usage setup" ;;
+      *' ok'|*' ok  '*) say OK usage "$usage_line" ;;
+      *) say WARN usage "$usage_line" ;;
+    esac
+  done <<<"$usage_lines"
+else
+  say WARN usage "could not read local agent usage"
+fi
+
 agents=$(get agents)
 [ -n "$only" ] && agents="$only"
 if [ -z "$agents" ]; then
