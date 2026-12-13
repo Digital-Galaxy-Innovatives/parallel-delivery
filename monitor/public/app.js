@@ -356,14 +356,14 @@
     return items.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)).slice(0, SHOWN_BG);
   }
 
-  /** What changes the background lines: ids, progress text and quiet state; never the elapsed time. */
+  /** What changes the background lines: ids, progress, quiet state and lastOutputAt; never the elapsed time. */
   function bgSig(s, now) {
     const run = (s.background && s.background.running) || 0;
-    return [run, ...runningBg(s).map((i) => {
-      const l = V.bgLine(i, now, stallMs());
-      return [i.id, l.name, l.progress ? l.progress.text : '', !!l.quiet, l.line || ''].join(':');
-    })].join('|');
+    return [run, ...runningBg(s).map((i) => V.bgLineSig(i, now, stallMs()))].join('|');
   }
+
+  /** The shown lines in words for the tile's description; the elapsed time is as of this render only. */
+  const bgSpeech = (s, now) => runningBg(s).map((i) => V.bgSpeech(i, now, stallMs())).join('; ');
 
   /** The background lines, then "+N more" and the failed tag. */
   function bgNodes(s, now) {
@@ -397,6 +397,8 @@
     const head = h('small');
     const sayText = h('span', { class: 'say-text' });
     const say = h('div', { class: 'say', id: id + '-say' }, head, sayText);
+    // Read as part of the tile's description (the tile is a button, so its children are not exposed).
+    const bgSay = h('span', { id: id + '-bg', hidden: true });
     const prog = h('div', { class: 'slot' });
     const helperBots = h('span', { class: 'helper-bots', 'aria-hidden': 'true' });
     const helperRow = miniRow(helperBots);
@@ -421,7 +423,7 @@
     L.card
       ? h('div', { class: 'card-top' }, bot, h('div', { class: 'who' }, word, title, where))
       : h('div', { class: 'desk-top' }, bot, h('div', { class: 'who' }, title, word)),
-    say, prog, helpers, L.card ? null : note, tags,
+    say, bgSay, prog, helpers, L.card ? null : note, tags,
     L.card ? h('div', { class: 'foot' }, time, action) : h('div', { class: 'foot' }, where, time));
     let sig = '';
     return {
@@ -449,6 +451,9 @@
         if (say.className !== sayCls) say.className = sayCls;
         setText(head, b.heading);
         setText(sayText, b.text);
+        const spoken = bgSpeech(s, Date.now());
+        setText(bgSay, spoken);
+        setAttr(node, 'aria-describedby', spoken ? `${id}-say ${id}-bg` : `${id}-say`);
 
         const p = s.plan || {};
         fill(prog, `${Number(p.done) || 0}/${Number(p.total) || 0}`, () => UI.progress(e));

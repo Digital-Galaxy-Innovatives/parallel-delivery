@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago,
-  foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, dur, quietFlipped,
+  foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, bgLineSig, bgSpeech, spokenDur, dur, quietFlipped,
 } = require('../public/shared/view.js');
 
 let seq = 0;
@@ -179,4 +179,47 @@ test('quiet_flip_detection', () => {
   assert.equal(quietFlipped(now - 11 * 60000, false, now, 600000), true);
   assert.equal(quietFlipped(now - 11 * 60000, true, now, 600000), false);
   assert.equal(quietFlipped(now - 1000, true, now, 600000), true);
+});
+
+test('bgline_sig_tracks_last_output_not_the_clock', () => {
+  const now = 1_800_000_000_000;
+  const it = { id: 'a', kind: 'command', description: 'npm test', startedAt: now - 60000, progress: { done: 45, total: 120 }, lastOutputAt: now - 5000 };
+  const sig = bgLineSig(it, now, 600000);
+  assert.equal(bgLineSig(it, now + 30000, 600000), sig, 'elapsed time never changes the signature');
+  assert.notEqual(bgLineSig({ ...it, lastOutputAt: now - 1000 }, now, 600000), sig, 'new output rebuilds the line');
+  const w = { ...it, kind: 'monitor' };
+  assert.equal(bgLineSig({ ...w, lastOutputAt: now }, now, 600000), bgLineSig({ ...w, lastOutputAt: now - 9999 }, now, 600000), 'watches have no data-lo');
+  assert.doesNotThrow(() => bgLineSig(null, now, undefined));
+});
+
+test('stale_data_lo_cannot_loop_the_ticker', () => {
+  // Model of the page: a line is rebuilt only when its signature changes, and carries data-lo / data-quiet.
+  // Output keeps arriving (lastOutputAt advances every 30 s) while text and progress never change.
+  const t0 = 1_800_000_000_000;
+  const stall = 600000;
+  const item = (now) => ({ id: 'a', kind: 'command', description: 'watch', progress: { done: 3, total: 9 }, lastOutputAt: now - 2000 });
+  let dom = null; // { sig, lo, quiet }
+  let schedules = 0;
+  const render = (now) => {
+    const it = item(now);
+    const sig = bgLineSig(it, now, stall);
+    if (!dom || dom.sig !== sig) dom = { sig, lo: it.lastOutputAt, quiet: !!bgLine(it, now, stall).quiet };
+  };
+  render(t0);
+  for (let now = t0; now < t0 + 25 * 60000; now += 1000) {
+    if (now % 30000 === 0) render(now); // a server push
+    if (quietFlipped(dom.lo, dom.quiet, now, stall)) { schedules++; render(now); }
+  }
+  assert.equal(schedules, 0);
+});
+
+test('bg_speech_reads_progress_elapsed_and_quiet', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(bgSpeech({ kind: 'command', description: 'npm test', startedAt: now - 192000, progress: { done: 45, total: 120 }, lastOutputAt: now - 1000 }, now, 600000), 'npm test, 45 of 120, running 3 minutes');
+  assert.equal(bgSpeech({ kind: 'command', description: 'npm run dev', startedAt: now - 3600000, lastOutputAt: now - 12 * 60000 }, now, 600000), 'npm run dev, no output for 12 minutes');
+  assert.equal(bgSpeech({ kind: 'command', command: 'build', progress: { pct: 37 }, startedAt: now - 1000 }, now, 600000), 'build, 37 percent, running 1 second');
+  assert.equal(bgSpeech({ kind: 'monitor', description: 'tail', lastOutputAt: now - 99 * 60000, lastLine: 'ok' }, now, 600000), 'tail, latest output ok');
+  assert.equal(spokenDur(3900000), '1 hour 5 minutes');
+  assert.equal(spokenDur(-1), null);
+  assert.doesNotThrow(() => bgSpeech(null, now, undefined));
 });

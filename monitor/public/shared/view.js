@@ -178,6 +178,42 @@
     return { name, elapsed, progress, quiet, line };
   }
 
+  /** What a running line shows, as a change signature: never the elapsed time, but the newest `lastOutputAt`. */
+  function bgLineSig(item, now, stallMs) {
+    const l = bgLine(item, now, stallMs);
+    const it = item && typeof item === 'object' ? item : {};
+    // data-lo / data-quiet on the built line come from lastOutputAt, so a new value must rebuild the line.
+    const lo = it.kind === 'monitor' ? null : finite(it.lastOutputAt);
+    return [it.id, l.name, l.progress ? l.progress.text : '', !!l.quiet, l.line || '', lo == null ? '' : lo].join(':');
+  }
+
+  /** A span in words for screen readers: '45 seconds', '3 minutes', '1 hour 5 minutes'. null when unknown. */
+  function spokenDur(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+    const sec = Math.floor(ms / 1000);
+    const unit = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+    if (sec < 60) return unit(sec, 'second');
+    const m = Math.floor(sec / 60);
+    if (m < 60) return unit(m, 'minute');
+    const h = Math.floor(m / 60);
+    return m % 60 ? `${unit(h, 'hour')} ${unit(m % 60, 'minute')}` : unit(h, 'hour');
+  }
+
+  /** One running line as a sentence for assistive technology: 'npm test, 45 of 120, running 3 minutes'. */
+  function bgSpeech(item, now, stallMs) {
+    const l = bgLine(item, now, stallMs);
+    const parts = [l.name];
+    if (l.progress) parts.push(l.progress.text.replace('/', ' of ').replace('%', ' percent'));
+    const lo = item && item.kind !== 'monitor' ? finite(item.lastOutputAt) : null;
+    if (l.quiet && lo != null) parts.push(`no output for ${spokenDur(now - lo)}`);
+    else {
+      if (l.line) parts.push(`latest output ${l.line}`);
+      const e = item && finite(item.startedAt) != null && item.startedAt <= now ? spokenDur(now - item.startedAt) : null;
+      if (e) parts.push(`running ${e}`);
+    }
+    return parts.join(', ');
+  }
+
   // ---- ordering and grouping ----
   const urgencyOf = (e) => URGENCY[e.state || stateOf(e)];
   const sessionOf = (e) => e.s || e;
@@ -260,7 +296,7 @@
   }
 
   const api = {
-    dur, quietText, quietFlipped, bgLine, stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
+    dur, quietText, quietFlipped, bgLine, bgLineSig, bgSpeech, spokenDur, stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
     URGENCY, byUrgency, foldFamilies, helperNote, counts, FILTER_STATES, groupRooms, roomLine,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
