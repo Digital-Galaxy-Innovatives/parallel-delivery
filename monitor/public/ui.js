@@ -1,0 +1,73 @@
+'use strict';
+/* Small DOM builders shared by the monitor's views and panel (globalThis.AMUI). Session data only
+   ever goes in through textContent / text nodes, never innerHTML. */
+(function () {
+  const V = globalThis.AMView;
+
+  function h(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v == null || v === false) continue;
+        if (k === 'class') e.className = v;
+        else if (k === 'text') e.textContent = v;
+        else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+        else e.setAttribute(k, v === true ? '' : v);
+      }
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid == null || kid === false) continue;
+      e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    }
+    return e;
+  }
+
+  // Accepts a folded entry ({s, state}) or a bare session summary.
+  const sessionOf = (x) => (x && x.s) || x || {};
+  const stateFor = (x) => (x && x.s ? x.state : V.stateOf(sessionOf(x)));
+
+  const GLYPH = { need: '✋', run: '●', stuck: '⏸', fail: '✕', idle: '○', done: '✓' };
+
+  /** The robot for a session, in its state's pose. Decorative: the state word carries the meaning. */
+  function robot(entry, size) {
+    return globalThis.AMRobot.make(document, { agent: sessionOf(entry).agent, state: stateFor(entry), size });
+  }
+
+  /** The state in words, with its glyph: "✋ Needs you", "✕ Stopped". */
+  function stateWord(x) {
+    const st = stateFor(x);
+    return h('span', { class: `state st-${st}` },
+      h('span', { class: 'g', 'aria-hidden': 'true', text: GLYPH[st] || '·' }),
+      V.stateLabel(sessionOf(x)));
+  }
+
+  /** The speech bubble: a small heading ("Asking you", "Doing now"…) and one sentence. */
+  function bubble(x) {
+    const b = V.bubbleFor(sessionOf(x));
+    return h('div', { class: `say t-${b.tone}` }, h('small', { text: b.heading }), h('span', { class: 'say-text', text: b.text }));
+  }
+
+  /** The plan progress bar and "Step N of M", or null without a plan. */
+  function progress(x) {
+    const p = sessionOf(x).plan || {};
+    const total = Number(p.total) || 0;
+    if (total <= 0) return null;
+    const done = Math.min(total, Math.max(0, Number(p.done) || 0));
+    const label = done >= total ? `All ${total} steps done` : `Step ${done + 1} of ${total}`;
+    const bar = h('div', { class: 'prog-bar', role: 'progressbar', 'aria-label': 'Plan progress', 'aria-valuemin': '0', 'aria-valuemax': String(total), 'aria-valuenow': String(done), 'aria-valuetext': label }, h('i'));
+    bar.firstChild.style.width = Math.round((done / total) * 100) + '%';
+    return h('div', { class: 'prog' }, bar, h('span', { class: 'prog-txt', text: label }));
+  }
+
+  /** Text with markdown links: https links become real links (new tab, no referrer), the rest is text. */
+  function richText(str) {
+    const out = h('span', { class: 'rich' });
+    for (const seg of V.mdSegments(str)) {
+      if (seg.href && /^https:\/\//i.test(seg.href)) out.append(h('a', { href: seg.href, rel: 'noopener noreferrer', target: '_blank', text: seg.text }));
+      else out.append(document.createTextNode(seg.text));
+    }
+    return out;
+  }
+
+  globalThis.AMUI = { h, robot, stateWord, bubble, progress, richText };
+})();

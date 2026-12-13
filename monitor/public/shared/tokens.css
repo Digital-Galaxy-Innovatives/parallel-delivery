@@ -1,0 +1,94 @@
+/* Design tokens and the robot's poses. Dark by default; light follows prefers-color-scheme. */
+:root {
+  --bg: #0e1015;
+  --surface: #181c25;
+  --surface-2: #1e232e;
+  --line: #2a303d;
+  --text: #e8eaf0;
+  --muted: #9aa3b5;
+
+  --need: #f7b955;
+  --run: #5aa9ff;
+  --stuck: #ff9d4d;
+  --fail: #ff7373;
+  --idle: #8d9bb8;
+  --done: #46d19a;
+  --claude: #e08a64;
+  --codex: #4cc2a5;
+
+  --visor: #0f1218;
+  --eye: #eef0f5;
+
+  --radius-s: 6px;
+  --radius-m: 12px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --fs-body: 15px;
+  --fs-title: 16px;
+  --fs-meta: 13px;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f5f8;
+    --surface: #ffffff;
+    --surface-2: #f6f7fa;
+    --line: #dde1ea;
+    --text: #1a1e29;
+    --muted: #5a6277;
+
+    --need: #a86b00;
+    --run: #1f6fd1;
+    --stuck: #b85c00;
+    --fail: #c93232;
+    --idle: #5a6a8a;
+    --done: #137a50;
+    --claude: #b9582f;
+    --codex: #0b8a6f;
+
+    --visor: #1a1e29;
+    --eye: #f4f5f8;
+    color-scheme: light;
+  }
+}
+
+/* ---- robot ---- */
+.bot { width: 44px; height: 48px; flex: none; color: var(--claude); }
+.bot.bot-xs { width: 20px; height: 22px; }
+.bot.bot-sm { width: 32px; height: 35px; }
+.bot.bot-md { width: 44px; height: 48px; }
+.bot.bot-lg { width: 64px; height: 70px; }
+.bot.a-claude { color: var(--claude); }
+.bot.a-codex { color: var(--codex); }
+.bot .visor { fill: var(--visor); }
+.bot .eye circle { fill: var(--eye); }
+.bot .x, .bot .happy { display: none; }
+.bot .x { stroke: var(--fail); }
+.bot .happy { stroke: var(--done); }
+
+/* failed: crossed eyes, red body */
+.bot.st-fail { color: var(--fail); }
+.bot.st-fail .eye { display: none; }
+.bot.st-fail .x { display: inline; }
+/* done: smile */
+.bot.st-done .eye { display: none; }
+.bot.st-done .happy { display: inline; }
+/* idle: faded */
+.bot.st-idle { opacity: .5; }
+/* stuck: still, eyes half-closed, orange body */
+.bot.st-stuck { color: var(--stuck); }
+.bot.st-stuck .eye { transform: scaleY(.35); transform-origin: center; transform-box: fill-box; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .bot.st-run .eye { animation: bot-blink 3.2s infinite; transform-origin: center; transform-box: fill-box; }
+  .bot.st-run .arm-r { animation: bot-type .5s infinite alternate; transform-origin: 30px 33px; transform-box: view-box; }
+  .bot.st-run .arm-l { animation: bot-type .5s .25s infinite alternate; transform-origin: 10px 33px; transform-box: view-box; }
+  .bot.st-need .arm-r { animation: bot-wave 1s infinite alternate; transform-origin: 30px 31px; transform-box: view-box; }
+}
+@keyframes bot-blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.1); } }
+@keyframes bot-type { from { transform: rotate(-8deg); } to { transform: rotate(8deg); } }
+@keyframes bot-wave { from { transform: rotate(-140deg); } to { transform: rotate(-165deg); } }

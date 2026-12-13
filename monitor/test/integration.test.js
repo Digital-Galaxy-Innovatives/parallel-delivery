@@ -166,3 +166,17 @@ test('read-only by construction: the source calls no filesystem write API and sp
   const spawns = files.flatMap((f) => [...fs.readFileSync(f, 'utf8').matchAll(/(?:execFile(?:Sync)?|spawn)\(\s*'([^']+)'/g)].map((m) => m[1]));
   assert.deepEqual([...new Set(spawns)].sort(), ['powershell.exe', 'ps']);
 });
+
+test('serves_shared_files', async () => {
+  const homes = fakeHomes();
+  const app = await boot(homes);
+  try {
+    const js = await get(app.port, '/shared/view.js');
+    assert.equal(js.status, 200);
+    assert.ok(js.headers['content-type'].startsWith('text/javascript'));
+    assert.equal((await get(app.port, '/shared/tokens.css')).status, 200);
+    assert.equal((await get(app.port, '/shared/../../src/index.js')).status, 404);
+  } finally {
+    await app.close();
+  }
+});

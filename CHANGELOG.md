@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Monitor redesign: Floor and Cards views with a robot per session, summary row, needs-you banner, readable detail panel, keyboard shortcuts, and a demo mode (`npm run demo`).
 - **Secrets:** the monitor's redactor now catches real-format Anthropic and OpenAI project keys (with hyphens),
   GitLab, npm, Hugging Face and Google keys, private keys, Slack webhooks, `Authorization: Basic`, secrets passed as
   flags (`--password x`, `--api-key x`, `--with-token x`), `curl -u user:pass`, `mysql -pPASS` and credentials in any

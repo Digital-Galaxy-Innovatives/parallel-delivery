@@ -14,7 +14,7 @@ $major = [int]((& node --version).TrimStart('v').Split('.')[0])
 if ($major -lt 22) { [Console]::Error.WriteLine("Node $major is too old: the monitor needs Node 22 or later."); exit 1 }
 
 New-Item -ItemType Directory -Force $Destination | Out-Null
-foreach ($part in 'src', 'public', 'test') {
+foreach ($part in 'src', 'public', 'test', 'demo') {
   $to = Join-Path $Destination $part
   if (Test-Path $to) { Remove-Item -Recurse -Force $to }
   Copy-Item -Recurse (Join-Path $src $part) $to
