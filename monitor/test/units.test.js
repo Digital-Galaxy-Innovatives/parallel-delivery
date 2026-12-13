@@ -216,3 +216,25 @@ test('report config: tokenEnv, https only, loopback http allowed, bad entries re
   assert.throws(() => load({ report: { hubs: [{ url: 'https://h.example.com', tokenEnv: 'MISSING', projects: [] }] } }), /token/);
   assert.equal(load({}).report, null);
 });
+
+const { parseProgress } = require('../src/progress');
+test('progress_counts_and_percents', () => {
+  assert.deepEqual(parseProgress(['Running tests 45/120']), { done: 45, total: 120 });
+  assert.deepEqual(parseProgress(['[12/40] compiling']), { done: 12, total: 40 });
+  assert.deepEqual(parseProgress(['step (3 of 9)']), { done: 3, total: 9 });
+  assert.deepEqual(parseProgress(['Downloading 37%']), { pct: 37 });
+  assert.deepEqual(parseProgress(['37.5% done']), { pct: 37.5 });
+});
+test('progress_newest_wins', () => {
+  assert.deepEqual(parseProgress(['10/100', '20/100', 'some later line']), { done: 20, total: 100 });
+  assert.deepEqual(parseProgress(['\u001b[32m 50%\u001b[0m']), { pct: 50 });
+  assert.deepEqual(parseProgress(['10%\r20%\r30%']), { pct: 30 });
+});
+test('progress_rejects_lookalikes', () => {
+  for (const l of ['on 12/13 at noon', 'released 2026/12/13', 'see src/1/2/file.js', 'https://x.y/1/2', 'v1.2/3',
+                   '100/0 items', '5/3', '120%', 'ratio a1/2b', '1/1']) {
+    assert.equal(parseProgress([l]), null, l);
+  }
+  assert.equal(parseProgress([]), null);
+  assert.equal(parseProgress(null), null);
+});
