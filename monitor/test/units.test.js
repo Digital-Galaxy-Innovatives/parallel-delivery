@@ -224,6 +224,8 @@ test('progress_counts_and_percents', () => {
   assert.deepEqual(parseProgress(['step (3 of 9)']), { done: 3, total: 9 });
   assert.deepEqual(parseProgress(['Downloading 37%']), { pct: 37 });
   assert.deepEqual(parseProgress(['37.5% done']), { pct: 37.5 });
+  assert.deepEqual(parseProgress(['Running tests 5/20']), { done: 5, total: 20 });
+  assert.deepEqual(parseProgress(['Compiling 12/30 modules']), { done: 12, total: 30 });
 });
 test('progress_newest_wins', () => {
   assert.deepEqual(parseProgress(['10/100', '20/100', 'some later line']), { done: 20, total: 100 });
@@ -232,7 +234,8 @@ test('progress_newest_wins', () => {
 });
 test('progress_rejects_lookalikes', () => {
   for (const l of ['on 12/13 at noon', 'released 2026/12/13', 'see src/1/2/file.js', 'https://x.y/1/2', 'v1.2/3',
-                   '100/0 items', '5/3', '120%', 'ratio a1/2b', '1/1']) {
+                   '100/0 items', '5/3', '120%', 'ratio a1/2b', '1/1',
+                   'due 12/13 2026', '12/13 09:30 build', 'Dec 12/13']) {
     assert.equal(parseProgress([l]), null, l);
   }
   assert.equal(parseProgress([]), null);
