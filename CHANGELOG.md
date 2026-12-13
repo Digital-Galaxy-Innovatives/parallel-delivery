@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Route new jobs using local Claude and Codex usage and active limit hits. Pre-flight reports usage as advisory.
+
 - Monitor redesign: Floor and Cards views with a robot per session, summary row, needs-you banner, readable detail panel, keyboard shortcuts, and a demo mode (`npm run demo`).
 - **Secrets:** the monitor's redactor now catches real-format Anthropic and OpenAI project keys (with hyphens),
   GitLab, npm, Hugging Face and Google keys, private keys, Slack webhooks, `Authorization: Basic`, secrets passed as

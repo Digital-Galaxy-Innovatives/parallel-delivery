@@ -55,6 +55,11 @@ After each merge the coordinator brings up to date only the branches `wait-and-m
 merge changed) and any that conflict; it asks a story's session to do it while that session is still running. The
 other open pull requests merge as they are, without rerunning their checks.
 
+Recheck usage before each job. If the coordinator’s own tool is over, it continues coordinating and delegates
+all new builds, reviews, and checks. Let already-running jobs finish. When every agent is over, report the earliest reset
+and the waiting stories, then recheck and resume after the reset. Record switches in the brief and pull request
+according to `references/choosing-models.md`.
+
 ## Tools
 
 The coordinator chooses the tool, model and effort for each build, review and check, and names them in the brief
@@ -69,4 +74,4 @@ runs. Desktop sessions and subagents start as before.
 - **Codex**: `codex exec` in the story's worktree, with the brief as its prompt; a second `codex exec` reviews the diff.
 - **Others** (Gemini CLI, OpenCode, Cursor and the like): the same pattern: one session per story in its worktree, the
   brief as its prompt, a separate session for the review.
-- **None available**: build the stories one after another in the same order; everything else is unchanged.
+- **No parallel sessions available**: build the stories in order when the coordinating tool is eligible.

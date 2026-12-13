@@ -18,6 +18,7 @@ setup_command:                      # optional: run in a fresh worktree before c
 # Agent tools taking part: the skill's scripts/preflight checks each before stories start (its references/preflight.md)
 agents: claude, codex               # tool or tool:model, comma-separated; a tool may be listed once per model
 # agent_command_codex: codex exec --sandbox workspace-write -m {model}   # how to run a tool unattended; needed for unknown tools
+usage_limit: 90                     # switch at this percent (50–100); 100 disables early switching
 preflight_timeout_seconds: 180      # how long one probe run may take
 
 # Merging into the working branch (scripts/wait-and-merge)
