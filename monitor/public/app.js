@@ -799,6 +799,7 @@
     let flipped = false;
     let inPanel = false;
     for (const l of document.querySelectorAll('.bgl[data-lo]')) {
+      if (l.closest('[hidden]')) continue; // a closed drawer or hidden tile is not rebuilt, so it must not keep asking
       if (V.quietFlipped(Number(l.dataset.lo), l.dataset.quiet === '1', now, stallMs())) {
         flipped = true;
         if (l.closest('#drawer')) inPanel = true;
