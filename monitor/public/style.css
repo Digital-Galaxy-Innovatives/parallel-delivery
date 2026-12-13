@@ -218,6 +218,15 @@ ul.list.tl li { grid-template-columns: 74px minmax(0, 1fr); font-size: var(--fs-
 .tl .k.error { color: var(--fail); } .tl .k.test { color: var(--run); } .tl .k.prompt { color: var(--claude); }
 .bgm { color: var(--muted); font-size: 12.5px; }
 .bgo { display: block; font: 12.5px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tags { min-width: 0; }
+.tags .bgl { flex: 1 1 100%; }
+.bgl { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; font-size: 12.5px; line-height: 1.5; color: var(--soft); }
+.bgl .bgn { flex: 0 1 auto; max-width: 55%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bgl .el, .bgl .q, .bgl .bgp { flex: none; color: var(--muted); font: 12.5px var(--mono); white-space: nowrap; }
+.bgl .bgo { display: block; flex: 1 1 0; min-width: 0; font: 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bgl .bar { flex: 1 1 48px; min-width: 32px; max-width: 120px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.bgl .fill { height: 100%; background: var(--run); }
+ul.list .tx .bgl { display: flex; }
 .note { color: var(--muted); font-size: 12.5px; }
 .ro-note { padding-bottom: 20px; }
 

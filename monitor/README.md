@@ -67,10 +67,14 @@ subagents are running, and its detail lists them; a subagent's detail links back
 sit as small helper robots by their parent's desk.
 
 **Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) belong to the session or
-subagent that started them. Its desk and card show only a tag: "N commands running" and, when any exited non-zero in
-the last hour, "N commands failed". Open the detail panel for the full list under "Background commands", each with
-its status, exit code, duration, start time and last printed line. A long-running dev server does not keep a desk or card
-"running": the session's status is unchanged by them.
+subagent that started them. Its desk and card show up to two lines for the running ones, newest first, then "+N more".
+Each line has the command's name, a live elapsed time, and then one of: a progress bar with its text, shown only when
+the command's output prints a clear count or percentage (such as `45/120` or `60%`; never estimated); otherwise, once the
+output file has not changed for `stallMinutes` (default 10), "no output for N min"; otherwise the latest output line.
+Monitor watches never show the quiet note. The card also keeps the "N commands failed" tag when any exited non-zero in
+the last hour. Open the detail panel for the full list under "Background commands", each with its status, exit code,
+duration, start time and the same line. None of this changes the session's status: a long-running dev server does not
+keep a desk or card "running", and a quiet command is information only.
 
 Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
 

@@ -23,13 +23,7 @@
   const when = (ts) => (ts ? new Date(ts).toLocaleString() : null);
   const kfmt = (n) => (n == null ? '—' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
   const joinParts = (sep, ...parts) => parts.map(str).filter((p) => p.trim()).join(sep);
-  const dur = (ms) => {
-    if (ms == null || ms < 0) return null;
-    const sec = Math.round(ms / 1000);
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    return m < 60 ? `${m}m ${sec % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
-  };
+  const dur = V.dur;
 
   // ---- background commands (Bash/PowerShell run_in_background, Monitor watches) ----
   const BG = {
@@ -62,7 +56,7 @@
   }
 
   // ---- state ----
-  let host = { session: () => null, children: () => [], onChange: () => {} };
+  let host = { session: () => null, children: () => [], onChange: () => {}, stallMs: () => 600000 };
   let key = null; // the open session's key, or null
   let detail = null; // /api/sessions/:key for it, once fetched
   let lastFocus = null; // where focus was when the panel opened
@@ -248,11 +242,19 @@
     const bgItems = arr(bg.items).filter(Boolean);
     const bgTotal = num(bg.total) || bgItems.length;
     if (bgItems.length) {
-      // A running command's duration counts up: refresh it every 10 seconds, not on every update.
-      const tick = bgItems.some((t) => t.status === 'running') ? Math.floor(Date.now() / 10000) : 0;
-      add('Background commands', `Background commands · ${bgTotal}`, [bgItems, bgTotal, tick], () => [list(bgItems.map((t) => {
+      // Elapsed time and "no output" are kept moving by the page's ticker; the rest is rebuilt on change.
+      const now = Date.now();
+      const stall = host.stallMs();
+      const quietSig = bgItems.map((t) => (t.status === 'running' ? !!V.bgLine(t, now, stall).quiet : null));
+      add('Background commands', `Background commands · ${bgTotal}`, [bgItems, bgTotal, quietSig], () => [list(bgItems.map((t) => {
         const b = BG[t.status] || BG.ended;
-        const took = dur(t.endedAt && t.startedAt ? t.endedAt - t.startedAt : t.status === 'running' && t.startedAt ? Date.now() - t.startedAt : null);
+        if (t.status === 'running') {
+          return h('li', { title: [t.command, t.lastLine].filter(Boolean).join('\n') || null },
+            icon(b.cls, b.glyph),
+            h('span', { class: 'tx' }, UI.bgLine(t, now, stall), t.kind === 'monitor' ? h('span', { class: 'bgm', text: 'watch' }) : null),
+            h('span', { class: 't', text: clock(t.startedAt) }));
+        }
+        const took = dur(t.endedAt && t.startedAt ? t.endedAt - t.startedAt : null);
         const meta = [t.kind === 'monitor' ? 'watch' : null, b.label, t.exitCode != null ? `exit ${t.exitCode}` : null, took].filter(Boolean).join(' · ');
         return h('li', { title: [t.command, t.lastLine].filter(Boolean).join('\n') || null },
           icon(b.cls, b.glyph),
