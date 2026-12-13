@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago,
-  foldFamilies, helperNote, counts, groupRooms, roomLine,
+  foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, dur,
 } = require('../public/shared/view.js');
 
 let seq = 0;
@@ -132,4 +132,43 @@ test('robot_builds_svg', () => {
   assert.equal(root.attrs.viewBox, '0 0 40 44');
   const all = (n) => [n, ...n.kids.flatMap(all)];
   assert.ok(all(root).some((n) => n.attrs.class === 'arm-r'));
+});
+
+// ---- bgLine ----
+test('bgline_progress_and_elapsed', () => {
+  const now = 1_800_000_000_000;
+  const r = bgLine({ kind: 'command', description: 'npm test', startedAt: now - 192000, progress: { done: 45, total: 120 }, lastOutputAt: now - 1000 }, now, 600000);
+  assert.deepEqual(r, { name: 'npm test', elapsed: '3m 12s', progress: { ratio: 0.375, text: '45/120' }, quiet: null, line: null });
+  assert.equal(dur(45000), '45 s');
+  assert.equal(dur(3900000), '1h 05m');
+});
+
+test('bgline_percent_and_line', () => {
+  const now = 1_800_000_000_000;
+  const p = bgLine({ kind: 'command', progress: { pct: 37 }, lastOutputAt: now }, now, 600000);
+  assert.deepEqual(p.progress, { ratio: 0.37, text: '37%' });
+  assert.equal(bgLine({ progress: { done: 9, total: 3 } }, now, 600000).progress.ratio, 1);
+  const l = bgLine({ kind: 'command', progress: null, lastLine: 'built 12 files', lastOutputAt: now }, now, 600000);
+  assert.equal(l.line, 'built 12 files');
+  assert.equal(bgLine({ progress: { pct: 37 }, lastLine: 'x' }, now, 600000).line, null);
+});
+
+test('bgline_quiet_only_for_commands', () => {
+  const now = 1_800_000_000_000;
+  const it = { kind: 'command', lastOutputAt: now - 12 * 60000, lastLine: 'old' };
+  const q = bgLine(it, now, 600000);
+  assert.equal(q.quiet, 'no output for 12 min');
+  assert.equal(q.line, null);
+  assert.equal(bgLine({ ...it, kind: 'monitor' }, now, 600000).quiet, null);
+  assert.equal(bgLine({ ...it, lastOutputAt: now - 9 * 60000 }, now, 600000).quiet, null);
+  assert.equal(bgLine({ ...it, lastOutputAt: now + 5000 }, now, 600000).quiet, null);
+});
+
+test('bgline_bad_times_and_missing_fields', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(bgLine({ startedAt: now + 5000 }, now, 600000).elapsed, null);
+  assert.deepEqual(bgLine({}, now, 600000), { name: 'Background command', elapsed: null, progress: null, quiet: null, line: null });
+  assert.doesNotThrow(() => bgLine(null, now, undefined));
+  assert.equal(bgLine({ progress: { done: 5, total: 0 } }, now, 600000).progress, null);
+  assert.equal(bgLine({ description: 'x'.repeat(100) }, now, 600000).name.length, 60);
 });

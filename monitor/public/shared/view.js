@@ -131,6 +131,50 @@
     return make('Task', str(s.task).split('\n')[0], 'quiet');
   }
 
+  // ---- background commands: what one running item's line shows ----
+  const pad2 = (n) => String(n).padStart(2, '0');
+  /** Elapsed time: '45 s', '3m 12s', '1h 05m'. null for a missing, non-finite or negative span. */
+  function dur(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return `${sec} s`;
+    const m = Math.floor(sec / 60);
+    return m < 60 ? `${m}m ${pad2(sec % 60)}s` : `${Math.floor(m / 60)}h ${pad2(m % 60)}m`;
+  }
+  const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+  /** 'no output for 12 min' once `lastOutputAt` is `stallMs` or more behind `now`; else null. */
+  function quietText(lastOutputAt, now, stallMs) {
+    const lo = finite(lastOutputAt);
+    const limit = finite(stallMs) != null && stallMs > 0 ? stallMs : 600000;
+    if (lo == null || now - lo < limit) return null;
+    return `no output for ${Math.floor((now - lo) / 60000)} min`;
+  }
+
+  function bgLine(item, now, stallMs) {
+    const it = item && typeof item === 'object' ? item : {};
+    const flat = (t) => mdToText(t).replace(/\s+/g, ' ').trim();
+    const raw = flat(it.description) || flat(str(it.command).split('\n')[0]) || 'Background command';
+    const name = raw.length > 60 ? raw.slice(0, 59) + '…' : raw;
+    const started = finite(it.startedAt);
+    const elapsed = started != null && started <= now ? dur(now - started) : null;
+    let progress = null;
+    const p = it.progress && typeof it.progress === 'object' ? it.progress : null;
+    if (p) {
+      const done = finite(p.done);
+      const total = finite(p.total);
+      const pct = finite(p.pct);
+      if (done != null && total != null && total > 0 && done >= 0) {
+        progress = { ratio: Math.min(1, done / total), text: `${done}/${total}` };
+      } else if (pct != null && pct >= 0) {
+        progress = { ratio: Math.min(1, pct / 100), text: `${Math.round(Math.min(100, pct))}%` };
+      }
+    }
+    const quiet = it.kind === 'monitor' ? null : quietText(it.lastOutputAt, now, stallMs);
+    const line = !progress && !quiet ? clip(str(it.lastLine)) || null : null;
+    return { name, elapsed, progress, quiet, line };
+  }
+
   // ---- ordering and grouping ----
   const urgencyOf = (e) => URGENCY[e.state || stateOf(e)];
   const sessionOf = (e) => e.s || e;
@@ -213,7 +257,7 @@
   }
 
   const api = {
-    stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
+    dur, quietText, bgLine, stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
     URGENCY, byUrgency, foldFamilies, helperNote, counts, FILTER_STATES, groupRooms, roomLine,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

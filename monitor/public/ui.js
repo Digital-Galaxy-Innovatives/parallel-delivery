@@ -69,5 +69,25 @@
     return out;
   }
 
-  globalThis.AMUI = { h, robot, stateWord, bubble, progress, richText };
+  /**
+   * One running background item as a line: name, elapsed time, then a progress bar with its text, else
+   * "no output for N min", else the latest output line. The `time.el` and `.q` nodes are kept moving
+   * by the page's ticker (textContent only).
+   */
+  function bgLine(item, now, stallMs) {
+    const l = V.bgLine(item, now, stallMs);
+    const kids = [h('span', { class: 'bgn', text: l.name })];
+    if (l.elapsed) kids.push(h('time', { class: 'el', 'data-ts': item.startedAt, text: l.elapsed }));
+    if (l.progress) {
+      const pct = Math.round(l.progress.ratio * 100);
+      const fill = h('div', { class: 'fill' });
+      fill.style.width = pct + '%';
+      kids.push(h('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct), 'aria-label': `${l.name}: ${l.progress.text}` }, fill),
+        h('span', { class: 'bgp', text: l.progress.text }));
+    } else if (l.quiet) kids.push(h('span', { class: 'q', 'data-lo': item.lastOutputAt, text: l.quiet }));
+    else if (l.line) kids.push(h('span', { class: 'bgo', text: l.line }));
+    return h('div', { class: 'bgl' }, kids);
+  }
+
+  globalThis.AMUI = { h, robot, stateWord, bubble, progress, richText, bgLine };
 })();

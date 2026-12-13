@@ -347,14 +347,32 @@
     };
   }
 
-  /** "2 commands running", "1 command failed": today's wording for background commands. */
-  function bgTags(s) {
+  const stallMs = () => ((state.meta && Number(state.meta.stallMinutes)) || 10) * 60000;
+  const SHOWN_BG = 2;
+
+  /** The running background items a desk or card shows: newest first, at most two. */
+  function runningBg(s) {
+    const items = ((s.background && s.background.items) || []).filter((i) => i && i.status === 'running');
+    return items.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)).slice(0, SHOWN_BG);
+  }
+
+  /** What changes the background lines: ids, progress text and quiet state; never the elapsed time. */
+  function bgSig(s, now) {
+    const run = (s.background && s.background.running) || 0;
+    return [run, ...runningBg(s).map((i) => {
+      const l = V.bgLine(i, now, stallMs());
+      return [i.id, l.progress ? l.progress.text : '', !!l.quiet].join(':');
+    })].join('|');
+  }
+
+  /** The background lines, then "+N more" and the failed tag. */
+  function bgNodes(s, now) {
     const b = s.background;
     if (!b || !b.total) return [];
-    return [
-      b.running ? { cls: 'tag', text: `${plural(b.running, 'command')} running`, tip: 'Background shell commands and Monitor watches still running' } : null,
-      b.recentFailed ? { cls: 'tag bad', text: `${plural(b.recentFailed, 'command')} failed`, tip: `Background commands that exited non-zero in the last hour (${b.failed} in all)` } : null,
-    ].filter(Boolean);
+    const out = runningBg(s).map((i) => UI.bgLine(i, now, stallMs()));
+    if (b.running > SHOWN_BG) out.push(h('span', { class: 'tag', title: 'Background shell commands and Monitor watches still running', text: `+${b.running - SHOWN_BG} more` }));
+    if (b.recentFailed) out.push(h('span', { class: 'tag bad', title: `Background commands that exited non-zero in the last hour (${b.failed} in all)`, text: `${plural(b.recentFailed, 'command')} failed` }));
+    return out;
   }
 
   /**
@@ -414,7 +432,7 @@
         const kids = e.helpers.slice().sort(V.byUrgency);
         // Skip the tile when nothing it shows has changed. The time label is kept fresh by the ticker.
         // (The helper robots are this tile's own nodes, so nothing else can have moved them meanwhile.)
-        const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, P.current() === key, shared.join(' ')].join('\u0000');
+        const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, P.current() === key, shared.join(' '), bgSig(s, Date.now())].join('\u0000');
         if (next === sig) return;
         sig = next;
 
@@ -446,12 +464,12 @@
         const tagList = [
           e.orphan ? { cls: 'tag', text: 'helper', tip: 'A subagent whose parent session is not shown' } : null,
           shared.length ? { cls: 'tag shared', text: 'Shared with team', tip: `Sent to ${shared.join(', ')}` } : null,
-          ...bgTags(s),
         ].filter(Boolean);
-        tags.hidden = !tagList.length;
-        fill(tags, JSON.stringify(tagList), () => {
+        const bgs = bgNodes(s, Date.now());
+        tags.hidden = !tagList.length && !bgs.length;
+        fill(tags, JSON.stringify(tagList) + bgSig(s, Date.now()) + (s.background ? s.background.recentFailed : ''), () => {
           const f = document.createDocumentFragment();
-          f.append(...tagList.map((x) => h('span', { class: x.cls, title: x.tip, text: x.text })));
+          f.append(...tagList.map((x) => h('span', { class: x.cls, title: x.tip, text: x.text })), ...bgs);
           return f;
         });
 
@@ -773,11 +791,20 @@
   setInterval(() => {
     const now = Date.now();
     for (const t of document.querySelectorAll('time.ago')) t.textContent = agoText(Number(t.dataset.ts) || 0, now);
+    for (const t of document.querySelectorAll('time.el')) {
+      const d = V.dur(now - Number(t.dataset.ts));
+      if (d && t.textContent !== d) t.textContent = d;
+    }
+    for (const q of document.querySelectorAll('.q[data-lo]')) {
+      const d = V.quietText(Number(q.dataset.lo), now, stallMs());
+      if (d && q.textContent !== d) q.textContent = d;
+    }
   }, 1000);
 
   P.connect({
     session: (key) => state.sessions.get(key) || null,
     children: (key) => state.children.get(key) || [],
+    stallMs,
     onChange: render, // the open session's desk or card is marked selected
   });
   buildSummary();
