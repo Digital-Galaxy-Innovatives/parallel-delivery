@@ -48,3 +48,19 @@ test('demo_covers_every_state', async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('demo_background_progress', async () => {
+  const root = tmpdir('amd-demo-test-');
+  const store = await boot(buildDemo(root));
+  try {
+    const s = store.list().find((x) => stateOf(x) === 'run' && !x.subagent && x.background.items.filter((t) => t.status === 'running').length === 3);
+    assert.ok(s, 'a running session with three running background items');
+    const run = s.background.items.filter((t) => t.status === 'running');
+    assert.ok(run.some((t) => t.progress), 'one has progress');
+    assert.ok(run.some((t) => !t.progress && t.lastLine && Date.now() - t.lastOutputAt < 3 * 60000), 'one has only a last line');
+    assert.ok(run.some((t) => Date.now() - t.lastOutputAt > 3 * 60000), 'one has been quiet longer than the demo stall time');
+  } finally {
+    store.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

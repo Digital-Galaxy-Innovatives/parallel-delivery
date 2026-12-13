@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago,
-  foldFamilies, helperNote, counts, groupRooms, roomLine,
+  foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, bgLineSig, bgSpeech, spokenDur, dur, quietFlipped,
 } = require('../public/shared/view.js');
 
 let seq = 0;
@@ -132,4 +132,94 @@ test('robot_builds_svg', () => {
   assert.equal(root.attrs.viewBox, '0 0 40 44');
   const all = (n) => [n, ...n.kids.flatMap(all)];
   assert.ok(all(root).some((n) => n.attrs.class === 'arm-r'));
+});
+
+// ---- bgLine ----
+test('bgline_progress_and_elapsed', () => {
+  const now = 1_800_000_000_000;
+  const r = bgLine({ kind: 'command', description: 'npm test', startedAt: now - 192000, progress: { done: 45, total: 120 }, lastOutputAt: now - 1000 }, now, 600000);
+  assert.deepEqual(r, { name: 'npm test', elapsed: '3m 12s', progress: { ratio: 0.375, text: '45/120' }, quiet: null, line: null });
+  assert.equal(dur(45000), '45 s');
+  assert.equal(dur(3900000), '1h 05m');
+});
+
+test('bgline_percent_and_line', () => {
+  const now = 1_800_000_000_000;
+  const p = bgLine({ kind: 'command', progress: { pct: 37 }, lastOutputAt: now }, now, 600000);
+  assert.deepEqual(p.progress, { ratio: 0.37, text: '37%' });
+  assert.equal(bgLine({ progress: { done: 9, total: 3 } }, now, 600000).progress.ratio, 1);
+  const l = bgLine({ kind: 'command', progress: null, lastLine: 'built 12 files', lastOutputAt: now }, now, 600000);
+  assert.equal(l.line, 'built 12 files');
+  assert.equal(bgLine({ progress: { pct: 37 }, lastLine: 'x' }, now, 600000).line, null);
+});
+
+test('bgline_quiet_only_for_commands', () => {
+  const now = 1_800_000_000_000;
+  const it = { kind: 'command', lastOutputAt: now - 12 * 60000, lastLine: 'old' };
+  const q = bgLine(it, now, 600000);
+  assert.equal(q.quiet, 'no output for 12 min');
+  assert.equal(q.line, null);
+  assert.equal(bgLine({ ...it, kind: 'monitor' }, now, 600000).quiet, null);
+  assert.equal(bgLine({ ...it, lastOutputAt: now - 9 * 60000 }, now, 600000).quiet, null);
+  assert.equal(bgLine({ ...it, lastOutputAt: now + 5000 }, now, 600000).quiet, null);
+});
+
+test('bgline_bad_times_and_missing_fields', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(bgLine({ startedAt: now + 5000 }, now, 600000).elapsed, null);
+  assert.deepEqual(bgLine({}, now, 600000), { name: 'Background command', elapsed: null, progress: null, quiet: null, line: null });
+  assert.doesNotThrow(() => bgLine(null, now, undefined));
+  assert.equal(bgLine({ progress: { done: 5, total: 0 } }, now, 600000).progress, null);
+  assert.equal(bgLine({ description: 'x'.repeat(100) }, now, 600000).name.length, 60);
+});
+
+test('quiet_flip_detection', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(quietFlipped(now - 9 * 60000, false, now, 600000), false);
+  assert.equal(quietFlipped(now - 11 * 60000, false, now, 600000), true);
+  assert.equal(quietFlipped(now - 11 * 60000, true, now, 600000), false);
+  assert.equal(quietFlipped(now - 1000, true, now, 600000), true);
+});
+
+test('bgline_sig_tracks_last_output_not_the_clock', () => {
+  const now = 1_800_000_000_000;
+  const it = { id: 'a', kind: 'command', description: 'npm test', startedAt: now - 60000, progress: { done: 45, total: 120 }, lastOutputAt: now - 5000 };
+  const sig = bgLineSig(it, now, 600000);
+  assert.equal(bgLineSig(it, now + 30000, 600000), sig, 'elapsed time never changes the signature');
+  assert.notEqual(bgLineSig({ ...it, lastOutputAt: now - 1000 }, now, 600000), sig, 'new output rebuilds the line');
+  const w = { ...it, kind: 'monitor' };
+  assert.equal(bgLineSig({ ...w, lastOutputAt: now }, now, 600000), bgLineSig({ ...w, lastOutputAt: now - 9999 }, now, 600000), 'watches have no data-lo');
+  assert.doesNotThrow(() => bgLineSig(null, now, undefined));
+});
+
+test('stale_data_lo_cannot_loop_the_ticker', () => {
+  // Model of the page: a line is rebuilt only when its signature changes, and carries data-lo / data-quiet.
+  // Output keeps arriving (lastOutputAt advances every 30 s) while text and progress never change.
+  const t0 = 1_800_000_000_000;
+  const stall = 600000;
+  const item = (now) => ({ id: 'a', kind: 'command', description: 'watch', progress: { done: 3, total: 9 }, lastOutputAt: now - 2000 });
+  let dom = null; // { sig, lo, quiet }
+  let schedules = 0;
+  const render = (now) => {
+    const it = item(now);
+    const sig = bgLineSig(it, now, stall);
+    if (!dom || dom.sig !== sig) dom = { sig, lo: it.lastOutputAt, quiet: !!bgLine(it, now, stall).quiet };
+  };
+  render(t0);
+  for (let now = t0; now < t0 + 25 * 60000; now += 1000) {
+    if (now % 30000 === 0) render(now); // a server push
+    if (quietFlipped(dom.lo, dom.quiet, now, stall)) { schedules++; render(now); }
+  }
+  assert.equal(schedules, 0);
+});
+
+test('bg_speech_reads_progress_elapsed_and_quiet', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(bgSpeech({ kind: 'command', description: 'npm test', startedAt: now - 192000, progress: { done: 45, total: 120 }, lastOutputAt: now - 1000 }, now, 600000), 'npm test, 45 of 120, running 3 minutes');
+  assert.equal(bgSpeech({ kind: 'command', description: 'npm run dev', startedAt: now - 3600000, lastOutputAt: now - 12 * 60000 }, now, 600000), 'npm run dev, no output for 12 minutes');
+  assert.equal(bgSpeech({ kind: 'command', command: 'build', progress: { pct: 37 }, startedAt: now - 1000 }, now, 600000), 'build, 37 percent, running 1 second');
+  assert.equal(bgSpeech({ kind: 'monitor', description: 'tail', lastOutputAt: now - 99 * 60000, lastLine: 'ok' }, now, 600000), 'tail, latest output ok');
+  assert.equal(spokenDur(3900000), '1 hour 5 minutes');
+  assert.equal(spokenDur(-1), null);
+  assert.doesNotThrow(() => bgSpeech(null, now, undefined));
 });
