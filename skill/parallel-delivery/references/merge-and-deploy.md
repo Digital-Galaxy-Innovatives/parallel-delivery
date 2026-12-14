@@ -36,21 +36,27 @@ checkout: the second pull changes the files under the first check, and both use 
 the other's records and fails for no fault of the code.
 
 - **A lock.** Before it pulls, the script takes `parallel-delivery-check.lock` in the git directory (shared by every
-  worktree and by both twins), holding the pull request's number. A second run says `Waiting for the <working branch>
-  check of #N to finish` and waits, at most `checks_timeout_minutes`. The lock is let go when the check ends, passed or
-  failed, and before any deploy. A run that is killed outright can leave it behind: after the wait, the script stops
-  with exit `4` and names the file. Delete it only when no check is running.
+  worktree and by both twins), holding the pull request's number, the process that took it and when. A second run
+  says `Waiting for the <working branch> check of #N to finish (started M minutes ago, ...)` and waits, at most
+  `checks_timeout_minutes`. The lock is let go when the check ends, passed or failed, and before any deploy, and only
+  if it is still this run's own. A run that is killed outright can leave it behind: the waiting run then says the lock
+  looks stale when that process is no longer running on this machine, and after the wait it stops with exit `4` and
+  names the file. Delete it only when no check is running.
 - **A database per run**, when `check_database_prefix` is set in `delivery.yml`. The check gets `<prefix>_<pr>` (lower
-  case, with `test` or `scratch` in the prefix, at most 63 characters) in the variable `check_database_variable`
+  case, with `test` or `scratch` as a word of its own in the prefix, such as `myapp_test_merge`, at most 63
+  characters) in the variable `check_database_variable`
   (default `TEST_DATABASE_URL`). Its address is the first of `check_database_from` (default `TEST_DATABASE_URL
   DATABASE_URL`) that is set in the environment, or else in `.env` at the top of the repository, with only the
-  database name changed. The name never comes from the working database's name, so a check cannot land on it. After
+  database name changed; the script goes on only if the database in the new address (its path, before any `?` or
+`#`) is exactly that name. The name never comes from the working database's name, so a check cannot land on it. After
   the check, passed or failed, `check_database_drop_command` runs with the same variable set, to drop it; if it fails,
-  the script names the database to drop by hand. No address is ever printed. The check itself must create the
+  the script names the database to drop by hand. The script never prints the address, under `bash -x` too; the
+  check's own output must not print it either. The check itself must create the
   database when it is missing, and must refuse a database that is not a test one.
 - **A check that could not run is not a failing check.** When the check fails and its output has a line that says the
-  machine refused to start part of it (`check_machine_errors`, a regular expression; by default `spawn UNKNOWN`,
-  `spawn EAGAIN`, `spawn ENOMEM`, `EMFILE`, `ENFILE`, `Cannot allocate memory` or `Resource temporarily unavailable`),
+  machine refused to start part of it (`check_machine_errors`, a case-sensitive regular expression; by default `spawn UNKNOWN`,
+  `spawn EAGAIN`, `spawn ENOMEM`, `EMFILE` or `ENFILE` as words of their own, `Cannot allocate memory` or `Resource
+  temporarily unavailable`),
   the script says the working branch was not checked, exit `4`, not that it fails. Until a check has run, merge and
   deploy nothing else: run `check_command` again when the machine is less busy.
 

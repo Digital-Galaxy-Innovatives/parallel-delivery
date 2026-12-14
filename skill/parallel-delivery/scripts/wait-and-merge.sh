@@ -154,28 +154,47 @@ branch=$(git -C "$root" branch --show-current)
 
 # One check at a time in this checkout: a second merge's pull would change the files under the first check, and the two
 # would share whatever the check uses (a test database). The lock is a file under the git directory, shared by every
-# worktree and by the PowerShell twin; it holds the number of the pull request whose check holds it.
+# worktree and by the PowerShell twin. It holds "<pr> <pid> <start>": the pull request whose check holds it, the process
+# that took it (its Windows process id under Git Bash, as the PowerShell twin writes) and when, in Unix seconds.
 gitdir=$(git -C "$root" rev-parse --git-common-dir)
 case "$gitdir" in /*|[A-Za-z]:*) ;; *) gitdir="$root/$gitdir" ;; esac
 lock="$gitdir/parallel-delivery-check.lock"
 log="$gitdir/parallel-delivery-check-$pr.log"
-have_lock=0; scratch=""; dbvar=""; drop_cmd=""
+scratch=""; dbvar=""; drop_cmd=""
+my_pid=$(cat "/proc/$$/winpid" 2>/dev/null) || my_pid=$$
+my_lock="$pr $my_pid $(date +%s)"
 take_lock() {
   # noclobber creates the file only when it is not there (O_EXCL), so two runs never both get it.
-  ( set -C; printf '%s\n' "$pr" > "$lock" ) 2>/dev/null
+  ( set -C; printf '%s\n' "$my_lock" > "$lock" ) 2>/dev/null
+}
+pid_alive() {
+  if [ -e "/proc/$$/winpid" ]; then
+    tasklist //NH //FI "PID eq $1" 2>/dev/null | grep -q "[[:space:]]$1[[:space:]]"
+  else
+    ps -p "$1" >/dev/null 2>&1
+  fi
 }
 wait_for_lock() {
-  local deadline=$((SECONDS + timeout_min * 60)) said="" holder
+  local deadline=$((SECONDS + timeout_min * 60)) said="" stale_said="" held holder pid start age
   until take_lock; do
-    holder=$(head -1 "$lock" 2>/dev/null | tr -cd '0-9') || holder=""
-    if [ -n "$holder" ] && [ "$said" != "$holder" ]; then
-      echo "Waiting for the $working check of #$holder to finish (at most $timeout_min minutes)..."
-      said=$holder
+    held=$(head -1 "$lock" 2>/dev/null) || held=""
+    read -r holder pid start _ <<<"$held" || true
+    case "$holder" in ''|*[!0-9]*) holder="" ;; esac
+    case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+    case "$start" in ''|*[!0-9]*) start="" ;; esac
+    if [ -n "$holder" ] && [ "$said" != "$held" ]; then
+      age=""
+      [ -z "$start" ] || age="started $(( ($(date +%s) - start) / 60 )) minutes ago, "
+      echo "Waiting for the $working check of #$holder to finish (${age}at most $timeout_min minutes)..."
+      said=$held
+    fi
+    if [ -n "$pid" ] && [ "$stale_said" != "$held" ] && ! pid_alive "$pid"; then
+      echo "The lock looks stale: process $pid, which took it for #$holder, is no longer running on this machine. If no check is running, delete $lock."
+      stale_said=$held
     fi
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 5
   done
-  have_lock=1
 }
 # On every way out, once: drop the check's own database, then let the next check in.
 finish_check() {
@@ -191,7 +210,8 @@ finish_check() {
     unset "$dbvar"
   fi
   rm -f "$log"
-  if [ "$have_lock" = 1 ]; then rm -f "$lock"; have_lock=0; fi
+  # Only this run's own lock: one deleted by hand and taken by another run since stays.
+  if [ "$(head -1 "$lock" 2>/dev/null)" = "$my_lock" ]; then rm -f "$lock"; fi
 }
 trap finish_check EXIT
 trap 'exit 130' INT
@@ -215,15 +235,23 @@ setting_from_env() {
 # Neither address is ever printed. Sets why_not and fails when it cannot.
 why_not=""
 own_database() {
-  local prefix from name base="" v url
+  # Never trace the address, even under bash -x.
+  local had_x=0 rc=0
+  case $- in *x*) had_x=1; { set +x; } 2>/dev/null ;; esac
+  own_database_untraced || rc=$?
+  [ "$had_x" = 0 ] || set -x
+  return "$rc"
+}
+own_database_untraced() {
+  local prefix from name base="" v url got
   prefix=$(get check_database_prefix)
   [ -n "$prefix" ] || return 0
   dbvar=$(get check_database_variable); dbvar=${dbvar:-TEST_DATABASE_URL}
   from=$(get check_database_from); from=${from:-TEST_DATABASE_URL DATABASE_URL}
   drop_cmd=$(get check_database_drop_command)
   name="${prefix}_$pr"
-  if ! [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || ! [[ "$prefix" =~ (test|scratch) ]] || [ "${#name}" -gt 63 ]; then
-    why_not="check_database_prefix in delivery.yml must be lower-case letters, digits and _, contain test or scratch, and leave the name (${name:0:80}) at most 63 characters"
+  if ! [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || ! [[ "$prefix" =~ (^|_)(test|scratch)(_|$) ]] || [ "${#name}" -gt 63 ]; then
+    why_not="check_database_prefix in delivery.yml must be lower-case letters, digits and _, have test or scratch as a word of its own (my_test_merge), and leave the name (${name:0:80}) at most 63 characters"
     return 1
   fi
   for v in $dbvar $from; do
@@ -234,19 +262,23 @@ own_database() {
     [ -z "$base" ] || break
   done
   [ -n "$base" ] || { why_not="none of $from is set, in the environment or in .env"; return 1; }
-  # Scheme, credentials, host, port and options stay; only the database name changes.
-  url=$(printf '%s' "$base" | sed -E "s|^([A-Za-z][A-Za-z0-9+.-]*://(.*@)?[^/?#@]*)(/[^?#]*)?|\\1/$name|")
-  case "$url" in
-    *://*/"$name"|*://*/"$name"\?*) ;;
-    *) why_not="$v does not hold a database address (scheme://host/name)"; return 1 ;;
-  esac
+  # Scheme, credentials, host, port and options stay; only the database name changes. The authority ends at the first
+  # / ? or #, so an @ in the options cannot move it.
+  url=$(printf '%s' "$base" | sed -E "s|^([A-Za-z][A-Za-z0-9+.-]*://[^/?#]*)(/[^?#]*)?|\\1/$name|")
+  # The database the check will use is the path before any ? or #: it must be exactly the new name.
+  got=$(printf '%s' "${url%%[?#]*}" | sed -E 's|^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*/||')
+  case "$url" in [A-Za-z]*://*) ;; *) got="" ;; esac
+  if [ "$got" != "$name" ]; then
+    why_not="$v does not hold a database address (scheme://host/name)"; return 1
+  fi
   export "$dbvar=$url"
   scratch=$name
 }
 
 # Lines that say the machine, not the code, stopped the check: a test file that never started is not a failing test.
 machine_errors=$(get check_machine_errors)
-machine_errors=${machine_errors:-spawn UNKNOWN|spawn EAGAIN|spawn ENOMEM|EMFILE|ENFILE|Cannot allocate memory|Resource temporarily unavailable}
+# Case-sensitive, and the error codes as words of their own: openFile is not ENFILE.
+machine_errors=${machine_errors:-(^|[^A-Za-z0-9_])(spawn (UNKNOWN|EAGAIN|ENOMEM)|EMFILE|ENFILE)([^A-Za-z0-9_]|\$)|Cannot allocate memory|Resource temporarily unavailable}
 not_run() {
   echo "$1 $working was not checked after #$pr: do not merge or deploy anything else until a check of $working has run." >&2
   exit 4

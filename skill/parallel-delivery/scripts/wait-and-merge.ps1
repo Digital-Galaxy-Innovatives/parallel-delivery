@@ -142,34 +142,44 @@ $branch = "$(git -C $root branch --show-current)".Trim()
 
 # One check at a time in this checkout: a second merge's pull would change the files under the first check, and the two
 # would share whatever the check uses (a test database). The lock is a file under the git directory, shared by every
-# worktree and by the bash twin; it holds the number of the pull request whose check holds it.
+# worktree and by the bash twin. It holds "<pr> <pid> <start>": the pull request whose check holds it, the process that
+# took it and when, in Unix seconds.
 $gitDir = "$(git -C $root rev-parse --git-common-dir)".Trim()
 if (-not [System.IO.Path]::IsPathRooted($gitDir)) { $gitDir = Join-Path $root $gitDir }
 $lock = Join-Path $gitDir 'parallel-delivery-check.lock'
 $log = Join-Path $gitDir "parallel-delivery-check-$Pr.log"
-$script:haveLock = $false; $script:scratch = ''; $script:dbVar = ''; $script:dropCmd = ''
+$script:scratch = ''; $script:dbVar = ''; $script:dropCmd = ''
+$myLock = "$Pr $PID $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+function Read-Lock { try { ([System.IO.File]::ReadAllText($lock) -split "`r?`n")[0] } catch { '' } }
 function Get-Lock {
   # CreateNew makes the file only when it is not there, so two runs never both get it.
   try {
     $stream = [System.IO.File]::Open($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-    try { $bytes = [System.Text.Encoding]::ASCII.GetBytes("$Pr`n"); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    try { $bytes = [System.Text.Encoding]::ASCII.GetBytes("$myLock`n"); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
     return $true
   } catch { return $false }
 }
 function Wait-ForLock {
-  $deadline = (Get-Date).AddMinutes($timeoutMin); $said = ''
+  $deadline = (Get-Date).AddMinutes($timeoutMin); $said = ''; $staleSaid = ''
   while (-not (Get-Lock)) {
-    $holder = ''
-    try { $holder = ([System.IO.File]::ReadAllText($lock) -replace '[^0-9]', '') } catch { }
-    if ($holder -and $said -ne $holder) {
-      # Not plain output: inside a function that would become part of what it returns.
-      [Console]::Out.WriteLine("Waiting for the $working check of #$holder to finish (at most $timeoutMin minutes)...")
-      $said = $holder
+    $held = Read-Lock
+    $parts = @("$held".Trim() -split '\s+')
+    $holder = if ($parts[0] -match '^\d+$') { $parts[0] } else { '' }
+    $holderPid = if ($parts.Count -gt 1 -and $parts[1] -match '^\d+$') { [int]$parts[1] } else { 0 }
+    $start = if ($parts.Count -gt 2 -and $parts[2] -match '^\d+$') { [long]$parts[2] } else { 0 }
+    # Not plain output: inside a function that would become part of what it returns.
+    if ($holder -and $said -ne $held) {
+      $age = if ($start) { "started $([math]::Floor(([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $start) / 60)) minutes ago, " } else { '' }
+      [Console]::Out.WriteLine("Waiting for the $working check of #$holder to finish (${age}at most $timeoutMin minutes)...")
+      $said = $held
+    }
+    if ($holderPid -and $staleSaid -ne $held -and -not (Get-Process -Id $holderPid -ErrorAction SilentlyContinue)) {
+      [Console]::Out.WriteLine("The lock looks stale: process $holderPid, which took it for #$holder, is no longer running on this machine. If no check is running, delete $lock.")
+      $staleSaid = $held
     }
     if ((Get-Date) -ge $deadline) { return $false }
     Start-Sleep -Seconds 5
   }
-  $script:haveLock = $true
   return $true
 }
 # On every way out, once: drop the check's own database, then let the next check in.
@@ -187,7 +197,8 @@ function Complete-Check {
     [Environment]::SetEnvironmentVariable($script:dbVar, $null)
   }
   Remove-Item -Force -ErrorAction SilentlyContinue $log
-  if ($script:haveLock) { Remove-Item -Force -ErrorAction SilentlyContinue $lock; $script:haveLock = $false }
+  # Only this run's own lock: one deleted by hand and taken by another run since stays.
+  if ((Read-Lock) -eq $myLock) { Remove-Item -Force -ErrorAction SilentlyContinue $lock }
 }
 
 # A value from the environment, else from .env at the top of the repository (KEY=value, quoted or not).
@@ -213,18 +224,21 @@ function Set-OwnDatabase {
   $from = Get-Setting 'check_database_from'; if (-not $from) { $from = 'TEST_DATABASE_URL DATABASE_URL' }
   $script:dropCmd = Get-Setting 'check_database_drop_command'
   $name = "${prefix}_$Pr"
-  if ($name -cnotmatch '^[a-z][a-z0-9_]*$' -or $prefix -notmatch 'test|scratch' -or $name.Length -gt 63) {
+  if ($name -cnotmatch '^[a-z][a-z0-9_]*$' -or $prefix -cnotmatch '(^|_)(test|scratch)(_|$)' -or $name.Length -gt 63) {
     $shown = if ($name.Length -gt 80) { $name.Substring(0, 80) } else { $name }
-    return "check_database_prefix in delivery.yml must be lower-case letters, digits and _, contain test or scratch, and leave the name ($shown) at most 63 characters"
+    return "check_database_prefix in delivery.yml must be lower-case letters, digits and _, have test or scratch as a word of its own (my_test_merge), and leave the name ($shown) at most 63 characters"
   }
   $names = @($from -split '\s+' | Where-Object { $_ })
   foreach ($v in @($script:dbVar) + $names) { if ($v -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { return "'$v' in delivery.yml is not a variable name" } }
   $base = ''; $source = ''
   foreach ($v in $names) { $base = Get-EnvSetting $v; $source = $v; if ($base) { break } }
   if (-not $base) { return "none of $($names -join ' ') is set, in the environment or in .env" }
-  # Scheme, credentials, host, port and options stay; only the database name changes.
-  $url = [regex]::Replace($base, '^([A-Za-z][A-Za-z0-9+.-]*://(.*@)?[^/?#@]*)(/[^?#]*)?', { param($m) "$($m.Groups[1].Value)/$name" })
-  if ($url -notmatch "://.*/$([regex]::Escape($name))(\?.*)?$") { return "$source does not hold a database address (scheme://host/name)" }
+  # Scheme, credentials, host, port and options stay; only the database name changes. The authority ends at the first
+  # / ? or #, so an @ in the options cannot move it.
+  $url = [regex]::Replace($base, '^([A-Za-z][A-Za-z0-9+.-]*://[^/?#]*)(/[^?#]*)?', { param($m) "$($m.Groups[1].Value)/$name" })
+  # The database the check will use is the path before any ? or #: it must be exactly the new name.
+  $got = if ($url -match '^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*/([^?#]*)') { $Matches[1] } else { '' }
+  if ($got -cne $name) { return "$source does not hold a database address (scheme://host/name)" }
   [Environment]::SetEnvironmentVariable($script:dbVar, $url)
   $script:scratch = $name
   return ''
@@ -232,7 +246,8 @@ function Set-OwnDatabase {
 
 # Lines that say the machine, not the code, stopped the check: a test file that never started is not a failing test.
 $machineErrors = Get-Setting 'check_machine_errors'
-if (-not $machineErrors) { $machineErrors = 'spawn UNKNOWN|spawn EAGAIN|spawn ENOMEM|EMFILE|ENFILE|Cannot allocate memory|Resource temporarily unavailable' }
+# Case-sensitive, and the error codes as words of their own: openFile is not ENFILE.
+if (-not $machineErrors) { $machineErrors = '(^|[^A-Za-z0-9_])(spawn (UNKNOWN|EAGAIN|ENOMEM)|EMFILE|ENFILE)([^A-Za-z0-9_]|$)|Cannot allocate memory|Resource temporarily unavailable' }
 function Stop-NotRun([string]$Why) {
   Stop-With "$Why $working was not checked after #${Pr}: do not merge or deploy anything else until a check of $working has run." 4
 }
@@ -269,7 +284,7 @@ try {
         & $pwsh -NoProfile -NonInteractive -Command $inner 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
         $code = $LASTEXITCODE
       } finally { Pop-Location }
-      $hits = @(if ($code -ne 0 -and (Test-Path $log)) { Get-Content $log | Where-Object { $_ -match $machineErrors } })
+      $hits = @(if ($code -ne 0 -and (Test-Path $log)) { Get-Content $log | Where-Object { $_ -cmatch $machineErrors } })
       if ($hits.Count) {
         $first = ($hits[0] -replace '://[^/@\s]*@', '://[hidden]@')
         if ($first.Length -gt 160) { $first = $first.Substring(0, 160) }

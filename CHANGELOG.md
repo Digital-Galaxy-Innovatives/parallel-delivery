@@ -3,8 +3,9 @@
 ## Unreleased
 
 - **Scripts:** `wait-and-merge` runs one working-branch check at a time per checkout: a second merge waits for the
-  first one's pull and check (a lock file in the git directory, let go even when the check fails) and says `Waiting for
-  the dev check of #N`. With the new `check_database_prefix` in `delivery.yml`, each check gets a database of its own,
+  first one's pull and check (a lock file in the git directory holding the pull request, process and start time, let
+  go even when the check fails, and only by the run that took it) and says `Waiting for the dev check of #N`, and when
+  the lock looks stale. With the new `check_database_prefix` in `delivery.yml`, each check gets a database of its own,
   `<prefix>_<pr>`, handed over in `check_database_variable` and dropped by `check_database_drop_command` afterwards,
   passed or failed; no address is printed. A check the machine could not run (`spawn UNKNOWN` and the like,
   `check_machine_errors`) is reported as not checked, exit 4, instead of as failing.
