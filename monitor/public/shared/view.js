@@ -9,6 +9,7 @@
   const LABELS = { need: 'Needs you', run: 'Working', stuck: 'Stuck', fail: 'Failed', idle: 'Idle', done: 'Done' };
 
   const str = (v) => (typeof v === 'string' ? v : '');
+  const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
   function stateOf(s) {
     const st = s.status;
@@ -92,13 +93,17 @@
     return undefined;
   }
 
-  function bubbleFor(s) {
+  function bubbleFor(s, now = Date.now()) {
     const make = (heading, text, tone) => {
       const c = clip(text || '');
       return { heading, text: c || FALLBACK, tone };
     };
     const state = stateOf(s);
     const reason = str(s.statusReason);
+    const limited = lastOf(s.blockers, (b) => blockerReset(b, now));
+    if (limited && (state === 'need' || state === 'fail')) {
+      return { heading: 'Rate limited', text: `${clip(limited.text) || 'Limit hit'} · ${blockerReset(limited, now)}`, tone: 'err' };
+    }
     if (state === 'need') {
       const b = lastOf(s.blockers, (x) => x && x.open && x.severity === 'blocking');
       if (b && b.kind === 'question') return make('Asking you', stripQuestion(b.text), 'ask');
@@ -131,6 +136,60 @@
     return make('Task', str(s.task).split('\n')[0], 'quiet');
   }
 
+  function resetLabel(resetsAt, now) {
+    if (finite(resetsAt) == null || resetsAt <= now) return '';
+    const reset = new Date(resetsAt);
+    const time = reset.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const day = reset.toDateString() === new Date(now).toDateString() ? '' : reset.toLocaleDateString([], { weekday: 'short' }) + ' ';
+    return `resets ${day}${time}`;
+  }
+
+  function blockerReset(blocker, now = Date.now()) {
+    return blocker?.open && blocker.kind === 'rate-limit' ? resetLabel(blocker.resetsAt, now) : '';
+  }
+
+  function countdownText(until, now) {
+    if (finite(until) == null || until <= now) return '';
+    return `in ${dur(Math.ceil((until - now) / 1000) * 1000)}`;
+  }
+
+  function usageWindow(window, label, spokenLabel, threshold, now) {
+    const used = finite(window?.used);
+    const status = used != null && used >= threshold ? 'over limit' : used >= 75 ? 'near limit' : '';
+    const reset = resetLabel(window?.resetsAt, now);
+    const value = used == null ? 'unknown' : `${used}%`;
+    const speech = [spokenLabel, used == null ? 'usage unknown' : `${value} used`, reset, status].filter(Boolean).join(', ');
+    return { label, value, ratio: used == null ? null : Math.min(1, used / 100), reset, status, speech };
+  }
+
+  function limitsRows(data, now) {
+    if (!data) return [];
+    const rows = [];
+    for (const [agent, label] of [['codex', 'Codex'], ['claude', 'Claude']]) {
+      const record = data[agent];
+      if (!record && !(agent === 'claude' && data.claudeEnabled && data.codex)) continue;
+      const readingAt = record?.readingAt ?? null;
+      const hit = record?.hit;
+      const reset = resetLabel(hit?.resetsAt, now);
+      let message = '';
+      if (hit) message = [agent === 'claude' ? '5-hour limit hit' : 'Rate limit hit', reset].filter(Boolean).join(' · ');
+      else if (readingAt == null) message = 'No limit hit';
+      const windows = readingAt == null ? [] : [
+        usageWindow(record.short, '5h', '5-hour window', data.threshold, now),
+        usageWindow(record.long, 'week', 'weekly window', data.threshold, now),
+      ];
+      rows.push({
+        agent, label, readingAt, windows, message, setup: agent === 'claude' && readingAt == null,
+        countdownAt: hit?.resetsAt ?? hit?.until ?? null,
+        countdownPrefix: hit && hit.resetsAt == null ? 'clears ' : '',
+      });
+    }
+    for (const label of data.otherTools || []) {
+      rows.push({ label, message: 'not tracked', explanation: 'keeps no local usage record; it is switched away from only when it reports a limit error' });
+    }
+    return rows;
+  }
+
   // ---- background commands: what one running item's line shows ----
   const pad2 = (n) => String(n).padStart(2, '0');
   /** Elapsed time: '45 s', '3m 12s', '1h 05m'. null for a missing, non-finite or negative span. */
@@ -141,7 +200,6 @@
     const m = Math.floor(sec / 60);
     return m < 60 ? `${m}m ${pad2(sec % 60)}s` : `${Math.floor(m / 60)}h ${pad2(m % 60)}m`;
   }
-  const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
   /** 'no output for 12 min' once `lastOutputAt` is `stallMs` or more behind `now`; else null. */
   function quietText(lastOutputAt, now, stallMs) {
@@ -297,6 +355,7 @@
 
   const api = {
     dur, quietText, quietFlipped, bgLine, bgLineSig, bgSpeech, spokenDur, stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago, title,
+    limitsRows, resetLabel, blockerReset, countdownText,
     URGENCY, byUrgency, foldFamilies, helperNote, counts, FILTER_STATES, groupRooms, roomLine,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -54,6 +54,8 @@ class SessionState {
     this.milestones = [];
     this.tests = [];
     this.blockers = [];
+    this.limitReading = null;
+    this.limitHits = [];
     this.timeline = [];
     this.files = new Set();
     this.counts = { tools: 0, errors: 0, turns: 0 };
@@ -127,6 +129,19 @@ class SessionState {
 
   closeBlockers(pred) {
     for (const b of this.blockers) if (b.open && pred(b)) b.open = false;
+  }
+
+  onLimitHit(hit, text) {
+    this.limitHits.push(hit);
+    this.turnOpen = false;
+    this.turnEnd = 'failed';
+    this.endedAt = hit.at;
+    this.closeBlockers((b) => b.kind === 'rate-limit');
+    const blocker = this.openBlocker(hit.at, 'rate-limit', 'blocking', text);
+    blocker.resetsAt = hit.resetsAt;
+    blocker.limitUntil = hit.until;
+    this.setActivity(hit.at, 'error', text);
+    this.timelineAdd(hit.at, 'error', text);
   }
 
   addFile(p) {
@@ -290,6 +305,10 @@ function deriveStatus(s, now, cfg) {
 
 // ---- serialisation ---------------------------------------------------------------------------
 
+function localBlockers(s, now) {
+  return s.blockers.map(({ limitUntil, ...b }) => limitUntil != null && limitUntil <= now ? { ...b, open: false } : b);
+}
+
 function toSummary(s, ctx) {
   const { now, cfg, git } = ctx;
   const st = deriveStatus(s, now, cfg);
@@ -297,7 +316,7 @@ function toSummary(s, ctx) {
   // Leftover blockers on a finished session are history, not a current problem: keep them in the
   // detail view, but do not flag the card as blocked.
   const finished = st.status === 'completed' || st.status === 'ended';
-  const allOpen = s.blockers.filter((b) => b.open);
+  const allOpen = localBlockers(s, now).filter((b) => b.open);
   const openBlockers = finished ? [] : allOpen;
   const blocked = openBlockers.some((b) => b.severity === 'blocking') || st.status === 'failed' || st.status === 'interrupted';
   const lastTest = s.tests[s.tests.length - 1] || null;
@@ -376,7 +395,7 @@ function toDetail(s, ctx) {
     ...sum,
     milestones: s.milestones.slice(),
     tests: s.tests.slice(),
-    blockers: s.blockers.slice(-30),
+    blockers: localBlockers(s, ctx.now).slice(-30),
     timeline: s.timeline.slice(),
     files: [...s.files].slice(0, 100),
     background: backgroundSummary(s, 100, isGone(s, sum.status), ctx.now),

@@ -5,6 +5,55 @@ const {
   stateOf, stateLabel, bubbleFor, mdSegments, mdToText, shortModel, ago,
   foldFamilies, helperNote, counts, groupRooms, roomLine, bgLine, bgLineSig, bgSpeech, spokenDur, dur, quietFlipped,
 } = require('../public/shared/view.js');
+const { limitsRows, countdownText, resetLabel, blockerReset } = require('../public/shared/view.js');
+
+test('limits rows provide window labels, threshold text and a Claude setup fallback', () => {
+  const now = new Date(2026, 0, 2, 10).getTime();
+  const resetsAt = now + 3600000;
+  const data = { threshold: 92, claudeEnabled: true, codex: { readingAt: now, short: { used: 75, resetsAt }, long: { used: 92 } } };
+  const [codex, claude] = limitsRows(data, now);
+  assert.equal(codex.label, 'Codex');
+  assert.equal(codex.windows[0].status, 'near limit');
+  assert.equal(codex.windows[0].ratio, 0.75);
+  assert.equal(codex.windows[0].speech, `5-hour window, 75% used, ${resetLabel(resetsAt, now)}, near limit`);
+  assert.equal(codex.windows[1].status, 'over limit');
+  assert.equal(claude.message, 'No limit hit');
+  assert.equal(claude.setup, true);
+  assert.deepEqual(limitsRows({ claudeEnabled: true }, now), []);
+  const [hit] = limitsRows({ ...data, codex: null, claude: { hit: { at: now, until: resetsAt, resetsAt } } }, now);
+  assert.equal(hit.message, `5-hour limit hit · ${resetLabel(resetsAt, now)}`);
+  assert.equal(hit.countdownAt, resetsAt);
+  const [fallback] = limitsRows({ ...data, codex: null, claude: { hit: { at: now, until: resetsAt, resetsAt: null } } }, now);
+  assert.equal(fallback.countdownAt, resetsAt);
+  assert.equal(fallback.countdownPrefix, 'clears ');
+  const [unknown] = limitsRows({ ...data, codex: { readingAt: now, short: null, long: { used: 74 } } }, now);
+  assert.equal(unknown.windows[0].speech, '5-hour window, usage unknown');
+  assert.equal(unknown.windows[1].status, '');
+  const [early] = limitsRows({ ...data, threshold: 50 }, now);
+  assert.equal(early.windows[0].status, 'over limit');
+});
+
+test('countdown and blocker reset labels use the supplied clock', () => {
+  const now = new Date(2026, 0, 2, 10).getTime();
+  const reset = now + 8000000;
+  assert.equal(countdownText(reset, now), 'in 2h 13m');
+  assert.equal(countdownText(reset, reset - 500), 'in 1 s');
+  assert.equal(countdownText(reset, reset), '');
+  const blocker = { kind: 'rate-limit', open: true, severity: 'blocking', text: 'Rate limit hit', resetsAt: reset };
+  const time = new Date(reset).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  assert.equal(blockerReset(blocker, now), `resets ${time}`);
+  assert.equal(blockerReset(blocker, reset), '');
+  assert.equal(blockerReset({ ...blocker, open: false }, now), '');
+  assert.match(bubbleFor({ status: 'failed', blockers: [blocker] }, now).text, /Rate limit hit · resets /);
+  assert.equal(bubbleFor({ status: 'running', blockers: [blocker] }, reset).text, 'Rate limit hit');
+});
+
+test('configured tools show without local readings and explain the routing rule', () => {
+  const [other] = limitsRows({ claudeEnabled: true, otherTools: ['Example Tool'] }, 0);
+  assert.equal(other.label, 'Example Tool');
+  assert.equal(other.message, 'not tracked');
+  assert.match(other.explanation, /keeps no local usage record; it is switched away from only when it reports a limit error/);
+});
 
 let seq = 0;
 const sess = (over) => ({

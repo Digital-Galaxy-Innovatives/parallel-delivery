@@ -276,6 +276,76 @@
     }
   }
 
+  // A limits event updates the windows. The ticker only changes the time labels on these nodes.
+  const limitEntries = new Map();
+  const usageDocs = 'https://deepwiki.com/jarrodwatts/claude-hud/3.3-configuration-files-and-external-usage#data-flow-writeexternalusagesnapshot';
+
+  function limitEntry(agent) {
+    const label = h('b');
+    const windows = h('div', { class: 'limit-windows' });
+    const message = h('span', { class: 'limit-hit' });
+    const countdown = h('span', { class: 'limit-countdown' });
+    const age = h('time', { class: 'limit-age' });
+    const setup = agent === 'claude' ? h('a', { class: 'limit-setup', href: usageDocs, target: '_blank', rel: 'noopener noreferrer' }, 'Set up Claude usage') : null;
+    const hit = h('span', null, message, countdown);
+    const node = h('div', { class: 'limit-entry' }, label, h('div', { class: 'limit-body' }, windows, hit, age, setup));
+    const entries = $('#limit-entries');
+    if (agent === 'codex') entries.prepend(node);
+    else entries.append(node);
+    return { node, label, windows, hit, message, countdown, age, setup };
+  }
+
+  function limitWindow(w) {
+    const value = h('span', { class: 'limit-value' }, w.value);
+    const visual = h('span', { class: 'limit-reading', 'aria-hidden': 'true' }, w.label);
+    if (w.ratio != null) {
+      const fill = h('span', { class: 'limit-fill' });
+      fill.style.width = `${w.ratio * 100}%`;
+      visual.append(h('span', { class: `limit-track${w.status ? ' ' + (w.status === 'over limit' ? 'over' : 'near') : ''}` }, fill));
+    }
+    visual.append(value);
+    if (w.reset) visual.append(h('span', { class: 'limit-reset' }, w.reset));
+    if (w.status) visual.append(h('span', { class: 'limit-status' }, w.status));
+    return h('span', { class: 'limit-window' }, visual, h('span', { class: 'sr' }, w.speech));
+  }
+
+  function tickLimits(now) {
+    for (const row of limitEntries.values()) {
+      if (row.node.hidden) continue;
+      setText(row.age, row.readingAt == null ? '' : `as of ${V.ago(row.readingAt, now)}`);
+      const countdown = V.countdownText(row.countdownAt, now);
+      setText(row.countdown, countdown ? row.countdownPrefix + countdown : '');
+    }
+  }
+
+  function renderLimits(data) {
+    const now = Date.now();
+    const rows = V.limitsRows(data, now);
+    $('#limits').hidden = rows.length === 0;
+    $('#limit-entries').hidden = !rows.some((r) => r.agent);
+    for (const agent of ['codex', 'claude']) {
+      const next = rows.find((r) => r.agent === agent);
+      const row = next ? rowFor(limitEntries, agent, () => limitEntry(agent)) : limitEntries.get(agent);
+      if (!row) continue;
+      row.node.hidden = !next;
+      if (!next) continue;
+      setText(row.label, next.label);
+      row.hit.hidden = !next.message;
+      setText(row.message, next.message);
+      row.windows.replaceChildren(...next.windows.map(limitWindow));
+      if (row.setup) row.setup.hidden = !next.setup;
+      row.readingAt = next.readingAt;
+      row.countdownAt = next.countdownAt;
+      row.countdownPrefix = next.countdownPrefix;
+    }
+    const others = rows.filter((r) => r.explanation);
+    const list = $('#limits-other');
+    list.hidden = !others.length;
+    list.replaceChildren(...others.map(({ label, message, explanation }) => h('li', { title: explanation },
+      h('b', { text: label }), ' · ', message, h('span', { class: 'sr' }, `, ${explanation}`))));
+    tickLimits(now);
+  }
+
   // ---- needs-you banner: up to three, then "and N more" ----
   const moreBtn = h('button', { type: 'button', class: 'more', onclick: () => setFilter('need') });
 
@@ -728,6 +798,7 @@
       schedule();
     });
     es.addEventListener('meta', (e) => { state.meta = JSON.parse(e.data); schedule(); }); // the desks' "Shared with team" tag reads it
+    es.addEventListener('limits', (e) => renderLimits(JSON.parse(e.data)));
   }
 
   // ---- wiring ----
@@ -795,6 +866,7 @@
   // keep "5 s ago" labels moving without re-rendering the whole page
   setInterval(() => {
     const now = Date.now();
+    tickLimits(now);
     for (const t of document.querySelectorAll('time.ago')) t.textContent = agoText(Number(t.dataset.ts) || 0, now);
     for (const t of document.querySelectorAll('time.el')) {
       const d = V.dur(now - Number(t.dataset.ts));

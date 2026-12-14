@@ -60,6 +60,8 @@ function fakeHomes({ withClaudeLive = true } = {}) {
   const root = tmpdir();
   const claudeHome = path.join(root, '.claude');
   const codexHome = path.join(root, '.codex');
+  const usageFile = path.join(root, 'claude-usage.json');
+  const env = { PARALLEL_DELIVERY_CLAUDE_USAGE_FILE: usageFile };
   const repo = path.join(root, 'proj');
   fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
   fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/feature/demo\n');
@@ -80,7 +82,7 @@ function fakeHomes({ withClaudeLive = true } = {}) {
   const cid = crypto.randomUUID();
   const codexFile = path.join(dir, `rollout-2026-01-01T00-00-00-${cid}.jsonl`);
   fs.writeFileSync(codexFile, jl(codexRecords({ id: cid, cwd: repo })));
-  return { root, claudeHome, codexHome, repo, sessionId, claudeFile, codexFile, cid, fixture: f };
+  return { root, claudeHome, codexHome, usageFile, env, repo, sessionId, claudeFile, codexFile, cid, fixture: f };
 }
 
 function snapshotTree(root) {

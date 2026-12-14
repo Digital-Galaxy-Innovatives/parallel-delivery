@@ -37,8 +37,10 @@ function createServer(store, cfg) {
 
   const onUpsert = (summary) => clients.forEach((c) => sse(c, 'session', summary));
   const onRemove = (r) => clients.forEach((c) => sse(c, 'remove', r));
+  const onLimits = (limits) => clients.forEach((c) => sse(c, 'limits', limits));
   store.on('upsert', onUpsert);
   store.on('remove', onRemove);
+  store.on('limits', onLimits);
   const beat = setInterval(() => {
     for (const c of clients) {
       c.write(': ping\n\n');
@@ -72,6 +74,7 @@ function createServer(store, cfg) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...SECURITY_HEADERS });
         res.write('retry: 2000\n\n');
         sse(res, 'snapshot', { sessions: store.list(), meta: store.meta() });
+        sse(res, 'limits', store.limits());
         clients.add(res);
         req.on('close', () => clients.delete(res));
         return;
@@ -95,6 +98,7 @@ function createServer(store, cfg) {
     clearInterval(metaTimer);
     store.off('upsert', onUpsert);
     store.off('remove', onRemove);
+    store.off('limits', onLimits);
     for (const c of clients) c.end();
     clients.clear();
   };

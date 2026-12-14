@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { SessionState, onToolStart, onToolResult, recordTest } = require('../session');
 const { Tailer } = require('../tail');
+const { claudeHit } = require('../limits');
 const { classifyCommand } = require('../testparse');
 const { parseProgress } = require('../progress');
 const { clip, parseTs, shortPath, filetimeToMs, stripAnsi } = require('../util');
@@ -83,7 +84,7 @@ function commandOf(name, input) {
   return null;
 }
 
-function applyRecord(s, rec) {
+function applyRecord(s, rec, now = Date.now()) {
   if (!rec || typeof rec !== 'object') return;
   const ts = parseTs(rec.timestamp);
   const t = rec.type;
@@ -115,7 +116,7 @@ function applyRecord(s, rec) {
   if (t === 'user' || t === 'assistant' || t === 'system' || t === 'attachment') s.touch(ts);
 
   if (t === 'user') return applyUser(s, rec, ts);
-  if (t === 'assistant') return applyAssistant(s, rec, ts);
+  if (t === 'assistant') return applyAssistant(s, rec, ts, now);
   if (t === 'system') {
     const sub = String(rec.subtype || '');
     if (/error/i.test(sub) || rec.level === 'error') {
@@ -172,7 +173,7 @@ function applyUser(s, rec, ts) {
   s.timelineAdd(ts, 'prompt', raw);
 }
 
-function applyAssistant(s, rec, ts) {
+function applyAssistant(s, rec, ts, now) {
   const msg = rec.message || {};
   if (msg.model && msg.model !== '<synthetic>') s.model = msg.model;
   const u = msg.usage;
@@ -191,6 +192,11 @@ function applyAssistant(s, rec, ts) {
     s.tokens.output = (s._outBase || 0) + s._lastOut;
   }
   const blocks = Array.isArray(msg.content) ? msg.content : [];
+  for (const b of blocks) {
+    if (b?.type !== 'text') continue;
+    const hit = claudeHit(b.text, ts, new Date(now).getTimezoneOffset());
+    if (hit && hit.at <= now) return s.onLimitHit(hit, '5-hour limit hit');
+  }
   let sawTool = false;
   let handback = null;
   for (const b of blocks) {

@@ -10,7 +10,7 @@ const { tmpdir } = require('./helpers');
 const { buildDemo } = require('../demo/run-demo.js');
 
 async function boot(demo) {
-  const cfg = loadConfig({ argv: ['--claude-home', demo.claudeHome, '--codex-home', demo.codexHome, '--port', '0', '--history-hours', '24', '--stall-minutes', '3'], env: {} });
+  const cfg = loadConfig({ argv: ['--claude-home', demo.claudeHome, '--codex-home', demo.codexHome, '--port', '0', '--history-hours', '24', '--stall-minutes', '3'], env: { PARALLEL_DELIVERY_CLAUDE_USAGE_FILE: demo.claudeUsageFile } });
   const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'node demo' }] });
   const store = new Store(cfg, { procs });
   await store.prime();
@@ -59,6 +59,24 @@ test('demo_background_progress', async () => {
     assert.ok(run.some((t) => t.progress), 'one has progress');
     assert.ok(run.some((t) => !t.progress && t.lastLine && Date.now() - t.lastOutputAt < 3 * 60000), 'one has only a last line');
     assert.ok(run.some((t) => Date.now() - t.lastOutputAt > 3 * 60000), 'one has been quiet longer than the demo stall time');
+  } finally {
+    store.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('demo has a near-limit Codex window and a Claude hit with a known reset', async () => {
+  const root = tmpdir('amd-demo-test-');
+  const store = await boot(buildDemo(root));
+  try {
+    const { codex, claude, threshold } = store.limits();
+    assert.ok(codex.short.used >= 75 && codex.short.used < threshold);
+    assert.ok(codex.long.resetsAt > Date.now());
+    assert.ok(claude.hit.resetsAt > Date.now());
+    assert.equal(claude.readingAt, null);
+    const blocked = store.list().find((s) => s.agent === 'claude' && s.blockers.some((b) => b.resetsAt === claude.hit.resetsAt));
+    assert.ok(blocked, 'the corresponding session shows the same reset');
+    assert.ok(store.detail(blocked.key).blockers.some((b) => b.resetsAt === claude.hit.resetsAt));
   } finally {
     store.stop();
     fs.rmSync(root, { recursive: true, force: true });

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { SessionState, onToolStart, onToolResult, QUESTION_TOOLS } = require('../session');
 const { Tailer } = require('../tail');
+const { codexReading, codexHit } = require('../limits');
 const { clip, parseTs, toPath, shortPath } = require('../util');
 
 /**
@@ -42,12 +43,20 @@ function errorMessage(err) {
   }
 }
 
-function applyRecord(s, rec) {
+function applyRecord(s, rec, now = Date.now()) {
   if (!rec || typeof rec !== 'object') return;
   const ts = parseTs(rec.timestamp);
   const p = rec.payload || {};
   const t = rec.type;
   s.touch(ts);
+  if (p.rate_limits || rec.rate_limits) {
+    const reading = codexReading(rec);
+    if (reading && reading.at <= now && (!s.limitReading || reading.at >= s.limitReading.at)) s.limitReading = reading;
+  }
+  if (t === 'error' || p.type === 'error' || (p.type === 'task_complete' && p.error)) {
+    const hit = codexHit(rec, new Date(now).getTimezoneOffset());
+    if (hit && hit.at <= now) return s.onLimitHit(hit, 'Rate limit hit');
+  }
 
   if (t === 'session_meta') {
     if (p.cwd) s.cwd = toPath(p.cwd);
@@ -80,6 +89,7 @@ function applyEvent(s, p, ts) {
     case 'task_complete': {
       s.turnOpen = false;
       s.endedAt = ts;
+      if (s.blockers.some((b) => b.open && b.limitUntil > ts)) break;
       if (p.error) {
         s.turnEnd = 'failed';
         const msg = errorMessage(p.error);

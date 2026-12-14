@@ -38,7 +38,7 @@ function writeSub(dir, agentId, records, meta) {
 }
 
 async function boot(homes, extra = []) {
-  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0', ...extra], env: {} });
+  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0', ...extra], env: homes.env });
   const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'claude' }] });
   const store = new Store(cfg, { procs });
   await store.prime();

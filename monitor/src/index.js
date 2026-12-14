@@ -14,6 +14,7 @@ Usage: node src/index.js [options]
   --codex-home <dir>    Codex data dir (default ~/.codex; env AMD_CODEX_HOME)
   --history-hours <n>   track sessions active within this window (default 24)
   --stall-minutes <n>   "stalled" threshold for an open turn (default 10)
+  --usage-limit <n>     usage warning threshold (50–100, default 90; env AMD_USAGE_LIMIT)
   --no-claude | --no-codex
   --no-subagents        do not track Claude subagents (env AMD_NO_SUBAGENTS=1)
   --config <file>       JSON config (also ./agent-monitor.config.json)

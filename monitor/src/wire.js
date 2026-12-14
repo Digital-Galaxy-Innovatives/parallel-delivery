@@ -13,6 +13,7 @@ const WIRE_KEYS = [
 ];
 const CAPS = { planItems: 30, milestones: 6, blockers: 6, text: 240 };
 const FINISHED = /^(completed|ended|failed|interrupted)$/;
+const TOKEN_COUNTS = ['input', 'output', 'cacheRead', 'contextUsed', 'contextWindow'];
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const bool = (v) => !!v;
@@ -24,7 +25,7 @@ function toWire(sum, { scrub, hashKey, project }) {
   const lt = sum.lastTest;
   const bg = sum.background || {};
   const tokens = {};
-  for (const [k, v] of Object.entries(sum.tokens || {})) if (num(v) != null) tokens[k] = v;
+  for (const k of TOKEN_COUNTS) if (num(sum.tokens?.[k]) != null) tokens[k] = sum.tokens[k];
   return {
     key: hashKey(sum.key),
     agent: t(sum.agent),

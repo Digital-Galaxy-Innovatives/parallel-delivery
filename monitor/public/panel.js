@@ -217,10 +217,13 @@
     const blockers = arr(s.blockers).filter(Boolean);
     const unresolved = num(s.unresolvedAtEnd);
     if (blockers.length) {
-      add('Blockers', 'Blockers', [blockers, unresolved], () => [list(blockers.slice().reverse().map((b) => h('li', null,
-        icon(b.open ? (b.severity === 'blocking' ? 'bad' : 'warn') : 'pend', b.open ? '⚠' : '✓'),
-        h('span', { class: 'tx' }, b.kind ? `${b.kind}: ` : '', UI.richText(str(b.text)), b.open ? '' : ' (resolved)'),
-        h('span', { class: 't', text: clock(b.ts) })))),
+      add('Blockers', 'Blockers', [blockers, unresolved], () => [list(blockers.slice().reverse().map((b) => {
+        const reset = V.blockerReset(b);
+        return h('li', null,
+          icon(b.open ? (b.severity === 'blocking' ? 'bad' : 'warn') : 'pend', b.open ? '⚠' : '✓'),
+          h('span', { class: 'tx' }, b.kind ? `${b.kind}: ` : '', UI.richText(str(b.text)), reset ? ` · ${reset}` : '', b.open ? '' : ' (resolved)'),
+          h('span', { class: 't', text: clock(b.ts) }));
+      })),
       unresolved ? `${unresolved} issue(s) were still open when this session ended.` : null]);
     }
 

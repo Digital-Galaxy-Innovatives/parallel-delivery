@@ -71,7 +71,11 @@ Limits   Codex   5h ▓▓▓▓░░░░ 41% · resets 9:30 pm   week ▓░
 - **Claude without the usage file** shows "No limit hit" or the active hit with a countdown. A small "Set up Claude
   usage" link opens the docs section about claude-hud's `externalUsageWritePath`.
 - **Countdowns** tick with the page's one-second ticker, changing text only.
-- **Hidden** when neither tool has a reading or a hit.
+- **Hidden** when neither tool has a reading or a hit and no other tools are listed.
+- **Other tools** (added 2026-12-14): tools that keep no local usage record, such as Antigravity, OpenCode or Cursor.
+  They are listed by name from the config option `limitsOtherTools` (a list of display names, default empty), each as
+  "Antigravity · not tracked". A tooltip and screen-reader text explain: "keeps no local usage record; it is switched
+  away from only when it reports a limit error". Nothing is detected or read for them.
 - **Screen readers:** the row is a labelled region, and its text reads naturally, for example "Codex 5-hour window,
   41% used, resets 9:30 pm".
 - **Layout:** it works at 375 px wide and in both themes.
