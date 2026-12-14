@@ -184,6 +184,21 @@ for (const kind of ['sh', 'ps1']) {
       } finally { p.cleanup(); }
     });
 
+    // delivery.example.yml ships check_database_prefix with only a comment after it: that is no prefix.
+    test('the_example_settings_as_shipped_give_no_database', () => {
+      const example = fs.readFileSync(path.join(__dirname, '../../skill/parallel-delivery/delivery.example.yml'), 'utf8');
+      const lines = example.split(/\r?\n/).filter((l) => /^check_database_/.test(l));
+      assert.equal(lines.length, 4, example);
+      const p = project(kind, { deliveryExtra: lines.join('\n') });
+      try {
+        p.write('auto', '');
+        const r = p.run(['7']);
+        assert.equal(r.code, 0, r.all);
+        assert.deepEqual(p.events(), ['start none', 'end none']);
+        assert.ok(!r.all.includes('database of its own'), r.all);
+      } finally { p.cleanup(); }
+    });
+
     test('without_a_prefix_the_check_gets_no_database_but_still_takes_turns', () => {
       const p = project(kind, { deliveryExtra: '' });
       try {
