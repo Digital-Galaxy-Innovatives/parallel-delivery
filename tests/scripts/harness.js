@@ -233,13 +233,36 @@ function minimalPath(bin) {
   return [...new Set(dirs)].join(path.delimiter);
 }
 
-function runScript(kind, args, { root, bin, script = 'wait-and-merge', env = {} }) {
+// The command line that runs one of the skill's scripts: [command, args, options]. env entries set to undefined are
+// removed from the environment.
+function scriptCommand(kind, args, { root, bin, script = 'wait-and-merge', env = {} }) {
   const e = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, ...env };
-  const r = kind === 'sh'
-    ? run(findBash(), [posix(path.join(scripts, `${script}.sh`)), ...args], { cwd: root, env: e })
-    : run('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-      path.join(scripts, `${script}.ps1`), ...args], { cwd: root, env: e });
+  for (const [k, v] of Object.entries(e)) if (v === undefined) delete e[k];
+  return kind === 'sh'
+    ? [findBash(), [posix(path.join(scripts, `${script}.sh`)), ...args], { cwd: root, env: e }]
+    : ['pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(scripts, `${script}.ps1`), ...args], { cwd: root, env: e }];
+}
+
+function runScript(kind, args, opts) {
+  const r = run(...scriptCommand(kind, args, opts));
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr };
+}
+
+// As runScript, but in the background, so that two runs can overlap. Returns { done, output }: done resolves to what
+// runScript returns, and output() is what the run has printed so far.
+function startScript(kind, args, opts) {
+  const [cmd, a, o] = scriptCommand(kind, args, opts);
+  const child = require('node:child_process').spawn(cmd, a, { ...o, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = ''; let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; });
+  child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
+  const timer = setTimeout(() => child.kill(), 180000);
+  const done = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr, all: stdout + stderr }); });
+  });
+  return { done, output: () => stdout + stderr };
 }
 
 // gh answers for preflight: the bash script reads --jq lines, the PowerShell script JSON.
@@ -300,4 +323,5 @@ function setup(kind, scenario = {}, projectOpts = {}) {
 }
 
 module.exports = { makeProject, fakeGh, fakeTool, fakeAgent, startHealthServer, minimalPath, preflightRules, runScript,
+  startScript,
   rulesFor, setup, opt, findBash, git };

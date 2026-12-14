@@ -17,7 +17,7 @@ run from the project root, does the safe sequence:
    the script says so (see below);
 5. names the open pull requests into the working branch that change a file this one changed: only those need
    bringing up to date;
-6. pulls the working branch in the main checkout and runs `check_command` on it;
+6. pulls the working branch in the main checkout and runs `check_command` on it, one run at a time (below);
 7. with `--deploy`, runs the deploy command and checks the health address, only if that check passed.
 
 Run it from the main checkout, on the working branch, with no uncommitted change to a tracked file (untracked files,
@@ -27,7 +27,38 @@ on it locally and on the test server.
 
 Exit codes: `0` done; `1` refused or failed, as the message says; `2` the health check failed after the deploy; `3`
 merged, but the working branch fails its checks; `4` merged, but the working branch was not checked, so nothing was
-deployed.
+deployed. A check that was started but could not run (below) is also `4`, with or without `--deploy`.
+
+### One check at a time, each on its own database
+
+Two merges made minutes apart, from two sessions, would otherwise run their working-branch checks at once in the same
+checkout: the second pull changes the files under the first check, and both use the same test database, so each sees
+the other's records and fails for no fault of the code.
+
+- **A lock.** Before it pulls, the script takes `parallel-delivery-check.lock` in the git directory (shared by every
+  worktree and by both twins), holding the pull request's number, the process that took it and when. A second run
+  says `Waiting for the <working branch> check of #N to finish (started M minutes ago, ...)` and waits, at most
+  `checks_timeout_minutes`. The lock is let go when the check ends, passed or failed, and before any deploy, and only
+  if it is still this run's own. A run that is killed outright can leave it behind: the waiting run then says the lock
+  looks stale when that process is no longer running on this machine, and after the wait it stops with exit `4` and
+  names the file. Delete it only when no check is running.
+- **A database per run**, when `check_database_prefix` is set in `delivery.yml`. The check gets `<prefix>_<pr>` (lower
+  case, with `test` or `scratch` as a word of its own in the prefix, such as `myapp_test_merge`, at most 63
+  characters) in the variable `check_database_variable`
+  (default `TEST_DATABASE_URL`). Its address is the first of `check_database_from` (default `TEST_DATABASE_URL
+  DATABASE_URL`) that is set in the environment, or else in `.env` at the top of the repository, with only the
+  database name changed; the script goes on only if the database in the new address (its path, before any `?` or
+`#`) is exactly that name. The name never comes from the working database's name, so a check cannot land on it. After
+  the check, passed or failed, `check_database_drop_command` runs with the same variable set, to drop it; if it fails,
+  the script names the database to drop by hand. The script never prints the address, under `bash -x` too; the
+  check's own output must not print it either. The check itself must create the
+  database when it is missing, and must refuse a database that is not a test one.
+- **A check that could not run is not a failing check.** When the check fails and its output has a line that says the
+  machine refused to start part of it (`check_machine_errors`, a case-sensitive regular expression; by default `spawn UNKNOWN`,
+  `spawn EAGAIN`, `spawn ENOMEM`, `EMFILE` or `ENFILE` as words of their own, `Cannot allocate memory` or `Resource
+  temporarily unavailable`),
+  the script says the working branch was not checked, exit `4`, not that it fails. Until a check has run, merge and
+  deploy nothing else: run `check_command` again when the machine is less busy.
 
 An agent merges into the working branch only when `merge_working_branch_by` in `delivery.yml` says agents may. Nobody but
 `release_branch_by` merges into the release branch; when asked, open that pull request and leave it to them.
