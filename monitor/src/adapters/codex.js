@@ -98,6 +98,8 @@ function applyEvent(s, p, ts, hit) {
         s.milestone(ts, 'failed', `Turn failed: ${msg}`);
         s.timelineAdd(ts, 'error', `Turn failed: ${msg}`);
         s.setActivity(ts, 'error', `Failed: ${msg}`);
+      } else if (!p.last_agent_message && s.blockers.some((b) => b.open && b.limitUntil != null)) {
+        s.turnEnd = 'failed';
       } else {
         s.turnEnd = 'completed';
         s.closeBlockers((b) => b.kind === 'turn-error' || b.limitUntil != null);

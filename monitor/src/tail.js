@@ -66,9 +66,11 @@ class Tailer {
 
   /** Search the skipped prefix backwards without replaying old records into session state. */
   findLast(end, parse) {
+    const scanStart = Math.max(0, end - 4 * 1024 * 1024);
     let suffix = Buffer.alloc(0);
-    while (end > 0) {
-      const start = Math.max(0, end - this.headBytes);
+    let terminated = false;
+    while (end > scanStart) {
+      const start = Math.max(scanStart, end - this.headBytes);
       const chunk = this._read(start, end);
       const bytes = suffix.length ? Buffer.concat([chunk, suffix]) : chunk;
       let stop = bytes.length;
@@ -76,15 +78,16 @@ class Tailer {
         const before = Math.min(stop, chunk.length) - 1;
         const newline = before < 0 ? -1 : bytes.lastIndexOf(10, before);
         if (newline < 0 && start > 0) {
-          suffix = bytes.subarray(0, Math.min(stop, this.maxLine + 1));
+          if (terminated) suffix = bytes.subarray(0, Math.min(stop, this.maxLine + 1));
           break;
         }
         const length = stop - newline - 1;
-        if (length > 0 && length <= this.maxLine) {
+        if (terminated && length > 0 && length <= this.maxLine) {
           const value = parse(bytes.toString('utf8', newline + 1, stop));
           if (value) return value;
         }
         if (newline < 0) break;
+        terminated = true;
         stop = newline;
       }
       end = start;

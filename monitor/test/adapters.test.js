@@ -160,6 +160,30 @@ test('codex: a successful task completion clears an open limit blocker and keeps
   assert.ok(state.blockers.every((b) => !b.open));
 });
 
+test('codex: a bare completion after a limit error keeps the blocker open', () => {
+  const at = Date.UTC(2026, 0, 2, 18);
+  for (const code of ['usage_limit_reached', 'rate_limit_reached']) {
+    const state = new SessionState('codex', code);
+    const event = (ms, payload) => codex.applyRecord(state, {
+      type: 'event_msg', timestamp: new Date(ms).toISOString(), payload,
+    }, ms);
+    event(at, { type: 'task_started' });
+    event(at + 1000, { type: 'error', code });
+    event(at + 2000, { type: 'task_complete' });
+
+    assert.ok(state.blockers.some((b) => b.kind === 'rate-limit' && b.open));
+    assert.equal(state.turnOpen, false);
+    assert.equal(state.turnEnd, 'failed');
+    assert.equal(state.finalMessage, null);
+    assert.ok([...state.timeline, ...state.milestones].every((entry) => entry.kind !== 'complete'));
+
+    event(at + 3000, { type: 'task_complete', last_agent_message: 'Succeeded after retry' });
+    assert.ok(state.blockers.every((b) => !b.open));
+    assert.equal(state.turnEnd, 'completed');
+    assert.equal(state.finalMessage, 'Succeeded after retry');
+  }
+});
+
 test('codex: PID is matched to a headless rollout by start time, best effort, one-to-one', () => {
   const t0 = Date.now() - 120000;
   const mk = (id, off) => {
