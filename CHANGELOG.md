@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Scripts:** `wait-and-merge` runs one working-branch check at a time per checkout: a second merge waits for the
+  first one's pull and check (a lock file in the git directory, let go even when the check fails) and says `Waiting for
+  the dev check of #N`. With the new `check_database_prefix` in `delivery.yml`, each check gets a database of its own,
+  `<prefix>_<pr>`, handed over in `check_database_variable` and dropped by `check_database_drop_command` afterwards,
+  passed or failed; no address is printed. A check the machine could not run (`spawn UNKNOWN` and the like,
+  `check_machine_errors`) is reported as not checked, exit 4, instead of as failing.
 - Route new jobs using local Claude and Codex usage and active limit hits. Pre-flight reports usage as advisory.
 - Monitor: background commands show live elapsed time, real progress when their output gives a count or percentage, and a note when they go quiet.
 - Monitor redesign: Floor and Cards views with a robot per session, summary row, needs-you banner, readable detail panel, keyboard shortcuts, and a demo mode (`npm run demo`).

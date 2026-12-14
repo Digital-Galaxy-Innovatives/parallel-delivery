@@ -13,9 +13,12 @@ Usage: wait-and-merge.sh <pr-number> [--deploy] [--no-wait]
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
 then runs check_command on the working branch in this checkout; it deploys only when that check passed.
-Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks.
+One check runs at a time: a second run waits for the first (a lock file in the git directory). With
+check_database_prefix set, each check gets a database of its own, dropped when it ends.
+Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks, and as long for another run's check.
 Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the working branch fails its checks,
-4 merged but the working branch was not checked, so nothing was deployed.
+4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
+(for example spawn UNKNOWN on a busy machine), with or without --deploy.
 
 Merge only after the pull request has been reviewed. Never use this for the release branch.
 EOF
@@ -31,12 +34,14 @@ for arg in "$@"; do
   esac
 done
 [ -n "$pr" ] || { usage; exit 1; }
+case "$pr" in *[!0-9]*) die "The pull request number is '$pr': give a number." ;; esac
 
 root=$(git rev-parse --show-toplevel)
 cfg="$root/delivery.yml"
 [ -f "$cfg" ] || die "No delivery.yml at $root: fill it in first (delivery.example.yml)."
 # tr -d '\r': a delivery.yml saved with Windows line endings would otherwise give values ending in a carriage return.
-get() { tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1; }
+# A value that is only a comment (key:   # note) is empty.
+get() { tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/^#.*$//; s/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1; }
 working=$(get working_branch); release=$(get release_branch)
 method=$(get merge_method); method=${method:-squash}
 case "$method" in squash|merge|rebase) ;; *) die "merge_method in delivery.yml is '$method': use squash, merge or rebase." ;; esac
@@ -146,28 +151,141 @@ fi
 checked=0
 check=$(get check_command)
 branch=$(git -C "$root" branch --show-current)
-# Untracked files do not stop the check (a worktree folder inside the repository is one): git pull --ff-only already
-# refuses to overwrite one.
-changes=$(git -C "$root" status --porcelain --untracked-files=no)
+
+# One check at a time in this checkout: a second merge's pull would change the files under the first check, and the two
+# would share whatever the check uses (a test database). The lock is a file under the git directory, shared by every
+# worktree and by the PowerShell twin; it holds the number of the pull request whose check holds it.
+gitdir=$(git -C "$root" rev-parse --git-common-dir)
+case "$gitdir" in /*|[A-Za-z]:*) ;; *) gitdir="$root/$gitdir" ;; esac
+lock="$gitdir/parallel-delivery-check.lock"
+log="$gitdir/parallel-delivery-check-$pr.log"
+have_lock=0; scratch=""; dbvar=""; drop_cmd=""
+take_lock() {
+  # noclobber creates the file only when it is not there (O_EXCL), so two runs never both get it.
+  ( set -C; printf '%s\n' "$pr" > "$lock" ) 2>/dev/null
+}
+wait_for_lock() {
+  local deadline=$((SECONDS + timeout_min * 60)) said="" holder
+  until take_lock; do
+    holder=$(head -1 "$lock" 2>/dev/null | tr -cd '0-9') || holder=""
+    if [ -n "$holder" ] && [ "$said" != "$holder" ]; then
+      echo "Waiting for the $working check of #$holder to finish (at most $timeout_min minutes)..."
+      said=$holder
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 5
+  done
+  have_lock=1
+}
+# On every way out, once: drop the check's own database, then let the next check in.
+finish_check() {
+  if [ -n "$scratch" ]; then
+    local name=$scratch; scratch=""
+    if [ -z "$drop_cmd" ]; then
+      echo "Left the check's database $name in place: no check_database_drop_command in delivery.yml. Drop it by hand." >&2
+    elif (cd "$root" && bash -c "$drop_cmd") >/dev/null 2>&1; then
+      echo "Dropped the check's database $name."
+    else
+      echo "Could not drop the check's database $name: drop it by hand. The check's result stands." >&2
+    fi
+    unset "$dbvar"
+  fi
+  rm -f "$log"
+  if [ "$have_lock" = 1 ]; then rm -f "$lock"; have_lock=0; fi
+}
+trap finish_check EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# A value from the environment, else from .env at the top of the repository (KEY=value, quoted or not).
+setting_from_env() {
+  local value=${!1:-}
+  if [ -z "$value" ] && [ -f "$root/.env" ]; then
+    value=$(tr -d '\r' < "$root/.env" | sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=[[:space:]]*//p" | tail -1)
+    case "$value" in
+      \"*\") value=${value#\"}; value=${value%\"} ;;
+      \'*\') value=${value#\'}; value=${value%\'} ;;
+      *) value=$(printf '%s' "$value" | sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]*$//') ;;
+    esac
+  fi
+  printf '%s' "$value"
+}
+# With check_database_prefix set, the check gets a database of its own, <prefix>_<pr>: the address in the first of
+# check_database_from that is set, with only the database name changed, in the variable check_database_variable.
+# Neither address is ever printed. Sets why_not and fails when it cannot.
+why_not=""
+own_database() {
+  local prefix from name base="" v url
+  prefix=$(get check_database_prefix)
+  [ -n "$prefix" ] || return 0
+  dbvar=$(get check_database_variable); dbvar=${dbvar:-TEST_DATABASE_URL}
+  from=$(get check_database_from); from=${from:-TEST_DATABASE_URL DATABASE_URL}
+  drop_cmd=$(get check_database_drop_command)
+  name="${prefix}_$pr"
+  if ! [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || ! [[ "$prefix" =~ (test|scratch) ]] || [ "${#name}" -gt 63 ]; then
+    why_not="check_database_prefix in delivery.yml must be lower-case letters, digits and _, contain test or scratch, and leave the name (${name:0:80}) at most 63 characters"
+    return 1
+  fi
+  for v in $dbvar $from; do
+    [[ "$v" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { why_not="'$v' in delivery.yml is not a variable name"; return 1; }
+  done
+  for v in $from; do
+    base=$(setting_from_env "$v")
+    [ -z "$base" ] || break
+  done
+  [ -n "$base" ] || { why_not="none of $from is set, in the environment or in .env"; return 1; }
+  # Scheme, credentials, host, port and options stay; only the database name changes.
+  url=$(printf '%s' "$base" | sed -E "s|^([A-Za-z][A-Za-z0-9+.-]*://(.*@)?[^/?#@]*)(/[^?#]*)?|\\1/$name|")
+  case "$url" in
+    *://*/"$name"|*://*/"$name"\?*) ;;
+    *) why_not="$v does not hold a database address (scheme://host/name)"; return 1 ;;
+  esac
+  export "$dbvar=$url"
+  scratch=$name
+}
+
+# Lines that say the machine, not the code, stopped the check: a test file that never started is not a failing test.
+machine_errors=$(get check_machine_errors)
+machine_errors=${machine_errors:-spawn UNKNOWN|spawn EAGAIN|spawn ENOMEM|EMFILE|ENFILE|Cannot allocate memory|Resource temporarily unavailable}
+not_run() {
+  echo "$1 $working was not checked after #$pr: do not merge or deploy anything else until a check of $working has run." >&2
+  exit 4
+}
+
 if [ -z "$check" ]; then
   echo "Did not check $working: no check_command in delivery.yml."
 elif [ "$branch" != "$working" ]; then
   echo "Did not check $working: the main checkout is on ${branch:-a detached HEAD}, not $working. Switch to $working, pull it and run check_command by hand."
-elif [ -n "$changes" ]; then
-  paths=$(printf '%s\n' "$changes" | awk 'NR <= 3 { printf "%s%s", (NR > 1 ? ", " : ""), substr($0, 4) }')
-  echo "Did not check $working: the main checkout has uncommitted changes ($paths). Deal with them, then pull $working and run check_command by hand."
-elif ! git -C "$root" pull -q --ff-only 2>/dev/null; then
-  echo "Did not check $working: git pull --ff-only failed. Pull $working by hand and run check_command."
+elif ! wait_for_lock; then
+  not_run "Another check still holds $lock after $timeout_min minutes. If no check is running, delete that file and run check_command by hand."
 else
-  echo "Checking $working: $check"
-  if (cd "$root" && bash -c "$check"); then
+  # Untracked files do not stop the check (a worktree folder inside the repository is one): git pull --ff-only already
+  # refuses to overwrite one.
+  changes=$(git -C "$root" status --porcelain --untracked-files=no)
+  if [ -n "$changes" ]; then
+    paths=$(printf '%s\n' "$changes" | awk 'NR <= 3 { printf "%s%s", (NR > 1 ? ", " : ""), substr($0, 4) }')
+    echo "Did not check $working: the main checkout has uncommitted changes ($paths). Deal with them, then pull $working and run check_command by hand."
+  elif ! git -C "$root" pull -q --ff-only 2>/dev/null; then
+    echo "Did not check $working: git pull --ff-only failed. Pull $working by hand and run check_command."
+  elif ! own_database; then
+    not_run "Could not give the check its own database: $why_not."
+  else
+    echo "Checking $working: $check"
+    [ -z "$scratch" ] || echo "The check runs on a database of its own, $scratch ($dbvar), dropped when it ends."
+    code=0
+    (cd "$root" && bash -c "$check") 2>&1 | tee "$log" || code=$?
+    if [ "$code" != 0 ] && hits=$(grep -E -c -- "$machine_errors" "$log" 2>/dev/null) && [ "$hits" -gt 0 ]; then
+      first=$(grep -E -m1 -- "$machine_errors" "$log" | sed -E 's#://[^/@[:space:]]*@#://[hidden]@#g' | cut -c1-160)
+      not_run "The check could not run in full: the machine refused to start part of it ($hits line(s) such as: $first). That is not a test failure. Run check_command again when the machine is less busy."
+    elif [ "$code" != 0 ]; then
+      echo "$working fails its checks after #$pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." >&2
+      exit 3
+    fi
     echo "$working passes its checks after #$pr."
     checked=1
-  else
-    echo "$working fails its checks after #$pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." >&2
-    exit 3
   fi
 fi
+finish_check
 
 if [ "$deploy" = 1 ]; then
   [ "$checked" = 1 ] || { echo "Not deploying a branch that was not checked." >&2; exit 4; }

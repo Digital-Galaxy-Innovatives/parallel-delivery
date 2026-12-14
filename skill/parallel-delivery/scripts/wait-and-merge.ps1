@@ -13,9 +13,12 @@ Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait]
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
 then runs check_command on the working branch in this checkout; it deploys only when that check passed.
-Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks.
+One check runs at a time: a second run waits for the first (a lock file in the git directory). With
+check_database_prefix set, each check gets a database of its own, dropped when it ends.
+Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks, and as long for another run's check.
 Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the working branch fails its checks,
-4 merged but the working branch was not checked, so nothing was deployed.
+4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
+(for example spawn UNKNOWN on a busy machine), with or without -Deploy.
 
 Merge only after the pull request has been reviewed. Never use this for the release branch.
 '@
@@ -35,7 +38,8 @@ if (-not (Test-Path $cfg)) { Stop-With "No delivery.yml at ${root}: fill it in f
 function Get-Setting([string]$Key) {
   $line = Get-Content $cfg | Where-Object { $_ -match "^$Key\s*:" } | Select-Object -First 1
   if (-not $line) { return '' }
-  return (($line -replace "^$Key\s*:\s*", '') -replace '\s+#.*$', '').Trim()
+  # A value that is only a comment (key:   # note) is empty.
+  return ((($line -replace "^$Key\s*:\s*", '') -replace '^#.*$', '') -replace '\s+#.*$', '').Trim()
 }
 $working = Get-Setting 'working_branch'; $release = Get-Setting 'release_branch'
 $method = Get-Setting 'merge_method'; if (-not $method) { $method = 'squash' }
@@ -135,31 +139,151 @@ if ($LASTEXITCODE -ne 0) {
 $checked = $false
 $check = Get-Setting 'check_command'
 $branch = "$(git -C $root branch --show-current)".Trim()
-# Untracked files do not stop the check (a worktree folder inside the repository is one): git pull --ff-only already
-# refuses to overwrite one.
-$changes = @(git -C $root status --porcelain --untracked-files=no)
-$pulled = $false
-if ($check -and $branch -eq $working -and -not $changes) { git -C $root pull -q --ff-only *> $null; $pulled = $LASTEXITCODE -eq 0 }
-if (-not $check) {
-  "Did not check ${working}: no check_command in delivery.yml."
-} elseif ($branch -ne $working) {
-  $on = if ($branch) { $branch } else { 'a detached HEAD' }
-  "Did not check ${working}: the main checkout is on $on, not $working. Switch to $working, pull it and run check_command by hand."
-} elseif ($changes) {
-  $paths = ($changes | Select-Object -First 3 | ForEach-Object { $_.Substring(3) }) -join ', '
-  "Did not check ${working}: the main checkout has uncommitted changes ($paths). Deal with them, then pull $working and run check_command by hand."
-} elseif (-not $pulled) {
-  "Did not check ${working}: git pull --ff-only failed. Pull $working by hand and run check_command."
-} else {
-  "Checking ${working}: $check"
-  $global:LASTEXITCODE = 0
-  Push-Location $root
-  try { Invoke-Expression $check; $code = $LASTEXITCODE } catch { $code = 1 } finally { Pop-Location }
-  if ($code -ne 0) {
-    Stop-With "$working fails its checks after #$Pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." 3
+
+# One check at a time in this checkout: a second merge's pull would change the files under the first check, and the two
+# would share whatever the check uses (a test database). The lock is a file under the git directory, shared by every
+# worktree and by the bash twin; it holds the number of the pull request whose check holds it.
+$gitDir = "$(git -C $root rev-parse --git-common-dir)".Trim()
+if (-not [System.IO.Path]::IsPathRooted($gitDir)) { $gitDir = Join-Path $root $gitDir }
+$lock = Join-Path $gitDir 'parallel-delivery-check.lock'
+$log = Join-Path $gitDir "parallel-delivery-check-$Pr.log"
+$script:haveLock = $false; $script:scratch = ''; $script:dbVar = ''; $script:dropCmd = ''
+function Get-Lock {
+  # CreateNew makes the file only when it is not there, so two runs never both get it.
+  try {
+    $stream = [System.IO.File]::Open($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try { $bytes = [System.Text.Encoding]::ASCII.GetBytes("$Pr`n"); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    return $true
+  } catch { return $false }
+}
+function Wait-ForLock {
+  $deadline = (Get-Date).AddMinutes($timeoutMin); $said = ''
+  while (-not (Get-Lock)) {
+    $holder = ''
+    try { $holder = ([System.IO.File]::ReadAllText($lock) -replace '[^0-9]', '') } catch { }
+    if ($holder -and $said -ne $holder) {
+      # Not plain output: inside a function that would become part of what it returns.
+      [Console]::Out.WriteLine("Waiting for the $working check of #$holder to finish (at most $timeoutMin minutes)...")
+      $said = $holder
+    }
+    if ((Get-Date) -ge $deadline) { return $false }
+    Start-Sleep -Seconds 5
   }
-  "$working passes its checks after #$Pr."
-  $checked = $true
+  $script:haveLock = $true
+  return $true
+}
+# On every way out, once: drop the check's own database, then let the next check in.
+function Complete-Check {
+  if ($script:scratch) {
+    $name = $script:scratch; $script:scratch = ''
+    if (-not $script:dropCmd) {
+      [Console]::Error.WriteLine("Left the check's database $name in place: no check_database_drop_command in delivery.yml. Drop it by hand.")
+    } else {
+      Push-Location $root
+      try { $global:LASTEXITCODE = 0; Invoke-Expression $script:dropCmd *> $null; $dropped = $LASTEXITCODE -eq 0 } catch { $dropped = $false } finally { Pop-Location }
+      if ($dropped) { [Console]::Out.WriteLine("Dropped the check's database $name.") }
+      else { [Console]::Error.WriteLine("Could not drop the check's database ${name}: drop it by hand. The check's result stands.") }
+    }
+    [Environment]::SetEnvironmentVariable($script:dbVar, $null)
+  }
+  Remove-Item -Force -ErrorAction SilentlyContinue $log
+  if ($script:haveLock) { Remove-Item -Force -ErrorAction SilentlyContinue $lock; $script:haveLock = $false }
+}
+
+# A value from the environment, else from .env at the top of the repository (KEY=value, quoted or not).
+function Get-EnvSetting([string]$Name) {
+  $value = [Environment]::GetEnvironmentVariable($Name)
+  $file = Join-Path $root '.env'
+  if (-not $value -and (Test-Path $file)) {
+    $line = Get-Content $file | Where-Object { $_ -match "^\s*(export\s+)?$Name\s*=" } | Select-Object -Last 1
+    if ($line) {
+      $value = ($line -replace "^\s*(export\s+)?$Name\s*=\s*", '')
+      if ($value -match '^"(.*)"$' -or $value -match "^'(.*)'$") { $value = $Matches[1] } else { $value = ($value -replace '\s+#.*$', '').Trim() }
+    }
+  }
+  return "$value"
+}
+# With check_database_prefix set, the check gets a database of its own, <prefix>_<pr>: the address in the first of
+# check_database_from that is set, with only the database name changed, in the variable check_database_variable.
+# Neither address is ever printed. Returns why it could not, or '' when it could.
+function Set-OwnDatabase {
+  $prefix = Get-Setting 'check_database_prefix'
+  if (-not $prefix) { return '' }
+  $script:dbVar = Get-Setting 'check_database_variable'; if (-not $script:dbVar) { $script:dbVar = 'TEST_DATABASE_URL' }
+  $from = Get-Setting 'check_database_from'; if (-not $from) { $from = 'TEST_DATABASE_URL DATABASE_URL' }
+  $script:dropCmd = Get-Setting 'check_database_drop_command'
+  $name = "${prefix}_$Pr"
+  if ($name -cnotmatch '^[a-z][a-z0-9_]*$' -or $prefix -notmatch 'test|scratch' -or $name.Length -gt 63) {
+    $shown = if ($name.Length -gt 80) { $name.Substring(0, 80) } else { $name }
+    return "check_database_prefix in delivery.yml must be lower-case letters, digits and _, contain test or scratch, and leave the name ($shown) at most 63 characters"
+  }
+  $names = @($from -split '\s+' | Where-Object { $_ })
+  foreach ($v in @($script:dbVar) + $names) { if ($v -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { return "'$v' in delivery.yml is not a variable name" } }
+  $base = ''; $source = ''
+  foreach ($v in $names) { $base = Get-EnvSetting $v; $source = $v; if ($base) { break } }
+  if (-not $base) { return "none of $($names -join ' ') is set, in the environment or in .env" }
+  # Scheme, credentials, host, port and options stay; only the database name changes.
+  $url = [regex]::Replace($base, '^([A-Za-z][A-Za-z0-9+.-]*://(.*@)?[^/?#@]*)(/[^?#]*)?', { param($m) "$($m.Groups[1].Value)/$name" })
+  if ($url -notmatch "://.*/$([regex]::Escape($name))(\?.*)?$") { return "$source does not hold a database address (scheme://host/name)" }
+  [Environment]::SetEnvironmentVariable($script:dbVar, $url)
+  $script:scratch = $name
+  return ''
+}
+
+# Lines that say the machine, not the code, stopped the check: a test file that never started is not a failing test.
+$machineErrors = Get-Setting 'check_machine_errors'
+if (-not $machineErrors) { $machineErrors = 'spawn UNKNOWN|spawn EAGAIN|spawn ENOMEM|EMFILE|ENFILE|Cannot allocate memory|Resource temporarily unavailable' }
+function Stop-NotRun([string]$Why) {
+  Stop-With "$Why $working was not checked after #${Pr}: do not merge or deploy anything else until a check of $working has run." 4
+}
+
+try {
+  if (-not $check) {
+    "Did not check ${working}: no check_command in delivery.yml."
+  } elseif ($branch -ne $working) {
+    $on = if ($branch) { $branch } else { 'a detached HEAD' }
+    "Did not check ${working}: the main checkout is on $on, not $working. Switch to $working, pull it and run check_command by hand."
+  } elseif (-not (Wait-ForLock)) {
+    Stop-NotRun "Another check still holds $lock after $timeoutMin minutes. If no check is running, delete that file and run check_command by hand."
+  } else {
+    # Untracked files do not stop the check (a worktree folder inside the repository is one): git pull --ff-only already
+    # refuses to overwrite one.
+    $changes = @(git -C $root status --porcelain --untracked-files=no)
+    $pulled = $false
+    if (-not $changes) { git -C $root pull -q --ff-only *> $null; $pulled = $LASTEXITCODE -eq 0 }
+    if ($changes) {
+      $paths = ($changes | Select-Object -First 3 | ForEach-Object { $_.Substring(3) }) -join ', '
+      "Did not check ${working}: the main checkout has uncommitted changes ($paths). Deal with them, then pull $working and run check_command by hand."
+    } elseif (-not $pulled) {
+      "Did not check ${working}: git pull --ff-only failed. Pull $working by hand and run check_command."
+    } elseif ($whyNot = Set-OwnDatabase) {
+      Stop-NotRun "Could not give the check its own database: $whyNot."
+    } else {
+      "Checking ${working}: $check"
+      if ($script:scratch) { "The check runs on a database of its own, $($script:scratch) ($($script:dbVar)), dropped when it ends." }
+      # In a pwsh of its own, so that its error output is captured as well as shown.
+      $pwsh = (Get-Process -Id $PID).Path
+      $inner = "`$global:LASTEXITCODE = 0; try { $check } catch { [Console]::Error.WriteLine(`$_); exit 1 }; exit `$LASTEXITCODE"
+      Push-Location $root
+      try {
+        & $pwsh -NoProfile -NonInteractive -Command $inner 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
+        $code = $LASTEXITCODE
+      } finally { Pop-Location }
+      $hits = @(if ($code -ne 0 -and (Test-Path $log)) { Get-Content $log | Where-Object { $_ -match $machineErrors } })
+      if ($hits.Count) {
+        $first = ($hits[0] -replace '://[^/@\s]*@', '://[hidden]@')
+        if ($first.Length -gt 160) { $first = $first.Substring(0, 160) }
+        Stop-NotRun "The check could not run in full: the machine refused to start part of it ($($hits.Count) line(s) such as: $first). That is not a test failure. Run check_command again when the machine is less busy."
+      }
+      if ($code -ne 0) {
+        Stop-With "$working fails its checks after #$Pr. Do not merge or deploy anything else until a pull request (a revert or a fix) makes it green again." 3
+      }
+      "$working passes its checks after #$Pr."
+      $checked = $true
+    }
+  }
+} finally {
+  Complete-Check
 }
 
 if ($Deploy) {
