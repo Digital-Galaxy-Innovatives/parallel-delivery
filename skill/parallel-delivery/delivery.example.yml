@@ -23,7 +23,12 @@ preflight_timeout_seconds: 180      # how long one probe run may take
 
 # Merging into the working branch (scripts/wait-and-merge)
 merge_method: squash                # squash | merge | rebase: whichever the repository allows
-checks_timeout_minutes: 60          # stop waiting for a pull request's checks after this long
+checks_timeout_minutes: 60          # stop waiting for a pull request's checks, or for another merge's check, after this long
+# A database of its own for each working-branch check after a merge (references/merge-and-deploy.md); leave the prefix empty for none
+check_database_prefix:              # for example myapp_test_merge: each check gets myapp_test_merge_<pr>
+check_database_variable: TEST_DATABASE_URL       # the variable the check reads its test database's address from
+check_database_from: TEST_DATABASE_URL DATABASE_URL   # the first one set (environment, else .env) gives server and login
+check_database_drop_command:        # drops the database named in check_database_variable, for example npm run db:drop-test
 
 # Who merges
 merge_working_branch_by: coordinator   # coordinator (the agent that coordinates, after review) | people
