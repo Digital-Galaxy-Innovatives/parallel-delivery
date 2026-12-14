@@ -28,8 +28,8 @@ function windowFrom(entry, field) {
 
 function codexReading(record) {
   const limits = record.payload?.rate_limits ?? record.rate_limits;
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return null;
   const at = epochMs(record.timestamp);
-  if (!limits || typeof limits !== 'object' || Array.isArray(limits) || at == null) return null;
   const windows = new Map();
   for (const entry of [limits.primary, limits.secondary]) {
     if (entry?.window_minutes === 300 || entry?.window_minutes === 10080) windows.set(entry.window_minutes, entry);
@@ -76,7 +76,7 @@ function claudeHit(text, at, offset) {
   const match = /^\s*you(?:['’]ve| have) hit your (?:5-hour|session) limit(?:\s*·\s*|\s*$)/i.exec(text);
   if (!match) return null;
   const resetsAt = textReset(text.slice(match[0].length).split('·', 1)[0], at, offset);
-  return { at, resetsAt, until: Math.min(resetsAt ?? Infinity, at + FIVE_HOURS) };
+  return { at, resetsAt, until: resetsAt ?? at + FIVE_HOURS };
 }
 
 function codexHit(record, offset) {

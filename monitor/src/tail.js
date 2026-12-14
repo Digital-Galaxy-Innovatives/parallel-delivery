@@ -64,8 +64,36 @@ class Tailer {
     return { lines, rest: buf.subarray(from) };
   }
 
+  /** Search the skipped prefix backwards without replaying old records into session state. */
+  findLast(end, parse) {
+    let suffix = Buffer.alloc(0);
+    while (end > 0) {
+      const start = Math.max(0, end - this.headBytes);
+      const chunk = this._read(start, end);
+      const bytes = suffix.length ? Buffer.concat([chunk, suffix]) : chunk;
+      let stop = bytes.length;
+      for (;;) {
+        const before = Math.min(stop, chunk.length) - 1;
+        const newline = before < 0 ? -1 : bytes.lastIndexOf(10, before);
+        if (newline < 0 && start > 0) {
+          suffix = bytes.subarray(0, Math.min(stop, this.maxLine + 1));
+          break;
+        }
+        const length = stop - newline - 1;
+        if (length > 0 && length <= this.maxLine) {
+          const value = parse(bytes.toString('utf8', newline + 1, stop));
+          if (value) return value;
+        }
+        if (newline < 0) break;
+        stop = newline;
+      }
+      end = start;
+    }
+    return null;
+  }
+
   /**
-   * @returns {{lines:string[], head:string[], reset:boolean, skippedBytes:number, size:number, mtimeMs:number, missing:boolean}}
+   * @returns {{lines:string[], head:string[], reset:boolean, skippedBytes:number, historyEnd?:number, size:number, mtimeMs:number, missing:boolean}}
    */
   poll() {
     const out = { lines: [], head: [], reset: false, skippedBytes: 0, size: this.size, mtimeMs: this.mtimeMs, missing: false };
@@ -89,6 +117,8 @@ class Tailer {
         out.skippedBytes = this.offset;
         // discard the (probably partial) first line of the tail window
         const chunk = this._read(this.offset, st.size);
+        const newline = chunk.indexOf(10);
+        out.historyEnd = this.offset + (newline < 0 ? chunk.length : newline + 1);
         const { lines, rest } = this._split(chunk, true);
         out.lines = lines;
         this.pending = Buffer.from(rest);

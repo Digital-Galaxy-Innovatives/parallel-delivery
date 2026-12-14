@@ -7,6 +7,26 @@ const {
 } = require('../public/shared/view.js');
 const { limitsRows, countdownText, resetLabel, blockerReset } = require('../public/shared/view.js');
 
+test('rate-limited bubbles reuse a formatter and format the chosen reset once per bubble', () => {
+  const { readFileSync } = require('node:fs');
+  const { runInNewContext } = require('node:vm');
+  const module = { exports: {} };
+  let created = 0;
+  let formatted = 0;
+  class DateTimeFormat {
+    constructor() { created++; }
+    format() { formatted++; return '7:30'; }
+  }
+  runInNewContext(readFileSync(require.resolve('../public/shared/view'), 'utf8'), { module, Intl: { DateTimeFormat } });
+  const now = +new Date(2026, 0, 2, 18);
+  for (const resetsAt of [now + 3600000, now + 86400000]) {
+    const session = { status: 'failed', blockers: [{ kind: 'rate-limit', open: true, text: 'Limit hit', resetsAt }] };
+    for (let i = 0; i < 2; i++) assert.match(module.exports.bubbleFor(session, now).text, /resets 7:30/);
+  }
+  assert.equal(created, 2);
+  assert.equal(formatted, 4);
+});
+
 test('limits rows provide window labels, threshold text and a Claude setup fallback', () => {
   const now = new Date(2026, 0, 2, 10).getTime();
   const resetsAt = now + 3600000;

@@ -61,6 +61,7 @@ class SessionState {
     this.counts = { tools: 0, errors: 0, turns: 0 };
     this.consecutiveErrors = 0;
     this.tokens = { input: 0, output: 0, cacheRead: 0, contextUsed: null, contextWindow: null, rateUsedPct: null };
+    this.rateUsedPctAt = null;
     this.pending = new Map();
     this.background = new Map(); // task id -> background shell command or Monitor watch (see bgStart)
     this.skippedBytes = 0;
@@ -119,7 +120,7 @@ class SessionState {
 
   openBlocker(ts, kind, severity, text, tool = null) {
     const t = clip(text, 240, { oneLine: true });
-    const dup = this.blockers.find((b) => b.open && b.kind === kind && b.text === t);
+    const dup = this.blockers.find((b) => b.open && b.kind === kind && b.text === t && b.limitUntil == null);
     if (dup) return dup;
     const b = { ts, kind, severity, text: t, tool, open: true };
     this.blockers.push(b);
@@ -133,14 +134,9 @@ class SessionState {
 
   onLimitHit(hit, text) {
     this.limitHits.push(hit);
-    this.turnOpen = false;
-    this.turnEnd = 'failed';
-    this.endedAt = hit.at;
-    this.closeBlockers((b) => b.kind === 'rate-limit');
-    const blocker = this.openBlocker(hit.at, 'rate-limit', 'blocking', text);
-    blocker.resetsAt = hit.resetsAt;
-    blocker.limitUntil = hit.until;
-    this.setActivity(hit.at, 'error', text);
+    this.blockers.push({ ts: hit.at, kind: 'rate-limit', severity: 'blocking', text,
+      tool: null, open: true, resetsAt: hit.resetsAt, limitUntil: hit.until });
+    if (this.blockers.length > CAPS.blockers) this.blockers.shift();
     this.timelineAdd(hit.at, 'error', text);
   }
 
@@ -306,17 +302,26 @@ function deriveStatus(s, now, cfg) {
 // ---- serialisation ---------------------------------------------------------------------------
 
 function localBlockers(s, now) {
-  return s.blockers.map(({ limitUntil, ...b }) => limitUntil != null && limitUntil <= now ? { ...b, open: false } : b);
+  const latest = s.blockers.findLast((b) => b.limitUntil != null && b.ts <= now);
+  return s.blockers.filter((b) => b.limitUntil == null || b.ts <= now)
+    .map((b) => {
+      const { limitUntil, ...local } = b;
+      if (limitUntil != null) local.open = b.open && b === latest && limitUntil > now;
+      return local;
+    });
 }
 
 function toSummary(s, ctx) {
-  const { now, cfg, git } = ctx;
-  const st = deriveStatus(s, now, cfg);
+  const { now, cfg, git, includeLimits = true } = ctx;
+  const blockers = includeLimits ? localBlockers(s, now) : s.blockers.filter((b) => b.limitUntil == null);
+  const hit = includeLimits && blockers.findLast((b) => b.open && Object.hasOwn(b, 'resetsAt'));
+  const st = deriveStatus(hit ? { ...s, turnOpen: false, turnEnd: 'failed' } : s, now, cfg);
+  const activity = hit && hit.ts >= (s.activity.ts ?? 0) ? { ts: hit.ts, kind: 'error', text: hit.text } : s.activity;
   const planSum = s.plan.summary();
   // Leftover blockers on a finished session are history, not a current problem: keep them in the
   // detail view, but do not flag the card as blocked.
   const finished = st.status === 'completed' || st.status === 'ended';
-  const allOpen = localBlockers(s, now).filter((b) => b.open);
+  const allOpen = blockers.filter((b) => b.open);
   const openBlockers = finished ? [] : allOpen;
   const blocked = openBlockers.some((b) => b.severity === 'blocking') || st.status === 'failed' || st.status === 'interrupted';
   const lastTest = s.tests[s.tests.length - 1] || null;
@@ -353,7 +358,7 @@ function toSummary(s, ctx) {
     detached: !!(git && git.detached),
     startedAt: s.startedAt,
     lastActivityAt: Math.max(s.lastActivityAt || 0, 0) || null,
-    activity: { ...s.activity, inFlight },
+    activity: { ...activity, inFlight },
     plan: { total: planSum.total, done: planSum.done, active: planSum.active, items: planSum.items },
     milestones: s.milestones.slice(-12),
     tests: s.tests.slice(-6),
@@ -361,7 +366,7 @@ function toSummary(s, ctx) {
     blockers: openBlockers.slice(-6),
     unresolvedAtEnd: finished ? allOpen.length : 0,
     counts: { ...s.counts, files: s.files.size },
-    tokens: { ...s.tokens },
+    tokens: { ...s.tokens, rateUsedPct: includeLimits && s.rateUsedPctAt <= now ? s.tokens.rateUsedPct : null },
     finalMessage: s.finalMessage,
     background: backgroundSummary(s, 6, isGone(s, st.status), now),
     historyTruncated: s.skippedBytes > 0,
@@ -396,7 +401,7 @@ function toDetail(s, ctx) {
     milestones: s.milestones.slice(),
     tests: s.tests.slice(),
     blockers: localBlockers(s, ctx.now).slice(-30),
-    timeline: s.timeline.slice(),
+    timeline: s.timeline.filter((e) => e.ts <= ctx.now),
     files: [...s.files].slice(0, 100),
     background: backgroundSummary(s, 100, isGone(s, sum.status), ctx.now),
     source: s.file,

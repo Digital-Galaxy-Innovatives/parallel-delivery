@@ -41,7 +41,7 @@ function bool(v) {
   return /^(1|true|yes|on)$/i.test(String(v));
 }
 
-function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
+function loadConfig({ argv = process.argv.slice(2), env = process.env, readConfigFile = true } = {}) {
   const cfg = { ...DEFAULTS };
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
@@ -54,7 +54,7 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
     else flags[k] = true;
   }
 
-  const file = flags.config || env.AMD_CONFIG || (fs.existsSync('agent-monitor.config.json') ? 'agent-monitor.config.json' : null);
+  const file = readConfigFile && (flags.config || env.AMD_CONFIG || (fs.existsSync('agent-monitor.config.json') ? 'agent-monitor.config.json' : null));
   if (file) {
     try {
       Object.assign(cfg, JSON.parse(fs.readFileSync(file, 'utf8')));

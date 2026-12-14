@@ -51,11 +51,12 @@ function applyRecord(s, rec, now = Date.now()) {
   s.touch(ts);
   if (p.rate_limits || rec.rate_limits) {
     const reading = codexReading(rec);
-    if (reading && reading.at <= now && (!s.limitReading || reading.at >= s.limitReading.at)) s.limitReading = reading;
+    if (reading) s.limitReading = reading;
   }
+  let hit = null;
   if (t === 'error' || p.type === 'error' || (p.type === 'task_complete' && p.error)) {
-    const hit = codexHit(rec, new Date(now).getTimezoneOffset());
-    if (hit && hit.at <= now) return s.onLimitHit(hit, 'Rate limit hit');
+    hit = codexHit(rec, new Date(now).getTimezoneOffset());
+    if (hit) s.onLimitHit(hit, 'Rate limit hit');
   }
 
   if (t === 'session_meta') {
@@ -72,11 +73,11 @@ function applyRecord(s, rec, now = Date.now()) {
     return;
   }
 
-  if (t === 'event_msg') return applyEvent(s, p, ts);
+  if (t === 'event_msg') return applyEvent(s, p, ts, hit);
   if (t === 'response_item') return applyResponse(s, p, ts);
 }
 
-function applyEvent(s, p, ts) {
+function applyEvent(s, p, ts, hit) {
   switch (p.type) {
     case 'task_started':
       s.turnOpen = true;
@@ -89,9 +90,9 @@ function applyEvent(s, p, ts) {
     case 'task_complete': {
       s.turnOpen = false;
       s.endedAt = ts;
-      if (s.blockers.some((b) => b.open && b.limitUntil > ts)) break;
       if (p.error) {
         s.turnEnd = 'failed';
+        if (hit) break; // The local blocker holds the quota message and reset.
         const msg = errorMessage(p.error);
         s.openBlocker(ts, 'turn-error', 'blocking', msg);
         s.milestone(ts, 'failed', `Turn failed: ${msg}`);
@@ -99,7 +100,7 @@ function applyEvent(s, p, ts) {
         s.setActivity(ts, 'error', `Failed: ${msg}`);
       } else {
         s.turnEnd = 'completed';
-        s.closeBlockers((b) => b.kind === 'turn-error');
+        s.closeBlockers((b) => b.kind === 'turn-error' || b.limitUntil != null);
         if (p.last_agent_message) {
           s.finalMessage = clip(p.last_agent_message, 1500);
           s.lastAssistantText = s.finalMessage;
@@ -134,7 +135,10 @@ function applyEvent(s, p, ts) {
         if (info.model_context_window) s.tokens.contextWindow = info.model_context_window;
       }
       const prim = p.rate_limits && p.rate_limits.primary;
-      if (prim && prim.used_percent != null) s.tokens.rateUsedPct = prim.used_percent;
+      if (prim && prim.used_percent != null) {
+        s.tokens.rateUsedPct = prim.used_percent;
+        s.rateUsedPctAt = ts;
+      }
       break;
     }
     case 'plan_update':
@@ -328,6 +332,17 @@ function create(desc, cfg) {
   return s;
 }
 
+function findLimitReading(s, end) {
+  return s.tailer.findLast(end, (line) => {
+    if (!line.includes('"rate_limits"')) return null;
+    try {
+      return codexReading(JSON.parse(line));
+    } catch {
+      return null;
+    }
+  });
+}
+
 // `codex [-c k=v]… exec …` is a headless run; `app-server`, `exec-server`, `sandbox` are helpers.
 const HEADLESS_CMD = /codex(?:\.exe)?"?\s+(?:(?:-c|--config)\s+(?:"[^"]*"|\S+)\s+)*exec(?:\s|$)/i;
 
@@ -393,8 +408,9 @@ module.exports = {
   discover,
   create,
   bindProcesses,
+  findLimitReading,
   parseLine(line) {
-    if (SKIP.test(line.slice(0, 200))) return null;
+    if (SKIP.test(line.slice(0, 200)) && !line.includes('"rate_limits"')) return null;
     try {
       return JSON.parse(line);
     } catch {

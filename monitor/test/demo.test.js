@@ -2,24 +2,23 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { Store } = require('../src/store');
+const path = require('node:path');
 const { ProcessTable } = require('../src/procs');
-const { loadConfig } = require('../src/config');
-const { stateOf } = require('../public/shared/view.js');
+const { stateOf, limitsRows } = require('../public/shared/view.js');
 const { tmpdir } = require('./helpers');
-const { buildDemo } = require('../demo/run-demo.js');
+const { buildDemo, createDemoStore } = require('../demo/run-demo.js');
 
-async function boot(demo) {
-  const cfg = loadConfig({ argv: ['--claude-home', demo.claudeHome, '--codex-home', demo.codexHome, '--port', '0', '--history-hours', '24', '--stall-minutes', '3'], env: { PARALLEL_DELIVERY_CLAUDE_USAGE_FILE: demo.claudeUsageFile } });
+async function boot(root) {
+  const demo = buildDemo(root);
   const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'node demo' }] });
-  const store = new Store(cfg, { procs });
+  const store = createDemoStore(root, demo, 0, { procs });
   await store.prime();
   return store;
 }
 
 test('demo_covers_every_state', async () => {
   const root = tmpdir('amd-demo-test-');
-  const store = await boot(buildDemo(root));
+  const store = await boot(root);
   try {
     const list = store.list();
     const states = new Set(list.map(stateOf));
@@ -51,7 +50,7 @@ test('demo_covers_every_state', async () => {
 
 test('demo_background_progress', async () => {
   const root = tmpdir('amd-demo-test-');
-  const store = await boot(buildDemo(root));
+  const store = await boot(root);
   try {
     const s = store.list().find((x) => stateOf(x) === 'run' && !x.subagent && x.background.items.filter((t) => t.status === 'running').length === 3);
     assert.ok(s, 'a running session with three running background items');
@@ -65,11 +64,28 @@ test('demo_background_progress', async () => {
   }
 });
 
-test('demo has a near-limit Codex window and a Claude hit with a known reset', async () => {
+test('demo uses synthetic limits and fixture-relative details without reading a config or snapshot', async (t) => {
   const root = tmpdir('amd-demo-test-');
-  const store = await boot(buildDemo(root));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const snapshot = path.join(root, 'claude-usage.json');
+  fs.writeFileSync(snapshot, JSON.stringify({ updated_at: new Date().toISOString(), five_hour: { used_percentage: 99 } }));
+  const config = 'agent-monitor.config.json';
+  const existsSync = fs.existsSync;
+  t.mock.method(fs, 'existsSync', (file) => file === config || existsSync(file));
+  const readFileSync = fs.readFileSync;
+  const reads = [];
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === config || file === snapshot) reads.push(file);
+    if (file === config) return JSON.stringify({ limitsOtherTools: ['Private Tool'] });
+    return readFileSync(file, ...args);
+  });
+  const store = await boot(root);
   try {
-    const { codex, claude, threshold } = store.limits();
+    const limits = store.limits();
+    const { codex, claude, threshold } = limits;
+    assert.deepEqual(reads, []);
+    assert.deepEqual(limits.otherTools, ['Example IDE']);
+    assert.equal(limitsRows(limits, Date.now()).find((row) => row.label === 'Example IDE').message, 'not tracked');
     assert.ok(codex.short.used >= 75 && codex.short.used < threshold);
     assert.ok(codex.long.resetsAt > Date.now());
     assert.ok(claude.hit.resetsAt > Date.now());
@@ -77,8 +93,16 @@ test('demo has a near-limit Codex window and a Claude hit with a known reset', a
     const blocked = store.list().find((s) => s.agent === 'claude' && s.blockers.some((b) => b.resetsAt === claude.hit.resetsAt));
     assert.ok(blocked, 'the corresponding session shows the same reset');
     assert.ok(store.detail(blocked.key).blockers.some((b) => b.resetsAt === claude.hit.resetsAt));
+    const details = store.list().map((s) => store.detail(s.key));
+    assert.ok(details.some((s) => s.files.length));
+    for (const detail of details) {
+      for (const file of [detail.cwd, detail.repoRoot, detail.source, ...detail.files].filter(Boolean)) {
+        assert.ok(!path.isAbsolute(file));
+        assert.ok(fs.existsSync(path.join(root, file)) || detail.files.includes(file));
+      }
+      assert.ok(!JSON.stringify(detail).includes(path.basename(root)));
+    }
   } finally {
     store.stop();
-    fs.rmSync(root, { recursive: true, force: true });
   }
 });

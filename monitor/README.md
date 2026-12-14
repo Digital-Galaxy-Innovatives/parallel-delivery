@@ -84,9 +84,11 @@ The **Limits** row shows 5-hour and weekly usage, local reset times, and the age
 **near limit** from 75% and **over limit** at `--usage-limit` (90% by default). An active hit is shown even if there
 is no usage reading. When the reset is known, the session bubble and the **Blockers** line show it too.
 
-Codex uses the newest reading in the transcripts the monitor tracks. A window that has reset shows 0%.
-A reading with no valid reset becomes unknown after a full window. The demo includes a Codex window near its
-limit and a Claude 5-hour hit. Usage readings and reset times stay in the local monitor.
+Codex uses the last reading in the first transcript that has one among the 20 tracked transcripts most recently
+modified. A reading taken before its window began stays unknown. A valid reading shows 0% after its window
+resets. A reading with no valid reset becomes unknown after a full window. The demo includes a Codex window
+near its limit, a Claude 5-hour hit, and an example tool marked **not tracked**. Usage readings and reset times
+stay in the local monitor.
 
 #### Set up Claude usage
 

@@ -16,10 +16,11 @@ const { usageThreshold, claudeReading, toolLimits } = require('./limits');
  * Emits 'upsert' (summary), 'remove' ({key}) and 'limits' when something visible changes.
  */
 class Store extends EventEmitter {
-  constructor(cfg, { procs, now = Date.now } = {}) {
+  constructor(cfg, { procs, now = Date.now, detailPath } = {}) {
     super();
     this.cfg = cfg;
     this.now = now;
+    this.detailPath = detailPath;
     this.procs = procs || new ProcessTable();
     this.git = new GitCache(3000, now);
     this.adapters = [];
@@ -121,6 +122,10 @@ class Store extends EventEmitter {
     };
     for (const l of r.head) apply(l);
     if (r.head.length) s.resetDynamic();
+    if (adapter === codex && r.historyEnd) {
+      s.limitReading = null;
+      rec.limitHistoryEnd = r.historyEnd;
+    }
     for (const l of r.lines) apply(l);
     // Running background commands write to their own output files, not the transcript: read their last line.
     if (adapter.refreshBackground && s.background && s.background.size) adapter.refreshBackground(s);
@@ -131,6 +136,7 @@ class Store extends EventEmitter {
     const fresh = rec.adapter.create(rec.desc, this.cfg);
     fresh.tailer = rec.state.tailer;
     rec.state = fresh;
+    rec.limitHistoryEnd = null;
     if (rec.adapter.refreshIdentity) rec.adapter.refreshIdentity(fresh, rec.desc, this.procs);
   }
 
@@ -157,13 +163,35 @@ class Store extends EventEmitter {
   }
 
   _publishLimits(now) {
-    let reading = null;
+    const codexFiles = [];
     const hits = { codex: [], claude: [] };
-    for (const { state: s } of this.sessions.values()) {
-      if (s.limitReading && (!reading || s.limitReading.at > reading.at)) reading = s.limitReading;
+    for (const rec of this.sessions.values()) {
+      const { state: s, desc } = rec;
+      if (s.agent === 'codex') {
+        const mtime = s.fileMtime ?? desc.mtimeMs;
+        if (mtime <= now) codexFiles.push({ rec, mtime });
+      }
       if (!s.limitHits.length) continue;
       s.limitHits = s.limitHits.filter((h) => h.until > now);
       for (const hit of s.limitHits) hits[s.agent].push(hit);
+    }
+    // Match usage.ps1: start with the newest file, then keep the last reading in that file.
+    codexFiles.sort((a, b) => b.mtime - a.mtime || a.rec.desc.file.localeCompare(b.rec.desc.file));
+    let reading = null;
+    for (const { rec } of codexFiles.slice(0, 20)) {
+      const s = rec.state;
+      if (!s.limitReading && rec.limitHistoryEnd) {
+        try {
+          s.limitReading = codex.findLimitReading(s, rec.limitHistoryEnd);
+          rec.limitHistoryEnd = null;
+        } catch (e) {
+          this._err(`${s.key}: ${e.message}`);
+        }
+      }
+      if (s.limitReading) {
+        reading = s.limitReading;
+        break;
+      }
     }
     const usage = {
       ...this.usage,
@@ -176,8 +204,11 @@ class Store extends EventEmitter {
   }
 
   // ---- queries ----
-  list() {
-    return [...this.sessions.values()].map((r) => r.summary).filter(Boolean);
+  list({ includeLimits = true } = {}) {
+    const published = [...this.sessions.values()].filter((r) => r.summary);
+    if (includeLimits) return published.map((r) => r.summary);
+    const now = this.now();
+    return published.map((r) => toSummary(r.state, { now, cfg: this.cfg, git: this._gitFor(r.state), includeLimits }));
   }
 
   limits() {
@@ -188,7 +219,11 @@ class Store extends EventEmitter {
     const rec = this.sessions.get(key);
     if (!rec) return null;
     const now = this.now();
-    return toDetail(rec.state, { now, cfg: this.cfg, git: this._gitFor(rec.state) });
+    const detail = toDetail(rec.state, { now, cfg: this.cfg, git: this._gitFor(rec.state) });
+    if (!this.detailPath) return detail;
+    const { detailPath } = this;
+    return { ...detail, cwd: detailPath(detail.cwd), repoRoot: detailPath(detail.repoRoot),
+      source: detailPath(detail.source), files: detail.files.map(detailPath) };
   }
 
   /** Git info of a session's own folder (not borrowed from its parent), or null for an unknown session. */

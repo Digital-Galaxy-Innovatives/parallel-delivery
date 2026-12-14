@@ -192,12 +192,8 @@ function applyAssistant(s, rec, ts, now) {
     s.tokens.output = (s._outBase || 0) + s._lastOut;
   }
   const blocks = Array.isArray(msg.content) ? msg.content : [];
-  for (const b of blocks) {
-    if (b?.type !== 'text') continue;
-    const hit = claudeHit(b.text, ts, new Date(now).getTimezoneOffset());
-    if (hit && hit.at <= now) return s.onLimitHit(hit, '5-hour limit hit');
-  }
   let sawTool = false;
+  let sawText = false;
   let handback = null;
   for (const b of blocks) {
     if (!b) continue;
@@ -205,6 +201,12 @@ function applyAssistant(s, rec, ts, now) {
       s.turnOpen = true;
       s.setActivity(ts, 'thinking', 'Thinking…');
     } else if (b.type === 'text' && b.text && b.text.trim()) {
+      sawText = true;
+      const hit = claudeHit(b.text, ts, new Date(now).getTimezoneOffset());
+      if (hit) {
+        s.onLimitHit(hit, '5-hour limit hit');
+        continue;
+      }
       s.lastAssistantText = clip(b.text, 1200);
       s.setActivity(ts, 'message', b.text);
       s.timelineAdd(ts, 'message', b.text);
@@ -232,7 +234,7 @@ function applyAssistant(s, rec, ts, now) {
     }
   }
   // Text with no tool call is the end of a turn; stop_reason is not always present in the transcript.
-  const textOnly = !sawTool && blocks.some((b) => b && b.type === 'text' && b.text && b.text.trim());
+  const textOnly = !sawTool && sawText;
   if (handback != null) {
     // A background subagent ends by handing its result back to the session that started it.
     s.turnOpen = false;

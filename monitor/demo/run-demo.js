@@ -137,7 +137,7 @@ function buildDemo(root, now = Date.now()) {
   const shop = makeRepo(root, 'acme-shop', 'main');
   const atlas = makeRepo(root, 'atlas-api', 'main');
   const liveFiles = [];
-  const slugOf = (cwd) => path.join(projects, cwd.replace(/[^A-Za-z0-9]+/g, '-'));
+  const slugOf = (cwd) => path.join(projects, path.relative(root, cwd).replace(/[^A-Za-z0-9]+/g, '-'));
 
   function writeClaude(spec, { live = false } = {}) {
     const id = spec.id || uuid();
@@ -354,7 +354,7 @@ function buildDemo(root, now = Date.now()) {
     events: [U('Check the cache headers on the product endpoint.'), S(`You've hit your 5-hour limit · resets ${clock} · out of usage credits`)],
   });
 
-  return { claudeHome, codexHome, liveFiles, claudeUsageFile: path.join(root, 'claude-usage.json') };
+  return { claudeHome, codexHome, liveFiles };
 }
 
 /** One harmless line: unknown record types are ignored, but the file's modified time moves. */
@@ -368,6 +368,19 @@ function heartbeat(file) {
 
 // ---- command line --------------------------------------------------------------------------------
 
+function createDemoStore(root, { claudeHome, codexHome }, port, options) {
+  const { loadConfig } = require('../src/config');
+  const { Store } = require('../src/store');
+  const cfg = loadConfig({
+    argv: ['--claude-home', claudeHome, '--codex-home', codexHome, '--port', String(port), '--history-hours', '24', '--stall-minutes', '3'],
+    env: {}, readConfigFile: false,
+  });
+  cfg.claudeUsageFile = null;
+  cfg.limitsOtherTools = ['Example IDE'];
+  const detailPath = (file) => file ? path.relative(root, file) || '.' : file;
+  return new Store(cfg, { ...options, detailPath });
+}
+
 async function main(argv) {
   const opt = {};
   for (let i = 0; i < argv.length; i++) {
@@ -378,17 +391,15 @@ async function main(argv) {
   if (opt.help) return console.log('Usage: node demo/run-demo.js [--port 4398] [--out <dir>]');
   const port = Number.isInteger(opt.port) && opt.port >= 0 ? opt.port : 4398;
 
-  const { loadConfig } = require('../src/config');
-  const { Store } = require('../src/store');
   const { createServer } = require('../src/server');
 
   const madeTemp = !opt.out;
   const root = opt.out ? path.resolve(opt.out) : fs.mkdtempSync(path.join(os.tmpdir(), 'amd-demo-'));
   fs.mkdirSync(root, { recursive: true });
-  const { claudeHome, codexHome, liveFiles, claudeUsageFile } = buildDemo(root);
-
-  const cfg = loadConfig({ argv: ['--claude-home', claudeHome, '--codex-home', codexHome, '--port', String(port), '--history-hours', '24', '--stall-minutes', '3'], env: { PARALLEL_DELIVERY_CLAUDE_USAGE_FILE: claudeUsageFile } });
-  const store = new Store(cfg);
+  const demo = buildDemo(root);
+  const { liveFiles } = demo;
+  const store = createDemoStore(root, demo, port);
+  const { cfg } = store;
   const server = createServer(store, cfg);
   server.on('error', (e) => {
     console.error(e.code === 'EADDRINUSE' ? `Port ${port} is in use. Try --port <n>.` : e.message);
@@ -421,7 +432,7 @@ async function main(argv) {
   process.on('SIGTERM', bye);
 }
 
-module.exports = { buildDemo };
+module.exports = { buildDemo, createDemoStore };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch((e) => {

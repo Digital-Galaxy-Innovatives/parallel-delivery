@@ -100,9 +100,9 @@
     };
     const state = stateOf(s);
     const reason = str(s.statusReason);
-    const limited = lastOf(s.blockers, (b) => blockerReset(b, now));
-    if (limited && (state === 'need' || state === 'fail')) {
-      return { heading: 'Rate limited', text: `${clip(limited.text) || 'Limit hit'} · ${blockerReset(limited, now)}`, tone: 'err' };
+    if (state === 'need' || state === 'fail') {
+      const limited = lastOf(s.blockers, (b) => hasBlockerReset(b, now));
+      if (limited) return { heading: 'Rate limited', text: `${clip(limited.text) || 'Limit hit'} · ${resetLabel(limited.resetsAt, now)}`, tone: 'err' };
     }
     if (state === 'need') {
       const b = lastOf(s.blockers, (x) => x && x.open && x.severity === 'blocking');
@@ -136,16 +136,24 @@
     return make('Task', str(s.task).split('\n')[0], 'quiet');
   }
 
+  let resetTime;
+  let resetDayAndTime;
+
   function resetLabel(resetsAt, now) {
     if (finite(resetsAt) == null || resetsAt <= now) return '';
     const reset = new Date(resetsAt);
-    const time = reset.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    const day = reset.toDateString() === new Date(now).toDateString() ? '' : reset.toLocaleDateString([], { weekday: 'short' }) + ' ';
-    return `resets ${day}${time}`;
+    const formatter = reset.toDateString() === new Date(now).toDateString()
+      ? (resetTime ??= new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' }))
+      : (resetDayAndTime ??= new Intl.DateTimeFormat([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }));
+    return `resets ${formatter.format(reset)}`;
+  }
+
+  function hasBlockerReset(blocker, now) {
+    return blocker?.open && blocker.kind === 'rate-limit' && finite(blocker.resetsAt) != null && blocker.resetsAt > now;
   }
 
   function blockerReset(blocker, now = Date.now()) {
-    return blocker?.open && blocker.kind === 'rate-limit' ? resetLabel(blocker.resetsAt, now) : '';
+    return hasBlockerReset(blocker, now) ? resetLabel(blocker.resetsAt, now) : '';
   }
 
   function countdownText(until, now) {
@@ -180,7 +188,7 @@
       ];
       rows.push({
         agent, label, readingAt, windows, message, setup: agent === 'claude' && readingAt == null,
-        countdownAt: hit?.resetsAt ?? hit?.until ?? null,
+        countdownAt: hit?.until ?? null,
         countdownPrefix: hit && hit.resetsAt == null ? 'clears ' : '',
       });
     }

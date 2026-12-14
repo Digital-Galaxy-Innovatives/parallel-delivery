@@ -129,6 +129,10 @@ test('live updates: appended transcript lines produce an SSE upsert with the new
     fs.writeFileSync(path.join(homes.repo, 'delivery.yml'), `team_hub: ${hubUrl}\n`);
     fs.writeFileSync(path.join(homes.repo, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/example/project.git\n');
     fs.writeFileSync(homes.usageFile, JSON.stringify({ updated_at: timestamp, seven_day: { used_percentage: 63 } }));
+    const claudeLimit = (window) => ({ type: 'assistant', timestamp, message: { content: [
+      { type: 'text', text: `You've hit your ${window} limit · resets 7:23 pm` },
+    ] } });
+    fs.appendFileSync(homes.claudeFile, JSON.stringify(claudeLimit('5-hour')) + '\n');
     const rate_limits = { primary: { window_minutes: 300, used_percent: 93, resets_at: resetsAt / 1000 } };
     fs.appendFileSync(homes.codexFile, [
       { type: 'event_msg', timestamp, payload: { type: 'token_count', rate_limits } },
@@ -148,15 +152,23 @@ test('live updates: appended transcript lines produce an SSE upsert with the new
     const sent = [];
     const hub = { url: hubUrl, token: 'fixture-token', projects: ['github.com/example/project'] };
     const reporter = new Reporter(app.store, { report: { hubs: [hub] } }, { fetch: async (_url, req) => {
-      if (req.body) sent.push(JSON.parse(req.body));
+      if (req.body) sent.push(req.body);
       return { ok: true, json: async () => ({ deviceId: 'fixture-device' }) };
     } });
     await reporter._cycle(hub, reporter._state(hub));
     assert.equal(sent.length, 1);
-    const shared = sent[0].sessions.find((s) => s.agent === 'codex');
-    assert.ok(shared, 'the rate-limited session was shared');
-    assert.ok(shared.blockers.some((b) => b.kind === 'rate-limit'));
-    assert.doesNotMatch(JSON.stringify(sent), new RegExp(`"(?:limits|otherTools|readingAt|rateUsedPct|resetsAt)"|${resetsAt}`));
+    assert.ok(app.store.detail(`claude:${homes.sessionId}`).blockers.some((b) => b.open && b.resetsAt));
+    const shared = JSON.parse(sent[0]).sessions;
+    assert.deepEqual(shared.map((s) => s.agent).sort(), ['claude', 'codex']);
+    for (const s of shared) assert.ok(s.blockers.every((b) => b.kind !== 'rate-limit'));
+    assert.doesNotMatch(sent[0], new RegExp(`"(?:limits|otherTools|readingAt|rateUsedPct|resetsAt|countdownAt)"|limit hit|Usage limit reached|7:23 pm|${resetsAt}`, 'i'));
+
+    fs.appendFileSync(homes.claudeFile, JSON.stringify(claudeLimit('weekly')) + '\n');
+    app.store.tick({ force: true });
+    const weekly = new Reporter(app.store, { report: { hubs: [hub] } }, { fetch: reporter.fetch });
+    await weekly._cycle(hub, weekly._state(hub));
+    assert.equal(sent.length, 2);
+    assert.doesNotMatch(sent[1], /weekly limit|7:23 pm/i);
 
     let changes = 0;
     app.store.on('limits', () => changes++);
@@ -172,7 +184,7 @@ test('live updates: appended transcript lines produce an SSE upsert with the new
     fs.writeFileSync(homes.usageFile, 'partial JSON');
     app.store.discover();
     app.store.tick();
-    assert.equal(app.store.limits().claude, null);
+    assert.equal(app.store.limits().claude?.readingAt ?? null, null);
 
     // A session vanishing from disk is removed from the dashboard.
     fs.rmSync(homes.codexFile);

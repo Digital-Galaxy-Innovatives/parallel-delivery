@@ -74,7 +74,7 @@ class Reporter {
   _collect(h, deviceId) {
     const hashKey = (k) => crypto.createHash('sha256').update(`${deviceId}:${k}`).digest('hex').slice(0, 24);
     const out = new Map();
-    for (const sum of this.store.list()) {
+    for (const sum of this.store.list({ includeLimits: false })) {
       const topKey = sum.parentKey || sum.key;
       const top = this.store.gitOf(topKey);
       if (!isShared(top, h)) continue;
