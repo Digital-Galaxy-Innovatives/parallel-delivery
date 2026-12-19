@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-- Monitor shows local Codex and Claude usage, active limit hits, and reset times on rate-limited sessions.
+- **Scripts:** new `release-check` (`.sh` and `.ps1`) lists pull requests and direct pushes on `working_branch` since
+  `release_branch` touching `owner_review_paths` in `delivery.yml`, shows whether each has `owner_approved_label`
+  (default `owner-approved`), and exits `1` until none wait for approval.
+- **Scripts:** `wait-and-merge` checks the pull request's comments after its checks pass and refuses to merge when none
+  starts with `Review: pass at <commit>` matching the head commit (full or at least 7 characters); set
+  `review_record: off` in `delivery.yml` to skip this check.
 - **Scripts:** `wait-and-merge` runs one working-branch check at a time per checkout: a second merge waits for the
   first one's pull and check (a lock file in the git directory holding the pull request, process and start time, let
   go even when the check fails, and only by the run that took it) and says `Waiting for the dev check of #N`, and when
@@ -11,6 +16,7 @@
   passed or failed; no address is printed. A check the machine could not run (`spawn UNKNOWN` and the like,
   `check_machine_errors`) is reported as not checked, exit 4, instead of as failing.
 - Route new jobs using local Claude and Codex usage and active limit hits. Pre-flight reports usage as advisory.
+- Monitor shows local Codex and Claude usage, active limit hits, and reset times on rate-limited sessions.
 - Monitor: background commands show live elapsed time, real progress when their output gives a count or percentage, and a note when they go quiet.
 - Monitor redesign: Floor and Cards views with a robot per session, summary row, needs-you banner, readable detail panel, keyboard shortcuts, and a demo mode (`npm run demo`).
 - **Secrets:** the monitor's redactor now catches real-format Anthropic and OpenAI project keys (with hyphens),

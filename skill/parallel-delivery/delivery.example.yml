@@ -24,6 +24,7 @@ preflight_timeout_seconds: 180      # how long one probe run may take
 # Merging into the working branch (scripts/wait-and-merge)
 merge_method: squash                # squash | merge | rebase: whichever the repository allows
 checks_timeout_minutes: 60          # stop waiting for a pull request's checks, or for another merge's check, after this long
+review_record: required             # required | off: check for a "Review: pass at <commit>" comment before merging
 # A database of its own for each working-branch check after a merge (references/merge-and-deploy.md); leave the prefix empty for none
 check_database_prefix:              # for example myapp_test_merge: each check gets myapp_test_merge_<pr>
 check_database_variable: TEST_DATABASE_URL       # the variable the check reads its test database's address from
@@ -56,6 +57,12 @@ owner_reviews:
   - security and permissions
   - anything that reads real client data
   - servers
+# Paths checked by scripts/release-check before releasing into release_branch (ending in / for a folder, * within one name)
+owner_review_paths:
+  - src/auth/
+  - src/shared/*Guard*.ts
+  - config/server.*
+owner_approved_label: owner-approved   # label the product owner puts on merged pull requests they have reviewed
 
 # Data
 real_data_allowed_in: nowhere       # for example: local database and test server, never in git

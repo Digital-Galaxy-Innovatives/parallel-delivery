@@ -10,15 +10,21 @@ run from the project root, does the safe sequence:
    (default 60);
 3. stops if a new commit was pushed while it waited, or GitHub says the branch conflicts. Just after another merge,
    GitHub takes a few seconds to work that out: the script waits up to 15 seconds for its answer;
-4. merges exactly the commit whose checks passed (`--match-head-commit`), by `merge_method` (default `squash`), and
+4. unless `review_record` in `delivery.yml` is `off`, reads the pull request's comments and refuses if none has
+   `Review: pass at <commit>` on its first line matching the head commit (full or at least 7 characters);
+5. merges exactly the commit whose checks passed (`--match-head-commit`), by `merge_method` (default `squash`), and
    deletes the branch. If gh reports an error after GitHub has merged (deleting a local branch a worktree still holds),
    the script carries on; the branch may then still be on GitHub, to delete there. A branch that
    is only behind merges as it is; if GitHub refuses it because the repository requires branches to be up to date,
    the script says so (see below);
-5. names the open pull requests into the working branch that change a file this one changed: only those need
+6. names the open pull requests into the working branch that change a file this one changed: only those need
    bringing up to date;
-6. pulls the working branch in the main checkout and runs `check_command` on it, one run at a time (below);
-7. with `--deploy`, runs the deploy command and checks the health address, only if that check passed.
+7. pulls the working branch in the main checkout and runs `check_command` on it, one run at a time (below);
+8. with `--deploy`, runs the deploy command and checks the health address, only if that check passed.
+
+The review record check is a tripwire, not a lock: sessions usually run `gh` as the same account as the person in
+charge, so the script cannot tell who wrote the line. It catches a forgotten review, not a faked one. Merging with
+GitHub's button, or with `gh pr merge` directly, still skips every check in this script.
 
 Run it from the main checkout, on the working branch, with no uncommitted change to a tracked file (untracked files,
 such as a worktree folder inside the repository, do not matter). Otherwise it cannot check the working branch: it
@@ -102,3 +108,14 @@ other applications on the same machine (`do_not_touch`).
 
 Agents never deploy to production and never merge into the release branch. Production steps belong to the people named
 in `delivery.yml`.
+
+Before merging into the release branch, the person named in `release_branch_by` runs `scripts/release-check` (`.sh`,
+or `.ps1` in PowerShell 7). It lists every pull request and direct push on `working_branch` since `release_branch`
+whose changed files match `owner_review_paths` in `delivery.yml`, whether each carries `owner_approved_label` (default
+`owner-approved`), and refuses with exit `1` until none wait for approval. Only matched files that still differ between
+`release_branch` and `working_branch` count, so changes already released by a squash merge are not listed again and a
+pull request or push with no such file left is omitted. An agent asked to open the release pull
+request runs `release-check` and pastes its output into that pull request.
+
+This check is a tripwire, not a lock: sessions usually run `gh` as the same account as the product owner, so the
+script cannot tell who added `owner_approved_label`. `release-check` reads only; it never merges, labels or comments.
