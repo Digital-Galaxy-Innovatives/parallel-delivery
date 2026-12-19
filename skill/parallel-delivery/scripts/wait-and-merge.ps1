@@ -107,7 +107,7 @@ if ($reviewRecord -eq 'off') {
   $reviewOk = $false
   foreach ($comment in $comments) {
     $first = (("$($comment.body)" -split "`r?`n")[0]).TrimEnd()
-    if ($first -cmatch '^Review: pass at ([0-9a-fA-F]{7,})$') {
+    if ($first -cmatch '^Review: pass at +([0-9a-fA-F]{7,})(?:\s|$)') {
       $c = $Matches[1].ToLowerInvariant()
       if ($headLc.StartsWith($c)) { $reviewOk = $true; break }
     }

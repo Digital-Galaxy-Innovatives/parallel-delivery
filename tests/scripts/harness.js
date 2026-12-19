@@ -304,7 +304,9 @@ function rulesFor(kind, s) {
       }) },
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable`),
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
-    { match: new RegExp(`^pr view ${pr} --json comments`),
+    { match: new RegExp(sh
+        ? `^pr view ${pr} --json comments --jq \\.comments\\[\\]\\.body \\| \\(\\. \\+ "\\\\n"\\) \\| split\\("\\\\n"\\)\\[0\\]$`
+        : `^pr view ${pr} --json comments$`),
       out: sh ? comments.map((b) => b.split(/\r?\n/)[0]).join('\n') : JSON.stringify({ comments: comments.map((body) => ({ body })) }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },

@@ -59,7 +59,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
   else
     case "$line" in
       ''|[[:space:]]*\#*|\#*) continue ;;
-      [[:space:]]*-*)
+      -*|[[:space:]]*-*)
         item=${line#*-}
         item=$(printf '%s' "$item" | sed "s/^[[:space:]]*//; s/^#.*$//; s/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//; s/^[\"']//; s/[\"']$//")
         [ -z "$item" ] || owner_paths+=("$item")
@@ -97,9 +97,11 @@ for entry in "${owner_paths[@]}"; do
 done
 
 match_files() {
+  # Only matched files that still differ between release and working count (squash-merged releases leave old commits in release..working).
   local file i entry re matched="" n=${#owner_paths[@]}
   while IFS= read -r file; do
     [ -z "$file" ] && continue
+    case "$diff_set" in *"$nl$file$nl"*) ;; *) continue ;; esac
     i=0
     while [ "$i" -lt "$n" ]; do
       entry=${owner_paths[$i]}
@@ -124,13 +126,22 @@ if [ -z "$commits" ]; then
   exit 0
 fi
 
+diff_files=$(git -C "$root" -c core.quotepath=false diff --name-only --no-renames "origin/$release" "origin/$working" | tr -d '\r') ||
+  die "Could not read diff for origin/$release origin/$working."
+if [ -z "$diff_files" ]; then
+  echo "Nothing in the owner's areas waits for approval."
+  exit 0
+fi
+nl=$'\n'
+diff_set="${nl}${diff_files}${nl}"
+
 seen_prs=" "
 results=()
 unapproved=0
 
 while IFS= read -r sha; do
   [ -z "$sha" ] && continue
-  pr_lines=$(gh api "repos/{owner}/{repo}/commits/$sha/pulls" \
+  pr_lines=$(gh api "repos/{owner}/{repo}/commits/$sha/pulls?per_page=100" \
     --jq '.[] | select(.merged_at != null) | "\(.number)\u001f\(.base.ref // "")\u001f\([.labels[].name] | join("\u001e"))\u001f\(.title)"' | tr -d '\r') ||
     die "Could not look up pull request for commit $sha."
 
@@ -143,7 +154,8 @@ while IFS= read -r sha; do
       case "$seen_prs" in *" $pr_num "*) continue ;; esac
       seen_prs="$seen_prs$pr_num "
 
-      files=$(gh pr view "$pr_num" --json files --jq '.files[].path' | tr -d '\r') ||
+      files=$(gh api --paginate "repos/{owner}/{repo}/pulls/$pr_num/files?per_page=100" \
+        --jq '.[] | .filename, (.previous_filename // empty)' | tr -d '\r') ||
         die "Could not read files for #$pr_num."
       matched=$(match_files "$files")
       [ -z "$matched" ] && continue
@@ -163,7 +175,7 @@ while IFS= read -r sha; do
   fi
 
   if [ "$found_pr" = 0 ]; then
-    files=$(git -C "$root" -c core.quotepath=false diff-tree --no-commit-id --name-only -r -m --first-parent --root "$sha" | tr -d '\r') ||
+    files=$(git -C "$root" -c core.quotepath=false diff-tree --no-commit-id --name-only --no-renames -r -m --first-parent --root "$sha" | tr -d '\r') ||
       die "Could not read files for commit $sha."
     matched=$(match_files "$files")
     if [ -n "$matched" ]; then

@@ -28,6 +28,9 @@ function Invoke-Gh {
   return $out
 }
 
+$prevOutputEncoding = [Console]::OutputEncoding
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
 $root = (git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $root) { Stop-With 'Not inside a git repository.' }
 $root = $root.Trim()
@@ -62,7 +65,7 @@ foreach ($line in $cfgLines) {
     }
   } else {
     if ($line -match '^\s*(#.*)?$') { continue }
-    if ($line -match '^\s+-(.*)$') {
+    if ($line -match '^\s*-(.*)$') {
       $item = ((($Matches[1] -replace '^#.*$', '') -replace '\s+#.*$', '')).Trim().Trim('"', "'")
       if ($item) { $ownerPaths.Add($item) }
     } elseif ($line -match '^\S') {
@@ -88,7 +91,7 @@ $matchers = foreach ($entry in $ownerPaths) {
 function Get-MatchingFiles([string[]]$Files) {
   $matched = [System.Collections.Generic.List[string]]::new()
   foreach ($file in $Files) {
-    if (-not $file) { continue }
+    if (-not $file -or -not $diffSet.Contains($file)) { continue }
     foreach ($m in $matchers) {
       if ($m.Prefix) {
         if ($file.StartsWith($m.Prefix, [System.StringComparison]::Ordinal)) { $matched.Add($file); break }
@@ -111,25 +114,37 @@ if ($commits.Count -eq 0) {
   exit 0
 }
 
+$diffFiles = @(git -C $root -c core.quotepath=false diff --name-only --no-renames "origin/$release" "origin/$working" 2>$null)
+if ($LASTEXITCODE -ne 0) { Stop-With "Could not read diff for origin/$release origin/$working." }
+$diffSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($df in $diffFiles) {
+  $t = "$df" -replace "`r$", ''
+  if ($t) { [void]$diffSet.Add($t) }
+}
+if ($diffSet.Count -eq 0) {
+  "Nothing in the owner's areas waits for approval."
+  exit 0
+}
+
 $seenPrs = [System.Collections.Generic.HashSet[int]]::new()
 $results = [System.Collections.Generic.List[string]]::new()
 $unapproved = 0
 
 foreach ($sha in $commits) {
-  $pullsRaw = (Invoke-Gh api "repos/{owner}/{repo}/commits/$sha/pulls") -join "`n"
+  $pullsRaw = (Invoke-Gh api "repos/{owner}/{repo}/commits/$sha/pulls?per_page=100") -join "`n"
   $pulls = if ($pullsRaw.Trim()) { @($pullsRaw | ConvertFrom-Json) } else { @() }
 
   $foundPr = $false
   foreach ($pr in $pulls) {
     if (-not $pr.merged_at) { continue }
     $baseRef = if ($pr.base -and $pr.base.ref) { "$($pr.base.ref)" } else { '' }
-    if ($baseRef -and $baseRef -ne $working) { continue }
+    if ($baseRef -and $baseRef -cne $working) { continue }
     $foundPr = $true
     $prNum = [int]$pr.number
     if (-not $seenPrs.Add($prNum)) { continue }
 
-    $filesJson = (Invoke-Gh pr view $prNum --json files) -join "`n"
-    $files = @((($filesJson | ConvertFrom-Json).files) | ForEach-Object { $_.path })
+    $files = @(Invoke-Gh api --paginate "repos/{owner}/{repo}/pulls/$prNum/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)' |
+      ForEach-Object { $_ -replace "`r$", '' } | Where-Object { $_ })
     $matched = Get-MatchingFiles $files
     if (-not $matched) { continue }
 
@@ -143,9 +158,9 @@ foreach ($sha in $commits) {
   }
 
   if (-not $foundPr) {
-    $files = @(git -C $root -c core.quotepath=false diff-tree --no-commit-id --name-only -r -m --first-parent --root $sha 2>$null)
+    $files = @(git -C $root -c core.quotepath=false diff-tree --no-commit-id --name-only --no-renames -r -m --first-parent --root $sha 2>$null)
     if ($LASTEXITCODE -ne 0) { Stop-With "Could not read files for commit $sha." }
-    $files = @($files | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $files = @($files | ForEach-Object { "$_" -replace "`r$", '' } | Where-Object { $_ })
     $matched = Get-MatchingFiles $files
     if ($matched) {
       $shortSha = if ($sha.Length -gt 7) { $sha.Substring(0, 7) } else { $sha }
@@ -164,3 +179,6 @@ if ($unapproved -eq 0) {
 }
 "Waiting for owner approval ($label): $unapproved change(s) in owner_review_paths."
 exit 1
+} finally {
+  [Console]::OutputEncoding = $prevOutputEncoding
+}

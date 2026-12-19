@@ -121,7 +121,8 @@ else
   while IFS= read -r first; do
     case "$first" in
       "Review: pass at "*)
-        c=$(printf '%s' "${first#Review: pass at }" | tr 'A-F' 'a-f')
+        IFS=$' \t' read -r c _ <<<"${first#Review: pass at }" || true
+        c=$(printf '%s' "$c" | tr 'A-F' 'a-f')
         case "$c" in
           ""|*[!0-9a-f]*) ;;
           *)

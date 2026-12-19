@@ -112,7 +112,9 @@ in `delivery.yml`.
 Before merging into the release branch, the person named in `release_branch_by` runs `scripts/release-check` (`.sh`,
 or `.ps1` in PowerShell 7). It lists every pull request and direct push on `working_branch` since `release_branch`
 whose changed files match `owner_review_paths` in `delivery.yml`, whether each carries `owner_approved_label` (default
-`owner-approved`), and refuses with exit `1` until none wait for approval. An agent asked to open the release pull
+`owner-approved`), and refuses with exit `1` until none wait for approval. Only matched files that still differ between
+`release_branch` and `working_branch` count, so changes already released by a squash merge are not listed again and a
+pull request or push with no such file left is omitted. An agent asked to open the release pull
 request runs `release-check` and pastes its output into that pull request.
 
 This check is a tripwire, not a lock: sessions usually run `gh` as the same account as the product owner, so the
