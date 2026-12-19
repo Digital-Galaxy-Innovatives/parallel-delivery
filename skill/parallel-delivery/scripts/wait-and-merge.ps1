@@ -1,5 +1,5 @@
 # Wait for a pull request's checks, then merge it (squash by default) into the working branch, and optionally redeploy the test
-# server. Refuses the release branch, a failing or missing check, a conflict, and a commit pushed while waiting.
+# server. Refuses the release branch, a failing or missing check, a conflict, a missing review record, and a commit pushed while waiting.
 # Reads delivery.yml. Needs git, gh and PowerShell 7.
 #Requires -Version 7
 param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [switch]$Help)
@@ -20,7 +20,7 @@ Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the
 4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
 (for example spawn UNKNOWN on a busy machine), with or without -Deploy.
 
-Merge only after the pull request has been reviewed. Never use this for the release branch.
+Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment unless review_record is off). Never use this for the release branch.
 '@
   if ($Help) { exit 0 } else { exit 1 }
 }
@@ -44,6 +44,8 @@ function Get-Setting([string]$Key) {
 $working = Get-Setting 'working_branch'; $release = Get-Setting 'release_branch'
 $method = Get-Setting 'merge_method'; if (-not $method) { $method = 'squash' }
 if ($method -notin 'squash', 'merge', 'rebase') { Stop-With "merge_method in delivery.yml is '$method': use squash, merge or rebase." }
+$reviewRecord = Get-Setting 'review_record'; if (-not $reviewRecord) { $reviewRecord = 'required' }
+if ($reviewRecord -notin 'required', 'off') { Stop-With "review_record in delivery.yml is '$reviewRecord': use required or off." }
 $timeoutMin = 60; $t = Get-Setting 'checks_timeout_minutes'; if ($t -match '^\d+$') { $timeoutMin = [int]$t }
 
 $view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid' | ConvertFrom-Json
@@ -96,6 +98,25 @@ foreach ($try in 1..6) {
 }
 if ($now.headRefOid -ne $head) { Stop-With "A new commit was pushed to #$Pr while waiting: run this again for it." }
 if ($now.mergeable -eq 'CONFLICTING') { Stop-With "#$Pr conflicts with ${working}: bring the branch up to date first, then run this again." }
+
+if ($reviewRecord -eq 'off') {
+  'Review record was not checked (review_record: off in delivery.yml).'
+} else {
+  $comments = @((Invoke-Gh pr view $Pr --json comments | ConvertFrom-Json).comments)
+  $headLc = $head.ToLowerInvariant()
+  $reviewOk = $false
+  foreach ($comment in $comments) {
+    $first = (("$($comment.body)" -split "`r?`n")[0]).TrimEnd()
+    if ($first -cmatch '^Review: pass at ([0-9a-fA-F]{7,})$') {
+      $c = $Matches[1].ToLowerInvariant()
+      if ($headLc.StartsWith($c)) { $reviewOk = $true; break }
+    }
+  }
+  if (-not $reviewOk) {
+    $shortHead = if ($head.Length -gt 7) { $head.Substring(0, 7) } else { $head }
+    Stop-With "Not merging #${Pr}: no `"Review: pass at $shortHead`" comment for its head commit $shortHead. Review it, post the result, then run this again."
+  }
+}
 
 # The files this pull request changes, to name the open pull requests that change the same ones after the merge.
 $mergedFiles = @((Invoke-Gh pr view $Pr --json files | ConvertFrom-Json).files | ForEach-Object { $_.path })

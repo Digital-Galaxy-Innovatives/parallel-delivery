@@ -15,6 +15,8 @@ A yes covers the step asked about, not later ones like it.
 
 - merge into the release branch or deploy to production;
 - merge with a failing or missing check; skip, weaken or delete a test or a check to get green;
+- post a review record for a review that did not happen, or for a commit other than the one reviewed;
+- add `owner_approved_label` to a pull request;
 - put real data (names, phone numbers, identity numbers, addresses, bank details, client files) in the repository,
   tests, fixtures, logs, issues, pull requests, commits, screenshots or chat;
 - print or paste a secret, password, token or `.env`; hand a password to someone in a group chat;

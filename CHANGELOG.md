@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Scripts:** new `release-check` (`.sh` and `.ps1`) lists pull requests and direct pushes on `working_branch` since
+  `release_branch` touching `owner_review_paths` in `delivery.yml`, shows whether each has `owner_approved_label`
+  (default `owner-approved`), and exits `1` until none wait for approval.
+- **Scripts:** `wait-and-merge` checks the pull request's comments after its checks pass and refuses to merge when none
+  starts with `Review: pass at <commit>` matching the head commit (full or at least 7 characters); set
+  `review_record: off` in `delivery.yml` to skip this check.
 - **Scripts:** `wait-and-merge` runs one working-branch check at a time per checkout: a second merge waits for the
   first one's pull and check (a lock file in the git directory holding the pull request, process and start time, let
   go even when the check fails, and only by the run that took it) and says `Waiting for the dev check of #N`, and when
