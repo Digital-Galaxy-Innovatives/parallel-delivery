@@ -73,7 +73,8 @@ Do the stage the request needs; a request like "build these stories" runs 2 to 6
 5. **Merge.** When every check passes and review is done: merge into the working branch (squash unless
    `merge_method` says otherwise) and delete the branch (`scripts/wait-and-merge`). The script then names the open pull requests that change the same files, and runs
    `check_command` on the working branch. If that fails, nothing else merges or deploys until a pull request (a
-   revert or a fix) makes it green again.
+   revert or a fix) makes it green again. Before a release into the release branch, `scripts/release-check` lists
+   changes in `owner_review_paths` that still wait for the product owner's approval.
 6. **Deploy and verify.** After each merge whose working-branch check passed, redeploy the test server with
    `deploy_command`, check `health_url`, and check the changed behaviour itself where it can be seen. Run a new
    migration before relying on it. Read `references/merge-and-deploy.md` the first time on a project, when a deploy

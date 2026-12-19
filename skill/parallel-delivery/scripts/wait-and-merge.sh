@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Wait for a pull request's checks, then merge it (squash by default) into the working branch, and optionally redeploy the test
-# server. Refuses the release branch, a failing or missing check, a conflict, and a commit pushed while waiting.
+# server. Refuses the release branch, a failing or missing check, a conflict, a missing review record, and a commit pushed while waiting.
 # Reads delivery.yml. Needs git and gh.
 set -euo pipefail
 
@@ -20,7 +20,7 @@ Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the
 4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
 (for example spawn UNKNOWN on a busy machine), with or without --deploy.
 
-Merge only after the pull request has been reviewed. Never use this for the release branch.
+Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment unless review_record is off). Never use this for the release branch.
 EOF
 }
 die() { echo "$*" >&2; exit 1; }
@@ -45,6 +45,8 @@ get() { tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/^#.*$//; s
 working=$(get working_branch); release=$(get release_branch)
 method=$(get merge_method); method=${method:-squash}
 case "$method" in squash|merge|rebase) ;; *) die "merge_method in delivery.yml is '$method': use squash, merge or rebase." ;; esac
+review_record=$(get review_record); review_record=${review_record:-required}
+case "$review_record" in required|off) ;; *) die "review_record in delivery.yml is '$review_record': use required or off." ;; esac
 timeout_min=$(get checks_timeout_minutes)
 case "$timeout_min" in ''|*[!0-9]*) timeout_min=60 ;; esac
 timeout_min=$((10#$timeout_min))   # 08 is eight, not an octal error
@@ -108,6 +110,35 @@ for try in 1 2 3 4 5 6; do
 done
 [ "$now_head" = "$head" ] || die "A new commit was pushed to #$pr while waiting: run this again for it."
 [ "$mergeable" != "CONFLICTING" ] || die "#$pr conflicts with $working: bring the branch up to date first, then run this again."
+
+if [ "$review_record" = "off" ]; then
+  echo "Review record was not checked (review_record: off in delivery.yml)."
+else
+  comments=$(gh pr view "$pr" --json comments --jq '.comments[].body | (. + "\n") | split("\n")[0]' | tr -d '\r' | sed 's/[[:space:]]*$//') ||
+    die "Could not read comments of #$pr."
+  head_lc=$(printf '%s' "$head" | tr 'A-F' 'a-f')
+  review_ok=0
+  while IFS= read -r first; do
+    case "$first" in
+      "Review: pass at "*)
+        IFS=$' \t' read -r c _ <<<"${first#Review: pass at }" || true
+        c=$(printf '%s' "$c" | tr 'A-F' 'a-f')
+        case "$c" in
+          ""|*[!0-9a-f]*) ;;
+          *)
+            if [ "${#c}" -ge 7 ]; then
+              case "$head_lc" in "$c"*) review_ok=1; break ;; esac
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  done <<<"$comments"
+  if [ "$review_ok" != 1 ]; then
+    short_head=${head:0:7}
+    die "Not merging #$pr: no \"Review: pass at $short_head\" comment for its head commit $short_head. Review it, post the result, then run this again."
+  fi
+fi
 
 # The files this pull request changes, to name the open pull requests that change the same ones after the merge.
 merged_files=$(gh pr view "$pr" --json files --jq '.files[].path') || die "Could not read #$pr."

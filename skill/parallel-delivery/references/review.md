@@ -4,7 +4,9 @@
 
 Someone who did not write the change: a fresh agent session or a person. Give the reviewer the diff, the story and the
 project rules; do not give it the builder's explanation or your own conclusion, so its reading is its own. Stories in
-the product owner's areas (`owner_reviews` in `delivery.yml`) also go to the product owner.
+the product owner's areas (`owner_reviews` in `delivery.yml`) also go to the product owner; pull requests in
+`owner_review_paths` are reviewed by the product owner before release (checked by `scripts/release-check`), not before
+the merge into the working branch.
 
 The coordinator chooses the reviewer's tool, model and effort to fit the change (`references/choosing-models.md`): a
 small check does not need the most capable model; security, permissions and migrations do.
@@ -27,3 +29,7 @@ taste and style unless the project's rules ask for them.
 
 Real defects are fixed on the same branch by the session that built it, then checked and reviewed again for those
 lines. A finding the builder disputes goes to the product owner. Note on the pull request what was found and fixed.
+
+After a review with no open findings, the coordinator posts a comment on the pull request whose first line is
+`Review: pass at <commit>`, where `<commit>` is the head commit that was reviewed (full or at least 7 characters).
+The reviewer's findings, or `none`, follow on the next lines.

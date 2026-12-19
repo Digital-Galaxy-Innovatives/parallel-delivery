@@ -282,8 +282,9 @@ function opt(kind, name) {
 
 // One scenario, answered the way each script asks: the bash script reads gh --jq lines, the PowerShell script JSON.
 function rulesFor(kind, s) {
-  const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc', checks: 'green', mergeable: 'MERGEABLE',
+  const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc1234567890abcdef1234567890abcdef12345', checks: 'green', mergeable: 'MERGEABLE',
     mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, mergedAnyway: false, ...s };
+  const comments = sc.comments ?? [`Review: pass at ${sc.head.slice(0, 7)}\n\nnone`];
   const pr = sc.pr;
   const sh = kind === 'sh';
   // checks: green | red | pending (still running when the wait ends)
@@ -303,6 +304,10 @@ function rulesFor(kind, s) {
       }) },
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable`),
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
+    { match: new RegExp(sh
+        ? `^pr view ${pr} --json comments --jq \\.comments\\[\\]\\.body \\| \\(\\. \\+ "\\\\n"\\) \\| split\\("\\\\n"\\)\\[0\\]$`
+        : `^pr view ${pr} --json comments$`),
+      out: sh ? comments.map((b) => b.split(/\r?\n/)[0]).join('\n') : JSON.stringify({ comments: comments.map((body) => ({ body })) }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },
     // mergedAnyway: gh fails after the merge (deleting a branch a worktree holds), and GitHub shows it merged.
