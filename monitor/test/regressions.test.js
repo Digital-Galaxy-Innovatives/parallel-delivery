@@ -13,7 +13,7 @@ const { SessionState } = require('../src/session');
 const { fakeHomes, jl, iso, codexRecords, tmpdir } = require('./helpers');
 
 function cfgFor(homes, extra = []) {
-  return loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, ...extra], env: {} });
+  return loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, ...extra], env: homes.env });
 }
 
 /** A process table whose contents the test controls. */

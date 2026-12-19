@@ -88,7 +88,7 @@ function writeSubagent(dir, rec, description, end) {
 
 // ---- Codex rollouts ------------------------------------------------------------------------------
 
-function codexRollout({ id, cwd, branch, task, finalMessage, plan, start, end }) {
+function codexRollout({ id, cwd, branch, task, finalMessage, plan, start, end, rateLimits }) {
   const ts = (f) => iso(start + Math.round((end - start) * f));
   let ordinal = 0;
   const rec = (f, type, payload) => ({ timestamp: ts(f), ordinal: ordinal++, type, payload });
@@ -99,7 +99,7 @@ function codexRollout({ id, cwd, branch, task, finalMessage, plan, start, end })
     rec(0.06, 'event_msg', { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: task }] } }),
     rec(0.2, 'response_item', { type: 'function_call', name: 'update_plan', call_id: 'p1', arguments: JSON.stringify({ plan }) }),
     rec(0.5, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'c1', command: ['bash', '-lc', 'npm test'], cwd, status: 'completed', exit_code: 0, aggregated_output: '# tests 31\n# pass 31\n# fail 0\n', duration: { secs: 6, nanos: 0 } } }),
-    rec(0.9, 'event_msg', { type: 'token_count', info: { total_token_usage: { input_tokens: 41000, cached_input_tokens: 30000, output_tokens: 2100 }, last_token_usage: { input_tokens: 9000 }, model_context_window: 200000 }, rate_limits: { primary: { used_percent: 8 } } }),
+    rec(0.9, 'event_msg', { type: 'token_count', info: { total_token_usage: { input_tokens: 41000, cached_input_tokens: 30000, output_tokens: 2100 }, last_token_usage: { input_tokens: 9000 }, model_context_window: 200000 }, rate_limits: rateLimits }),
     rec(1, 'event_msg', { type: 'task_complete', last_agent_message: finalMessage }),
   ];
   return out;
@@ -137,7 +137,7 @@ function buildDemo(root, now = Date.now()) {
   const shop = makeRepo(root, 'acme-shop', 'main');
   const atlas = makeRepo(root, 'atlas-api', 'main');
   const liveFiles = [];
-  const slugOf = (cwd) => path.join(projects, cwd.replace(/[^A-Za-z0-9]+/g, '-'));
+  const slugOf = (cwd) => path.join(projects, path.relative(root, cwd).replace(/[^A-Za-z0-9]+/g, '-'));
 
   function writeClaude(spec, { live = false } = {}) {
     const id = spec.id || uuid();
@@ -336,10 +336,23 @@ function buildDemo(root, now = Date.now()) {
     id: cid, cwd: pagCwd, branch: 'feat/orders-pagination', start: codexStart, end: codexStart + 14 * MIN,
     task: 'Paginate GET /orders and open a pull request.',
     plan: [{ step: 'Add the cursor parameter', status: 'completed' }, { step: 'Update the OpenAPI spec', status: 'completed' }, { step: 'Open the pull request', status: 'completed' }],
+    rateLimits: {
+      primary: { window_minutes: 300, used_percent: 81, resets_at: Math.floor((now + 60 * MIN) / SEC) },
+      secondary: { window_minutes: 10080, used_percent: 17, resets_at: Math.floor((now + 3 * 24 * 60 * MIN) / SEC) },
+    },
     finalMessage: 'Pagination is in and tests pass. Opened [atlas-api#42](https://github.com/example/atlas-api/pull/42) for review. Release notes: [draft](javascript:alert(document.domain)).',
   })));
   const ct = new Date(codexStart + 14 * MIN);
   fs.utimesSync(cfile, ct, ct);
+
+  // Format a synthetic reset with the same local offset the transcript reader uses.
+  const reset = new Date(now + 135 * MIN - new Date(now).getTimezoneOffset() * MIN);
+  const hours = reset.getUTCHours();
+  const clock = `${hours % 12 || 12}:${String(reset.getUTCMinutes()).padStart(2, '0')} ${hours >= 12 ? 'pm' : 'am'}`;
+  writeClaude({
+    cwd: atlas, branch: 'fix/cache-headers', title: 'Check cache headers', end: now - 15 * SEC, span: MIN,
+    events: [U('Check the cache headers on the product endpoint.'), S(`You've hit your 5-hour limit · resets ${clock} · out of usage credits`)],
+  });
 
   return { claudeHome, codexHome, liveFiles };
 }
@@ -355,6 +368,19 @@ function heartbeat(file) {
 
 // ---- command line --------------------------------------------------------------------------------
 
+function createDemoStore(root, { claudeHome, codexHome }, port, options) {
+  const { loadConfig } = require('../src/config');
+  const { Store } = require('../src/store');
+  const cfg = loadConfig({
+    argv: ['--claude-home', claudeHome, '--codex-home', codexHome, '--port', String(port), '--history-hours', '24', '--stall-minutes', '3'],
+    env: {}, readConfigFile: false,
+  });
+  cfg.claudeUsageFile = null;
+  cfg.limitsOtherTools = ['Example IDE'];
+  const detailPath = (file) => file ? path.relative(root, file) || '.' : file;
+  return new Store(cfg, { ...options, detailPath });
+}
+
 async function main(argv) {
   const opt = {};
   for (let i = 0; i < argv.length; i++) {
@@ -365,17 +391,15 @@ async function main(argv) {
   if (opt.help) return console.log('Usage: node demo/run-demo.js [--port 4398] [--out <dir>]');
   const port = Number.isInteger(opt.port) && opt.port >= 0 ? opt.port : 4398;
 
-  const { loadConfig } = require('../src/config');
-  const { Store } = require('../src/store');
   const { createServer } = require('../src/server');
 
   const madeTemp = !opt.out;
   const root = opt.out ? path.resolve(opt.out) : fs.mkdtempSync(path.join(os.tmpdir(), 'amd-demo-'));
   fs.mkdirSync(root, { recursive: true });
-  const { claudeHome, codexHome, liveFiles } = buildDemo(root);
-
-  const cfg = loadConfig({ argv: ['--claude-home', claudeHome, '--codex-home', codexHome, '--port', String(port), '--history-hours', '24', '--stall-minutes', '3'], env: {} });
-  const store = new Store(cfg);
+  const demo = buildDemo(root);
+  const { liveFiles } = demo;
+  const store = createDemoStore(root, demo, port);
+  const { cfg } = store;
   const server = createServer(store, cfg);
   server.on('error', (e) => {
     console.error(e.code === 'EADDRINUSE' ? `Port ${port} is in use. Try --port <n>.` : e.message);
@@ -408,7 +432,7 @@ async function main(argv) {
   process.on('SIGTERM', bye);
 }
 
-module.exports = { buildDemo };
+module.exports = { buildDemo, createDemoStore };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch((e) => {

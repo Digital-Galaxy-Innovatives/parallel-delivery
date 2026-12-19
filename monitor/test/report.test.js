@@ -185,7 +185,7 @@ test('store.gitOf gives a session\'s own git info; meta carries the reporter sta
   const { fakeHomes } = require('./helpers');
   const { loadConfig } = require('../src/config');
   const homes = fakeHomes();
-  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome], env: {} });
+  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome], env: homes.env });
   const { ProcessTable } = require('../src/procs');
   const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'claude' }] });
   const store = new Store(cfg, { procs });

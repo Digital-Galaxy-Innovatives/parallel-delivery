@@ -59,6 +59,33 @@ test('tailer: missing file is reported, not thrown', () => {
   assert.equal(new Tailer(path.join(tmpdir(), 'nope.jsonl')).poll().missing, true);
 });
 
+test('tailer: findLast skips a valid JSON record until its newline arrives', (t) => {
+  const dir = tmpdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'history.jsonl');
+  fs.writeFileSync(file, '{"n":1}\n{"n":2}');
+  const tailer = new Tailer(file, { headBytes: 4 });
+
+  assert.deepEqual(tailer.findLast(fs.statSync(file).size, JSON.parse), { n: 1 });
+  fs.appendFileSync(file, '\n');
+  assert.deepEqual(tailer.findLast(fs.statSync(file).size, JSON.parse), { n: 2 });
+});
+
+test('tailer: findLast scans at most 4 MiB for a match', (t) => {
+  const dir = tmpdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'history.jsonl');
+  const limit = 4 * 1024 * 1024;
+  const filler = '{"ignore":true}\n';
+  fs.writeFileSync(file, '{"match":true}\n' + filler.repeat(Math.ceil(limit / filler.length)));
+  const tailer = new Tailer(file, { headBytes: 300_000 });
+  const read = t.mock.method(tailer, '_read');
+
+  assert.equal(tailer.findLast(fs.statSync(file).size, (line) => JSON.parse(line).match), null);
+  const bytesRead = read.mock.calls.reduce((total, { arguments: [start, end] }) => total + end - start, 0);
+  assert.ok(bytesRead <= limit, `read ${bytesRead} bytes`);
+});
+
 test('redact: removes secrets but keeps branch names and ordinary text', () => {
   const s = [
     'key sk-ant-api03abcdefghijklmnopqrstuvwx',

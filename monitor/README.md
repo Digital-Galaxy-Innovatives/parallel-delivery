@@ -78,6 +78,33 @@ keep a desk or card "running", and a quiet command is information only.
 
 Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
 
+### Limits
+
+The **Limits** row shows 5-hour and weekly usage, local reset times, and the age of each reading. Usage is marked
+**near limit** from 75% and **over limit** at `--usage-limit` (90% by default). An active hit is shown even if there
+is no usage reading. When the reset is known, the session bubble and the **Blockers** line show it too.
+
+Codex uses the last reading in the first transcript that has one among the 20 tracked transcripts most recently
+modified. A reading taken before its window began stays unknown. A valid reading shows 0% after its window
+resets. A reading with no valid reset becomes unknown after a full window. The demo includes a Codex window
+near its limit, a Claude 5-hour hit, and an example tool marked **not tracked**. Usage readings and reset times
+stay in the local monitor.
+
+#### Set up Claude usage
+
+The monitor reads `~/.agent-usage/claude.json` when available. To enable the snapshot, create the `.agent-usage`
+directory under your home directory and set claude-hud's `display.externalUsageWritePath` to the absolute path
+of `claude.json` in that directory. The same file works with [the skill's usage check](../skill/parallel-delivery/references/preflight.md#local-agent-usage).
+Set `PARALLEL_DELIVERY_CLAUDE_USAGE_FILE` to read a different snapshot. The monitor checks the file on each discovery scan.
+
+Without a readable snapshot, the row can still show a recent Claude 5-hour or session limit hit from a tracked
+transcript. Model-specific weekly messages are excluded. When a Claude reset time is missing, the hit expires
+five hours after the message.
+
+List other tools by display name in `limitsOtherTools` in the JSON config, for example
+`["OpenCode", "Cursor"]`. They appear as **not tracked**. The row stays hidden when neither agent has a
+reading or active hit and the list is empty.
+
 The raw `status` values in the API (`/api/sessions`) are: **running**, **waiting** (needs you: a question is open, or
 an edit/read has been pending long enough to look like an approval prompt), **stalled** (a turn is open but the
 transcript has been silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupted** (process died
@@ -184,6 +211,7 @@ Flags, environment variables, or `agent-monitor.config.json` (in that order of p
 | `--codex-home` | `AMD_CODEX_HOME` | `~/.codex` |
 | `--history-hours` | `AMD_HISTORY_HOURS` | `24` (older sessions are not tracked) |
 | `--stall-minutes` | `AMD_STALL_MINUTES` | `10` |
+| `--usage-limit` | `AMD_USAGE_LIMIT` | `90` (whole percentages from 50 through 100) |
 | `--no-claude`, `--no-codex` | `AMD_DISABLE_CLAUDE/CODEX` | both on |
 | `--no-subagents` | `AMD_NO_SUBAGENTS` | subagents on |
 
@@ -200,13 +228,14 @@ src/store.js          tracked sessions; discover / tail / process-scan clocks; e
 src/server.js         HTTP, SSE, static files, security headers
 src/adapters/         claude.js, codex.js — log records → common session state
 src/session.js        session state, tool lifecycle, blockers/tests/milestones, status derivation
+src/limits.js         local usage windows and rate-limit hit parsing
 src/{tail,git,procs,plan,testparse,util,config}.js
 public/               index.html, app.js, ui.js, panel.js, style.css, shared/ (view logic, robot, tokens); no build step
 demo/                 made-up sessions for `npm run demo`
 test/                 node:test suites over synthetic fixtures
 ```
 
-API: `GET /api/sessions`, `GET /api/sessions/<key>`, `GET /api/events` (SSE: `snapshot`, `session`, `remove`, `meta`), `GET /api/health`.
+API: `GET /api/sessions`, `GET /api/sessions/<key>`, `GET /api/events` (SSE: `snapshot`, `session`, `remove`, `meta`, `limits`), `GET /api/health`.
 
 ## Known limits
 

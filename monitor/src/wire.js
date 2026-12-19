@@ -13,6 +13,8 @@ const WIRE_KEYS = [
 ];
 const CAPS = { planItems: 30, milestones: 6, blockers: 6, text: 240 };
 const FINISHED = /^(completed|ended|failed|interrupted)$/;
+const TOKEN_COUNTS = ['input', 'output', 'cacheRead', 'contextUsed', 'contextWindow'];
+const CLAUDE_QUOTA_MESSAGE = /^you(?:['’]ve| have) hit your .*\blimit\b/i;
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const bool = (v) => !!v;
@@ -24,7 +26,7 @@ function toWire(sum, { scrub, hashKey, project }) {
   const lt = sum.lastTest;
   const bg = sum.background || {};
   const tokens = {};
-  for (const [k, v] of Object.entries(sum.tokens || {})) if (num(v) != null) tokens[k] = v;
+  for (const k of TOKEN_COUNTS) if (num(sum.tokens?.[k]) != null) tokens[k] = sum.tokens[k];
   return {
     key: hashKey(sum.key),
     agent: t(sum.agent),
@@ -44,7 +46,11 @@ function toWire(sum, { scrub, hashKey, project }) {
     parentKey: sum.parentKey ? hashKey(sum.parentKey) : null,
     startedAt: num(sum.startedAt),
     lastActivityAt: num(sum.lastActivityAt),
-    activity: { kind: t(act.kind), text: t(act.text), inFlight: num(act.inFlight) || 0 },
+    activity: {
+      kind: t(act.kind),
+      text: sum.agent === 'claude' && act.kind === 'message' && CLAUDE_QUOTA_MESSAGE.test(act.text) ? null : t(act.text),
+      inFlight: num(act.inFlight) || 0,
+    },
     plan: {
       total: num(plan.total) || 0,
       done: num(plan.done) || 0,
