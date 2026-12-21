@@ -195,6 +195,11 @@ test('git: reads branch from HEAD, worktree .git file, detached HEAD — without
   assert.equal(c.detached, true);
   assert.equal(c.branch, '0123456');
   assert.equal(readGitInfo(path.join(root, 'gone')).exists, false);
+  // A removed Claude Code worktree still belongs to the repository it was made in.
+  const removed = readGitInfo(path.join(root, 'main', '.claude', 'worktrees', 'ab-12-example-story'));
+  assert.equal(removed.exists, false);
+  assert.equal(removed.repoName, 'main');
+  assert.equal(removed.worktreeName, 'ab-12-example-story');
   assert.equal(readGitInfo(null).branch, null);
 });
 

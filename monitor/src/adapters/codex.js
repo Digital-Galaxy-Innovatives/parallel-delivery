@@ -138,10 +138,20 @@ function applyEvent(s, p, ts) {
   }
 }
 
+/**
+ * The Codex app puts files the person attached in front of their request, as "# Files mentioned by the
+ * user:" sections ending in "## My request:". The label should be the request, not the attachment list.
+ */
+function requestOnly(text) {
+  if (!/^#\s*Files mentioned by the user:/i.test(text)) return text;
+  const m = /##\s*My request[^\n]*:\s*\n([\s\S]*)$/i.exec(text);
+  return m ? m[1].trim() : text;
+}
+
 function applyItem(s, item, ts) {
   switch (item.type) {
     case 'UserMessage': {
-      const text = itemText(item).trim();
+      const text = requestOnly(itemText(item).trim());
       if (!text) break;
       s.lastPrompt = clip(text, 400);
       if (!s.task) {
@@ -380,6 +390,8 @@ function bindProcesses(sessions, procs, now) {
 
 module.exports = {
   name: 'codex',
+  // exported for tests
+  _requestOnly: requestOnly,
   discover,
   create,
   bindProcesses,

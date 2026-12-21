@@ -33,11 +33,24 @@ function findDotGit(start) {
   return null;
 }
 
+/**
+ * A Claude Code worktree lives at <repo>/.claude/worktrees/<name>. Once it is removed (a finished task)
+ * its folder can no longer be read, but its path still says which repository it belonged to.
+ */
+function repoOfRemovedWorktree(p) {
+  const m = /^(.*)[\\/]\.claude[\\/]worktrees[\\/][^\\/]+[\\/]?$/.exec(p);
+  return m && m[1] ? m[1] : null;
+}
+
 function readGitInfo(cwdIn) {
   const cwd = toPath(cwdIn);
   const empty = { exists: false, branch: null, detached: false, root: null, repoRoot: null, repoName: null, isWorktree: false, worktreeName: null, remote: null };
   if (!cwd) return empty;
-  if (!fs.existsSync(cwd)) return { ...empty, repoName: path.basename(cwd) || null };
+  if (!fs.existsSync(cwd)) {
+    const repo = repoOfRemovedWorktree(cwd);
+    if (!repo) return { ...empty, repoName: path.basename(cwd) || null };
+    return { ...empty, repoRoot: repo, repoName: path.basename(repo), isWorktree: true, worktreeName: path.basename(cwd) };
+  }
   const found = findDotGit(cwd);
   if (!found) return { ...empty, exists: true, repoName: path.basename(cwd) };
 

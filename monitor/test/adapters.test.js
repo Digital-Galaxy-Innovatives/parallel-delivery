@@ -223,3 +223,9 @@ test('summaries redact secrets that appear in commands, prompts and output', () 
   assert.ok(!json.includes('ghp_abcdefghij'));
   assert.ok(!json.includes('abcdefghijklmnopqrstuvwxyz123456'));
 });
+
+test('a Codex app attachment list is not the label: the request after "## My request:" is', () => {
+  const app = '# Files mentioned by the user:\n\n## example-screenshot.png: C:/x/a.png\n\n## My request:\nhttp\\://127.0.0.1:5173/orders - show the table';
+  assert.equal(codex._requestOnly(app), 'http\\://127.0.0.1:5173/orders - show the table');
+  assert.equal(codex._requestOnly('plain prompt'), 'plain prompt');
+});
