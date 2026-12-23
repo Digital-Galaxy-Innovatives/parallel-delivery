@@ -1,0 +1,401 @@
+'use strict';
+// The fleet pass's rules on plain data: no process is started here.
+const { test, describe } = require('node:test');
+const assert = require('node:assert/strict');
+const h = require('./fleet-pass-helpers');
+
+const { NOW, MIN, HOUR, DAY, SHA, HEAD, snapshot, pass, card, tool, ready, issue, fleetIssue, pr, review, brief, done, start, fix } = h;
+const types = (r) => r.actions.map((a) => a.type);
+const jobs = (r) => r.of('job');
+
+describe('settings', () => {
+  test('defaults', () => {
+    const cfg = h.load('settings').parse('working_branch: dev\n');
+    assert.equal(cfg.fleet, 'off');
+    assert.equal(cfg.maxAttempts, 2);
+    assert.equal(cfg.maxRounds, 2);
+    assert.equal(cfg.cardDays, 14);
+    assert.equal(cfg.jobTimeout, 120);
+    assert.deepEqual(cfg.overlapIgnore, ['CHANGELOG.md']);
+    assert.deepEqual(cfg.agents, []);
+  });
+
+  test('read as the shell scripts read them: comments removed, Windows line endings, nested keys not read', () => {
+    const cfg = h.load('settings').parse(['fleet: on   # yes', 'deploy_command:   # none', 'overlap_ignore: a.md b.md',
+      'agents: claude, codex:model-b', 'labels:', '  working_branch: other', 'working_branch: dev', ''].join('\r\n'));
+    assert.equal(cfg.fleet, 'on');
+    assert.equal(cfg.deploy_command, '');
+    assert.equal(cfg.working_branch, 'dev');
+    assert.deepEqual(cfg.overlapIgnore, ['a.md', 'b.md']);
+    assert.deepEqual(cfg.agents, [{ tool: 'claude', model: null }, { tool: 'codex', model: 'model-b' }]);
+  });
+});
+
+describe('one test per row of the table', () => {
+  test('a ready story the agent passes is claimed, briefed and built', () => {
+    const r = pass(snapshot({ issues: [ready(12, { title: 'Add a list of items' })] }), { start: [start(12)] });
+    const [job] = jobs(r);
+    assert.equal(job.claim, true);
+    assert.equal(job.text, 'Build 12.');
+    assert.deepEqual(job.brief, { issue: 12, attempt: 1, kind: 'build', branch: 'feature/fleet-12-add-a-list-of-items-a1',
+      from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['self-hosted', 'one'], counts: true });
+  });
+
+  test('a pull request with no review of its head commit gets a review', () => {
+    const r = pass(snapshot({ prs: [pr(34, { reviews: [review('pass', { commit: 'c'.repeat(7) })] })] }),
+      { reviews: [{ pr: 34, tool: 'codex', model: 'model-b', effort: 'low' }] });
+    assert.deepEqual(r.of('review').map((a) => [a.pr, a.tool, a.model, a.effort, a.head, a.round]),
+      [[34, 'codex', 'model-b', 'low', HEAD, 2]]);
+  });
+
+  test('a review with findings on a fleet story starts a fix on the same branch, then a re-review', () => {
+    const base = { issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)] };
+    const p = pr(34, { story: 12, branch: 'feature/x-12-thing-a1', reviews: [review('findings')] });
+    const r = pass(snapshot({ ...base, prs: [p] }), { fixes: [fix(12)] });
+    const [job] = jobs(r);
+    assert.equal(job.claim, false);
+    assert.equal(job.brief.kind, 'fix');
+    assert.equal(job.brief.branch, 'feature/x-12-thing-a1');
+    assert.equal(job.brief.attempt, 1);
+    assert.equal(job.brief.counts, false);
+    assert.equal(r.of('review').length, 0);
+    // The fix pushed: the new head is reviewed again, in the next round.
+    const after = pass(snapshot({ ...base, briefs: [...base.briefs, brief(102, 12, { kind: 'fix', counts: false })],
+      results: [done(101), done(102)], prs: [{ ...p, head: 'd'.repeat(40) }] }));
+    assert.deepEqual(after.of('review').map((a) => [a.pr, a.round]), [[34, 2]]);
+  });
+
+  test('a review with findings on a person\'s story does nothing; the next push is reviewed again', () => {
+    const p = pr(34, { story: 7, reviews: [review('findings')] });
+    const s = { issues: [issue(7, { assignees: ['someone'] })], prs: [p] };
+    assert.deepEqual(types(pass(snapshot(s), { fixes: [fix(7)] })), []);
+    assert.deepEqual(pass(snapshot({ ...s, prs: [{ ...p, head: 'd'.repeat(40) }] })).of('review').map((a) => a.pr), [34]);
+  });
+
+  test('a failing check on a fleet story starts a fix with the check\'s name and link, and counts as an attempt', () => {
+    const r = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', checks: h.red, reviews: [review('pass')] })] }), { fixes: [fix(12)] });
+    const [job] = jobs(r);
+    assert.equal(job.brief.kind, 'fix');
+    assert.equal(job.brief.counts, true);
+    assert.match(job.text, /Fix 12\.[\s\S]*`lint`[\s\S]*https:\/\/example\.invalid\/run\/2/);
+    assert.equal(r.of('merge').length, 0);
+  });
+
+  test('two open story branches that change the same file get the overlap watch', () => {
+    const r = pass(snapshot({ issues: [fleetIssue(12, { claimedAt: NOW - 2 * DAY }), issue(14, { assignees: ['someone'], claimedAt: NOW - DAY })],
+      changes: [{ story: 12, branch: 'feature/x-12-a', files: ['src/a.js', 'src/b.js'] }, { story: 14, branch: 'feature/y-14-b', files: ['src/a.js'] }] }));
+    assert.deepEqual(r.of('comment').map((a) => a.issue).sort(), [12, 14]);
+    for (const c of r.of('comment')) assert.match(c.body, /`src\/a\.js`/);
+    assert.match(r.of('comment').find((a) => a.issue === 12).body, /#14/);
+    assert.deepEqual(r.of('label').map((a) => [a.issue, a.name, a.on]), [[14, 'overlap', true]]);
+  });
+
+  test('a fleet branch that conflicts gets an update fix', () => {
+    const r = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', mergeable: 'CONFLICTING', reviews: [review('pass')] })] }));
+    const [job] = jobs(r);
+    assert.equal(job.brief.kind, 'update');
+    assert.equal(job.brief.counts, false);
+    assert.equal(job.brief.branch, 'feature/x-12-thing-a1');
+    assert.match(job.text, /conflicts with `dev`/);
+    assert.equal(r.of('merge').length, 0);
+  });
+
+  test('a person\'s branch that conflicts gets one comment per head commit', () => {
+    const p = pr(34, { story: 7, mergeable: 'CONFLICTING', reviews: [review('pass')] });
+    const first = pass(snapshot({ prs: [p] }));
+    const [c] = first.of('comment');
+    assert.equal(c.issue, 34);
+    assert.match(c.body, /conflicts/);
+    assert.equal(pass(snapshot({ prs: [{ ...p, own: [c.body] }] })).of('comment').length, 0);
+    const pushed = pass(snapshot({ prs: [{ ...p, head: 'd'.repeat(40), own: [c.body], reviews: [] }] }));
+    assert.equal(pushed.of('comment').length, 1);
+  });
+
+  test('a job that failed, timed out or was lost gets the next attempt, on another server, at most twice', () => {
+    const cases = {
+      failed: { results: [done(101, 'failed')] },
+      ended: { runs: [{ workflow: 'fleet-build', issue: 12, brief: 101, status: 'completed', conclusion: 'failure', id: 9 }] },
+      lost: {},
+      timedOut: { runs: [{ workflow: 'fleet-build', issue: 12, brief: 101, status: 'in_progress', conclusion: null, id: 9 }] },
+    };
+    for (const [name, how] of Object.entries(cases)) {
+      const s = snapshot({ cards: [card('one'), card('two')], issues: [fleetIssue(12)], briefs: [brief(101, 12)],
+        remoteBranches: ['dev', 'feature/x-12-thing-a1'], ...how });
+      const r = pass(s, { retries: [{ issue: 12, again: true, note: 'Start with the failing test.' }] });
+      const [job] = jobs(r);
+      assert.ok(job, name);
+      assert.deepEqual([job.brief.attempt, job.brief.kind, job.brief.branch, job.brief.from, job.brief.counts],
+        [2, 'build', 'feature/x-12-thing-a2', 'feature/x-12-thing-a1', true], name);
+      assert.deepEqual(job.brief.runner, ['self-hosted', 'two'], name);
+      assert.match(job.text, /Build story 12\.[\s\S]*Start with the failing test\./, name);
+      assert.equal(r.of('cancel-run').length, name === 'timedOut' ? 1 : 0, name);
+    }
+    const spent = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12), brief(102, 12, { attempt: 2 })],
+      results: [done(101, 'failed'), done(102, 'failed')] }), { retries: [{ issue: 12, again: true, note: 'x' }] });
+    assert.equal(jobs(spent).length, 0);
+    assert.deepEqual(spent.of('attention').map((a) => a.issue), [12]);
+  });
+
+  test('a job that ended over runs again on another account or tool; when all are over nothing starts', () => {
+    const base = { issues: [fleetIssue(12), ready(13)], briefs: [brief(101, 12)] };
+    const reset = NOW + 2 * HOUR;
+    const r = pass(snapshot({ ...base, results: [done(101, 'over', { account: 'A', resetAt: reset })] }));
+    const [job] = jobs(r);
+    assert.equal(job.brief.tool, 'codex');
+    assert.equal(job.brief.attempt, 2);
+    const all = pass(snapshot({ ...base, cards: [card('one', { tools: [tool('claude', 'model-a')] })],
+      results: [done(101, 'over', { account: 'A', resetAt: reset })] }), { start: [start(13, { tool: 'claude', model: 'model-a' })] });
+    assert.equal(jobs(all).length, 0);
+    assert.equal(all.earliestReset, reset);
+  });
+
+  test('a reviewed, green pull request that does not conflict is merged, one per pass, the oldest first', () => {
+    const passed = { reviews: [review('pass')] };
+    const r = pass(snapshot({ prs: [pr(35, { ...passed, createdAt: NOW - HOUR }), pr(34, { ...passed, createdAt: NOW - DAY }),
+      pr(33, { createdAt: NOW - 3 * DAY, checks: [{ name: 'test', state: 'pending' }], ...passed }),
+      pr(32, { createdAt: NOW - 3 * DAY, mergeable: 'UNKNOWN', ...passed }),
+      pr(31, { createdAt: NOW - 3 * DAY, checks: [], ...passed }),
+      pr(30, { createdAt: NOW - 3 * DAY, draft: true, ...passed }),
+      pr(29, { createdAt: NOW - 3 * DAY, fork: true, ...passed })] }));
+    assert.deepEqual(r.of('merge').map((a) => a.pr), [34]);
+  });
+
+  test('while the working branch\'s check is running or missing there is no merge and no deploy', () => {
+    for (const check of ['running', 'missing']) {
+      const r = pass(snapshot({ working: { sha: SHA, check, failed: [] }, status: { state: { deployedSha: null, deployTriedSha: null } },
+        prs: [pr(34, { reviews: [review('pass')] })] }));
+      assert.deepEqual(types(r), [], check);
+    }
+  });
+
+  test('a red working branch is labelled on the status issue, and unlabelled when its head is green again', () => {
+    const passed = { prs: [pr(34, { reviews: [review('pass')] })], status: { state: { deployedSha: null, deployTriedSha: null } } };
+    assert.deepEqual(types(pass(snapshot({ ...passed, working: { sha: SHA, check: 'red', failed: ['test'] } }))), ['red']);
+    const labelled = { ...passed, status: { ...passed.status, labels: ['working-branch-red'] } };
+    for (const check of ['red', 'running', 'missing']) {
+      assert.deepEqual(types(pass(snapshot({ ...labelled, working: { sha: SHA, check, failed: [] } }))), [], check);
+    }
+    assert.deepEqual(types(pass(snapshot(labelled))), ['unred', 'deploy', 'merge']);
+  });
+
+  test('a green head commit is deployed, once per commit', () => {
+    const s = (state) => snapshot({ status: { state } });
+    assert.deepEqual(pass(s({ deployedSha: null, deployTriedSha: null })).of('deploy').map((a) => a.sha), [SHA]);
+    assert.equal(pass(s({ deployedSha: null, deployTriedSha: SHA })).of('deploy').length, 0);
+    assert.equal(pass(s({ deployedSha: SHA, deployTriedSha: 'e'.repeat(40) })).of('deploy').length, 0);
+    assert.equal(pass(snapshot({ cfg: { ...h.settings(), deploy_command: '' },
+      status: { state: { deployedSha: null, deployTriedSha: null } } })).of('deploy').length, 0);
+  });
+
+  test('a needs-decision or human-only story is left alone and listed', () => {
+    const issues = [ready(5, { labels: ['agent-ready', 'needs-decision'] }), fleetIssue(6, { labels: ['fleet', 'human-only'] })];
+    const r = pass(snapshot({ issues, briefs: [brief(101, 6)], results: [done(101, 'failed')],
+      prs: [pr(34, { story: 6, branch: 'feature/x-6-thing-a1' })] }));
+    assert.deepEqual(types(r), []);
+    assert.deepEqual(r.stories.needsDecision, [5]);
+    assert.deepEqual(r.stories.humanOnly, [6]);
+  });
+});
+
+describe('whatever the agent answers', () => {
+  const anything = { start: [start(12), start(12), start(13)], fixes: [fix(12)], retries: [{ issue: 12, again: true, note: 'go' }] };
+
+  test('assigned_story_never_started', () => {
+    const r = pass(snapshot({ issues: [ready(12, { assignees: ['someone'] }), ready(13, { assignees: ['fleet-bot'] })] }), anything);
+    assert.equal(jobs(r).length, 0);
+    assert.ok(r.refused.length >= 2);
+  });
+
+  test('story_never_started_twice', () => {
+    // The brief is written and no run has appeared yet; the assignment was lost.
+    const waiting = pass(snapshot({ issues: [ready(12)], briefs: [brief(101, 12, { at: NOW - 2 * MIN })] }), anything);
+    assert.equal(jobs(waiting).length, 0);
+    const twice = pass(snapshot({ issues: [ready(12)] }), anything);
+    assert.equal(jobs(twice).length, 1);
+    const open = pass(snapshot({ issues: [ready(12)], prs: [pr(34, { story: 12 })] }), anything);
+    assert.equal(jobs(open).length, 0);
+    const merged = pass(snapshot({ issues: [ready(12)], merged: [{ number: 34, branch: 'b', story: 12, mergedAt: NOW - HOUR }] }), anything);
+    assert.equal(jobs(merged).length, 0);
+  });
+
+  test('review_never_on_builders_tool_when_second_available', () => {
+    const s = snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1' })] });
+    for (const answer of [null, 'not json', { reviews: [{ pr: 34, tool: 'claude', model: 'model-a', effort: 'high' }] }]) {
+      assert.deepEqual(pass(s, answer).of('review').map((a) => a.tool), ['codex']);
+    }
+    // The second tool has no room: the review waits rather than go to the builder.
+    const busy = snapshot({ ...s, status: {}, cards: [card('one', { tools: [tool('claude', 'model-a')] }), card('two', { tools: [tool('codex', 'model-b')], jobs: 0 })] });
+    assert.equal(pass(busy).of('review').length, 0);
+    const only = snapshot({ ...s, status: {}, cards: [card('one', { tools: [tool('claude', 'model-a')] })] });
+    assert.deepEqual(pass(only).of('review').map((a) => a.tool), ['claude']);
+  });
+
+  test('attempts_stop_at_limit', () => {
+    const s = snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12), brief(102, 12, { kind: 'fix' })], results: [done(101), done(102)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', checks: h.red, reviews: [review('pass')] })] });
+    for (const answer of [null, anything]) {
+      const r = pass(s, answer);
+      assert.equal(jobs(r).length, 0);
+      assert.deepEqual(r.of('attention').map((a) => a.issue), [12]);
+    }
+    // An over attempt and an update do not count.
+    const free = pass(snapshot({ ...s, status: {}, results: [done(101, 'over', { resetAt: NOW - HOUR }), done(102)] }));
+    assert.equal(jobs(free).length, 1);
+  });
+
+  test('rounds_stop_at_limit', () => {
+    const s = snapshot({ issues: [fleetIssue(12)],
+      briefs: [brief(101, 12), brief(102, 12, { kind: 'fix', counts: false }), brief(103, 12, { kind: 'fix', counts: false })],
+      results: [done(101), done(102), done(103)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', reviews: [review('findings')] })] });
+    const r = pass(s, { fixes: [fix(12)] });
+    assert.equal(jobs(r).length, 0);
+    assert.deepEqual(r.of('attention').map((a) => a.issue), [12]);
+  });
+
+  test('nothing_merges_while_red', () => {
+    const passed = [pr(34, { reviews: [review('pass')] })];
+    for (const answer of [null, anything]) {
+      assert.equal(pass(snapshot({ prs: passed, working: { sha: SHA, check: 'red', failed: [] } }), answer).of('merge').length, 0);
+      assert.equal(pass(snapshot({ prs: passed, status: { labels: ['working-branch-red'] }, working: { sha: SHA, check: 'running', failed: [] } }), answer)
+        .of('merge').length, 0);
+    }
+  });
+
+  test('over_goes_to_other_account', () => {
+    const cards = [card('one', { tools: [tool('claude', 'model-a', 'A')] }), card('two', { tools: [tool('claude', 'model-a', 'B')] })];
+    const r = pass(snapshot({ cards, issues: [fleetIssue(12)], briefs: [brief(101, 12)],
+      results: [done(101, 'over', { account: 'A', resetAt: NOW + HOUR })] }), anything);
+    const [job] = jobs(r);
+    assert.deepEqual(job.brief.runner, ['self-hosted', 'two']);
+  });
+
+  test('stale_attempt_pr_closed', () => {
+    const s = snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12), brief(102, 12, { attempt: 2 })], results: [done(101, 'failed'), done(102)],
+      remoteBranches: ['dev', 'feature/x-12-thing-a1', 'feature/x-12-thing-a2'],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', reviews: [review('pass')] })] });
+    const r = pass(s, anything);
+    assert.deepEqual(r.of('close-pr').map((a) => [a.pr, a.issue]), [[34, 12]]);
+    assert.match(r.of('close-pr')[0].body, /attempt 2/);
+    assert.deepEqual(r.of('delete-branch').map((a) => a.branch), ['feature/x-12-thing-a1']);
+    assert.equal(r.of('merge').length + r.of('review').length, 0);
+    // The newer attempt has pushed nothing yet: its job is cut from the old branch, which therefore stays.
+    const early = pass({ ...s, remoteBranches: ['dev', 'feature/x-12-thing-a1'] });
+    assert.equal(early.of('close-pr').length, 1);
+    assert.equal(early.of('delete-branch').length, 0);
+  });
+
+  test('both_stories_told_and_later_labelled', () => {
+    const changes = [{ story: 12, branch: 'feature/x-12-a', files: ['a.js'] }, { story: 14, branch: 'feature/y-14-b', files: ['a.js'] }];
+    const issues = [issue(12, { assignees: ['p'], claimedAt: NOW - HOUR }), issue(14, { assignees: ['q'], claimedAt: NOW - DAY })];
+    const r = pass(snapshot({ issues, changes }), anything);
+    assert.deepEqual(r.of('comment').map((a) => a.issue).sort(), [12, 14]);
+    assert.deepEqual(r.of('label').map((a) => [a.issue, a.on]), [[12, true]]);
+    const told = issues.map((i) => ({ ...i, own: [r.of('comment').find((c) => c.issue === i.number).body],
+      labels: i.number === 12 ? ['overlap'] : [] }));
+    assert.deepEqual(types(pass(snapshot({ issues: told, changes }))), []);
+    const gone = pass(snapshot({ issues: told, changes: [changes[0]] }));
+    assert.deepEqual(gone.of('label').map((a) => [a.issue, a.on]), [[12, false]]);
+  });
+
+  test('answer_outside_shape_refused_and_recorded', () => {
+    const s = snapshot({ issues: [ready(12), ready(13), ready(14), ready(15), ready(16), ready(17)] });
+    const r = pass(s, { start: [start(12, { extra: 1 }), start(13, { tool: 'other' }), start(14, { brief: '' }),
+      start(15, { brief: 'x'.repeat(20001) }), start(99), start(16, { issue: '16' }), start(17)], surprise: [] });
+    assert.deepEqual(jobs(r).map((a) => a.issue), [17]);
+    assert.equal(r.refused.length, 7);
+    for (const text of ['not json', '[1]', 'Here it is:\n```json\n{}\n```']) {
+      const bad = pass(s, text);
+      assert.equal(jobs(bad).length, 0, text);
+      assert.equal(bad.refused.length, 1, text);
+    }
+    assert.equal(jobs(pass(s, `\`\`\`json\n${JSON.stringify({ start: [start(12)] })}\n\`\`\``)).length, 1);
+    // A model that is in agents but on no current card.
+    const noCard = pass(snapshot({ issues: [ready(12)], cards: [card('one', { tools: [tool('claude', 'model-a')] })] }), { start: [start(12)] });
+    assert.equal(noCard.refused.length, 1);
+  });
+
+  test('needs_decision_never_started', () => {
+    const r = pass(snapshot({ issues: [ready(12, { labels: ['agent-ready', 'needs-decision'] }),
+      ready(13, { labels: ['agent-ready', 'human-only'] })] }), anything);
+    assert.equal(jobs(r).length, 0);
+  });
+
+  test('release_branch_never_merged', () => {
+    const passed = { reviews: [review('pass')] };
+    assert.equal(pass(snapshot({ prs: [pr(34, { base: 'main', ...passed })] }), anything).actions.length, 0);
+    const same = snapshot({ cfg: { ...h.settings(), release_branch: 'dev' }, prs: [pr(34, passed)] });
+    assert.equal(pass(same).of('merge').length, 0);
+  });
+});
+
+describe('room, cards and the lock', () => {
+  test('old_card_gets_no_jobs', () => {
+    const r = pass(snapshot({ cards: [card('one', { at: NOW - 15 * DAY })], issues: [ready(12)], prs: [pr(34)] }), { start: [start(12)] });
+    assert.deepEqual(types(r), []);
+    assert.equal(pass(snapshot({ cards: [card('one', { at: NOW - 13 * DAY })], issues: [ready(12)] }), { start: [start(12)] }).of('job').length, 1);
+  });
+
+  test('jobs on a server never exceed the card\'s jobs, and at most 3 new builds start', () => {
+    const issues = [ready(11), ready(12), ready(13), ready(14), ready(15)];
+    const all = { start: issues.map((i) => start(i.number)) };
+    assert.equal(jobs(pass(snapshot({ issues, cards: [card('one', { jobs: 9 })] }), all)).length, 3);
+    const busy = snapshot({ issues: [fleetIssue(5), ...issues], briefs: [brief(101, 5, { at: NOW - MIN })] });
+    assert.equal(jobs(pass(busy, all)).length, 1);
+  });
+
+  test('without an answer, new builds and findings fixes wait; failing checks and conflicts are still fixed', () => {
+    const s = snapshot({ issues: [ready(11), fleetIssue(12), fleetIssue(13), fleetIssue(14)],
+      briefs: [brief(101, 12), brief(102, 13), brief(103, 14)], results: [done(101), done(102), done(103, 'failed')],
+      cards: [card('one', { jobs: 9 })],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', checks: h.red }),
+        pr(35, { story: 13, branch: 'feature/x-13-thing-a1', reviews: [review('findings')] })] });
+    const r = pass(s);
+    assert.deepEqual(jobs(r).map((a) => [a.issue, a.brief.kind]), [[12, 'fix']]);
+    assert.match(jobs(r)[0].text, /`lint`/);
+    assert.equal(r.waiting, true);
+  });
+
+  test('coordinator_down_still_merges_and_reviews', () => {
+    const r = pass(snapshot({ issues: [ready(11)], prs: [pr(34, { reviews: [review('pass')] }), pr(35, {})],
+      status: { state: { deployedSha: null, deployTriedSha: null } } }), 'the tool printed an error');
+    assert.deepEqual(types(r), ['deploy', 'merge', 'review']);
+  });
+
+  test('live_lock_is_left_alone', () => {
+    assert.equal(pass(snapshot({ lock: { pr: 7, pid: 4242, alive: true } })).of('remove-lock').length, 0);
+    assert.deepEqual(pass(snapshot({ lock: { pr: 7, pid: 4242, alive: false } })).of('remove-lock').map((a) => a.pid), [4242]);
+    assert.equal(pass(snapshot({ lock: { pr: null, pid: null, alive: false } })).of('remove-lock').length, 0);
+  });
+
+  test('a claim left without a brief is given back after ten minutes', () => {
+    const left = (updatedAt) => pass(snapshot({ issues: [fleetIssue(12, { updatedAt })] })).of('release').map((a) => a.issue);
+    assert.deepEqual(left(NOW - 11 * MIN), [12]);
+    assert.deepEqual(left(NOW - MIN), []);
+  });
+
+  test('a person\'s assignment on a fleet story ends the pass\'s work on it', () => {
+    const r = pass(snapshot({ issues: [fleetIssue(12, { assignees: ['fleet-bot', 'someone'] })], briefs: [brief(101, 12)], results: [done(101, 'failed')] }),
+      { retries: [{ issue: 12, again: true, note: 'x' }] });
+    assert.deepEqual(types(r), []);
+  });
+});
+
+describe('the overlap watch', () => {
+  const b = (story, files, o = {}) => ({ story, branch: `b${story}`, files, claimed: [], claimedAt: story, ...o });
+
+  test('claimed_or_ignored_file_is_no_overlap', () => {
+    const { overlaps } = h.load('overlap');
+    assert.deepEqual(overlaps([b(1, ['CHANGELOG.md']), b(2, ['CHANGELOG.md'])], ['CHANGELOG.md']), []);
+    assert.deepEqual(overlaps([b(1, ['README.md'], { claimed: ['README.md'] }), b(2, ['README.md'])], []), []);
+    assert.deepEqual(overlaps([b(1, ['README.md']), b(2, ['README.md'], { claimed: ['README.md'] })], []), []);
+    assert.deepEqual(overlaps([b(1, ['x', 'README.md']), b(2, ['README.md', 'x'])], []), [{ first: 1, later: 2, files: ['README.md', 'x'] }]);
+  });
+
+  test('two attempts of one story never overlap each other', () => {
+    assert.deepEqual(h.load('overlap').overlaps([b(1, ['x']), { ...b(1, ['x']), branch: 'b1-a2' }], []), []);
+  });
+});
