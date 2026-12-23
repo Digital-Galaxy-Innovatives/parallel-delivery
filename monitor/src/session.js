@@ -136,7 +136,7 @@ class SessionState {
   /** A shell command (or Monitor watch) the agent started in the background. */
   bgStart({ id, kind = 'command', command = null, description = null, ts = null, outputFile = null }) {
     const prev = this.background.get(id);
-    const t = { id, kind, command: command ? clip(command, 300) : null, description: description ? clip(description, 160, { oneLine: true }) : null, startedAt: ts, endedAt: null, status: 'running', exitCode: null, outputFile, lastLine: null, ...(prev || {}) };
+    const t = { id, kind, command: command ? clip(command, 300) : null, description: description ? clip(description, 160, { oneLine: true }) : null, startedAt: ts, endedAt: null, status: 'running', exitCode: null, outputFile, lastLine: null, progress: null, lastOutputAt: null, ...(prev || {}) };
     if (prev && prev.status !== 'running') return prev; // already finished: its notification was read first
     this.background.set(id, { ...t, status: 'running' });
     if (this.background.size > CAPS.background) {

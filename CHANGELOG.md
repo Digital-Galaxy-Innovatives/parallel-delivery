@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.9.1 (22 December 2026)
+
+- **Scripts:** new `release-check` (`.sh` and `.ps1`) lists pull requests and direct pushes on `working_branch` since
+  `release_branch` touching `owner_review_paths` in `delivery.yml`, shows whether each has `owner_approved_label`
+  (default `owner-approved`), and exits `1` until none wait for approval.
+- **Scripts:** `wait-and-merge` checks the pull request's comments after its checks pass and refuses to merge when none
+  starts with `Review: pass at <commit>` matching the head commit (full or at least 7 characters); set
+  `review_record: off` in `delivery.yml` to skip this check.
+- **Scripts:** `wait-and-merge` runs one working-branch check at a time per checkout: a second merge waits for the
+  first one's pull and check (a lock file in the git directory holding the pull request, process and start time, let
+  go even when the check fails, and only by the run that took it) and says `Waiting for the dev check of #N`, and when
+  the lock looks stale. With the new `check_database_prefix` in `delivery.yml`, each check gets a database of its own,
+  `<prefix>_<pr>`, handed over in `check_database_variable` and dropped by `check_database_drop_command` afterwards,
+  passed or failed; no address is printed. A check the machine could not run (`spawn UNKNOWN` and the like,
+  `check_machine_errors`) is reported as not checked, exit 4, instead of as failing.
+- Route new jobs using local Claude and Codex usage and active limit hits. Pre-flight reports usage as advisory.
+- Monitor: background commands show live elapsed time, real progress when their output gives a count or percentage, and a note when they go quiet.
+- Monitor redesign: Floor and Cards views with a robot per session, summary row, needs-you banner, readable detail panel, keyboard shortcuts, and a demo mode (`npm run demo`).
+- **Secrets:** the monitor's redactor now catches real-format Anthropic and OpenAI project keys (with hyphens),
+  GitLab, npm, Hugging Face and Google keys, private keys, Slack webhooks, `Authorization: Basic`, secrets passed as
+  flags (`--password x`, `--api-key x`, `--with-token x`), `curl -u user:pass`, `mysql -pPASS` and credentials in any
+  URL (passwords may contain `/`). `--author` and an `Authorization` header's scheme are kept. Redacting twice no
+  longer leaves `[redacted]]]`. Pre-flight's own redaction of probe output uses the same rules.
+- **Installers:** `install.ps1` no longer garbles non-ASCII text in `AGENTS.md` under Windows PowerShell 5.1. Both
+  installers refuse an `AGENTS.md` whose markers are missing, doubled or out of order instead of deleting text, add the
+  `.gitattributes` rule on its own line when the file has no final newline (and only once in a CRLF file), refuse a
+  subfolder of a repository, and copy the new skill beside the old one before replacing it.
+- **Scripts:** `wait-and-merge` waits at most `checks_timeout_minutes` (default 60) for checks, merges by
+  `merge_method` (default `squash`), carries on when gh errors after GitHub has merged (a worktree still holding the
+  branch), and reads a `delivery.yml` with Windows line endings correctly on Linux and macOS. On Linux its list of
+  pull requests to bring up to date no longer reads `#8 , a.js` (gawk and mawk). `preflight` gives each
+  tool's `--version` and sign-in check a time limit, never waits on a git credential prompt, and no longer stops under
+  macOS's bash 3.2 when `agents:` is empty; a tool that hangs is stopped with everything it started, in Git Bash too.
+  `preflight.ps1` run from your own pwsh puts git's credential settings back afterwards. `wait-and-merge` keeps waiting
+  through a failed read of the checks (three in a row end it) and reads `checks_timeout_minutes: 08` as eight. The
+  skill's PowerShell scripts state that they need PowerShell 7.
+- **The skill** applies only in a project with a `delivery.yml` (or when asked to set it up), so installed for every
+  project it leaves ordinary pull request reviews alone. It says where its scripts are once installed, and that a full
+  pre-flight spends a little of each agent's allowance.
+- **Repository:** MIT `LICENSE`, `SECURITY.md`, `.gitignore`, CI on Linux, macOS and Windows, executable bits on the
+  `.sh` files, and a README with requirements and a first run. A monitor test that failed about one run in four no
+  longer races the reporter, and its Windows-only path checks run only on Windows: the monitor's tests pass on Linux.
+
+- `dev` is now the working branch: changes merge there by pull request, and `main` takes releases only.
+- New `CONTRIBUTING.md`: one change per issue, branch and worktree; the areas that can be built in parallel; the
+  shared files to claim; changes add to "Unreleased" here and leave `VERSION` to the release.
+
 ## 0.9.0 (7 December 2026)
 
 - **Pre-flight** (`scripts/preflight.sh`, `scripts/preflight.ps1`): before stories start, checks the project (settings,

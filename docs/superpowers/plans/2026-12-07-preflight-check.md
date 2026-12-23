@@ -266,13 +266,13 @@ models)`.
 
 ### Task 6: Confirm the built-in commands on the real tools
 
-Spends a little real allowance; the user approved real probe runs. Uses the user's DATAACCURLY-FIELD checkout
-(`C:\Users\Srikanth\Git\DATAACCURLY-FIELD`, which has a `delivery.yml`) without changing it: the probe worktrees go
+Spends a little real allowance; the user approved real probe runs. Uses a real project checkout
+(`<project>`, which has a `delivery.yml`) without changing it: the probe worktrees go
 beside it and are removed.
 
 - [ ] **Step 1:** For each installed tool (claude, codex, gemini, opencode), read its `--help` for the unattended run,
   model and permission options; correct the built-in table in both scripts if needed, never to a bypass option.
-- [ ] **Step 2:** From `C:\Users\Srikanth\Git\DATAACCURLY-FIELD`, run
+- [ ] **Step 2:** From `<project>`, run
   `bash <worktree>/skill/parallel-delivery/scripts/preflight.sh --agent claude`, then `--agent codex`,
   `--agent gemini`, `--agent opencode`, and the same with `preflight.ps1`. Record each result line. (That project's
   `delivery.yml` has no `agents:` line, so `FAIL agents: no agents listed` also appears; that is expected.)
@@ -280,6 +280,6 @@ beside it and are removed.
   is a real tool limit (Codex network blocked by default, a permission mode that refuses shell commands), keep the FAIL
   and check its message and fix are right and useful. Record the confirmed command and version per tool in
   `references/preflight.md`.
-- [ ] **Step 4:** Confirm `git -C C:\Users\Srikanth\Git\DATAACCURLY-FIELD status --porcelain` and its branch list are
-  unchanged and no `DATAACCURLY-FIELD-preflight-*` folder remains.
+- [ ] **Step 4:** Confirm `git -C <project> status --porcelain` and its branch list are
+  unchanged and no `<project>-preflight-*` folder remains.
 - [ ] **Step 5:** Run `npm test` in `tests/scripts`. Commit: `fix(preflight): built-in commands confirmed on <versions>`.

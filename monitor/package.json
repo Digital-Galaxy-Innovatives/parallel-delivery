@@ -1,6 +1,6 @@
 {
   "name": "agent-monitor",
-  "version": "0.1.0",
+  "version": "0.9.1",
   "description": "Read-only local dashboard for monitoring parallel Claude Code and Codex sessions across Git worktrees and projects.",
   "private": true,
   "license": "MIT",
@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/index.js",
     "once": "node src/index.js --once",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "demo": "node demo/run-demo.js"
   }
 }

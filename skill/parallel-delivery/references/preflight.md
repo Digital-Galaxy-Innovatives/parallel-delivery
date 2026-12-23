@@ -2,7 +2,7 @@
 
 `scripts/preflight.sh` (bash) and `scripts/preflight.ps1` (PowerShell 7) check the project and every agent tool and
 model taking part, and say what to fix. They report only: they never install, update, sign in, change a setting or
-push. Run one from the project folder.
+push. They are in this skill's `scripts/` folder; run one with the project root as the working directory.
 
 ## When to run it
 
@@ -33,6 +33,48 @@ Exit code 0 means ready (no FAIL line), 1 not ready.
 7. **defects**: the defect form named in `defect_form` is in the repository (WARN).
 8. **monitor**: the agent monitor is installed (WARN).
 9. **agent `<tool[:model]>`**, for each item in `agents:`: the tool is installed, signed in, and passes the probe.
+
+## Local agent usage
+
+Run `scripts/usage.sh` (Bash) or `scripts/usage.ps1` (PowerShell 7) from the project before assigning a job.
+Each line starts with the configured agent label and a status token. The remaining fields show the 5-hour and weekly readings, reset times in UTC, and the reading
+or limit-hit age when available.
+
+| Token | Meaning |
+|---|---|
+| `ok` | Both windows are known and below `usage_limit`. |
+| `over` | Either window meets or exceeds `usage_limit`, or a limit hit is still active. |
+| `unknown` | Neither window is over and at least one window is unavailable. Gemini, OpenCode, and other tools without a local reader also use this token. |
+
+The exit code is **0** for a completed report, including `over` and `unknown` results, and **1** if the script
+cannot read `delivery.yml` or the invocation is invalid. The default `usage_limit` is **90**, with whole percentages
+from 50 to 100 accepted. At 100, early switching is off and actual exhaustion still applies.
+
+The scripts look at Codex session files modified in the last seven days, and Claude transcripts modified in the last
+five hours that mention a limit hit. Codex's reading is the last `rate_limits`
+object in the first of the 20 newest eligible session files that has one. Missing or null windows are unknown.
+A window whose reset has passed counts as zero. A reading taken before that window began is discarded.
+Without a valid reset time, a window becomes `unknown` once its full length has elapsed since the reading.
+The scripts count only 5-hour and session limit messages in Claude's transcripts. They read the reset as local time
+using the computer's current UTC offset. When the time cannot be read, the hit lasts five hours from the message.
+Weekly limits can be per model, and the message names no model. Weekly usage comes from the harness or the usage file.
+
+For Claude, the coordinator uses harness-reported usage when available, such as Claude desktop's `get_usage`.
+Terminal sessions can configure claude-hud's `display.externalUsageWritePath` to the full path for
+`~/.agent-usage/claude.json`, with the user's approval. The file should contain `updated_at`, `five_hour` and
+`seven_day`, with `used_percentage` and `resets_at` in each window. The timestamps are ISO 8601.
+Pre-flight prints the usage lines and warns if the Claude file is missing, unreadable, or at least five hours old.
+The warning is advisory and a usable weekly reading still applies. Usage statuses and reader errors never add a
+pre-flight FAIL. Pre-flight's full probe retains its own readiness checks.
+
+Both readers accept the following environment overrides.
+
+| Variable | Default |
+|---|---|
+| `PARALLEL_DELIVERY_CODEX_HOME` | `CODEX_HOME` if set, otherwise `~/.codex` |
+| `PARALLEL_DELIVERY_CLAUDE_PROJECTS` | `~/.claude/projects` |
+| `PARALLEL_DELIVERY_CLAUDE_USAGE_FILE` | `~/.agent-usage/claude.json` |
+| `PARALLEL_DELIVERY_USAGE_NOW` | Current Unix time in whole seconds |
 
 ## The probe
 

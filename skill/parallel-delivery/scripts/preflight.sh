@@ -83,7 +83,9 @@ fi
 working=$(get working_branch); working=${working:-dev}
 
 # ---- 2. git ----
-if git -C "$root" ls-remote --exit-code origin "refs/heads/$working" >/dev/null 2>&1; then
+# No credential prompt: a dialog waiting for a password would stop pre-flight with no message.
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+if git -C "$root" ls-remote --exit-code origin "refs/heads/$working" </dev/null >/dev/null 2>&1; then
   say OK git "origin answers and has $working"
 else
   say FAIL git "origin does not answer, or has no branch $working" "check the remote (git remote -v), the network, and working_branch"
@@ -186,14 +188,42 @@ signin_fix() {
     gemini) echo 'gemini (sign in when it asks)' ;; opencode) echo 'opencode auth login' ;;
   esac
 }
-# 0 signed in, 1 not, 2 the tool cannot say without a run.
+# Runs a command with no input and a time limit; prints its output and returns its exit code, 124 when it ran out of
+# time (it is stopped, with everything it started).
+bounded() { # seconds command...
+  local secs=$1 out pid start rc
+  shift
+  out=$(mktemp)
+  # Its own process group (set -m), so kill_tree stops what it started too, not only the launcher.
+  set -m
+  "$@" </dev/null >"$out" 2>&1 &
+  pid=$!
+  set +m
+  start=$SECONDS
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $((SECONDS - start)) -ge "$secs" ]; then
+      kill_tree "$pid"; wait "$pid" 2>/dev/null; cat "$out"; rm -f "$out"; return 124
+    fi
+    sleep 0.2
+  done
+  wait "$pid"; rc=$?
+  cat "$out"; rm -f "$out"
+  return "$rc"
+}
+# 0 signed in, 1 not, 2 the tool cannot say without a run, 124 it did not answer in time.
 signed_in() {
-  local out
+  local out rc
   case "$1" in
-    claude) out=$(claude auth status 2>&1) && printf '%s' "$out" | grep -q '"loggedIn": *true' ;;
-    codex) out=$(codex login status 2>&1) && ! printf '%s' "$out" | grep -qi 'not logged in' ;;
-    opencode) opencode providers list >/dev/null 2>&1 ;;
+    claude) out=$(bounded "$quick_s" claude auth status); rc=$? ;;
+    codex) out=$(bounded "$quick_s" codex login status); rc=$? ;;
+    opencode) out=$(bounded "$quick_s" opencode providers list); rc=$? ;;
     *) return 2 ;;
+  esac
+  [ "$rc" = 124 ] && return 124
+  [ "$rc" = 0 ] || return 1
+  case "$1" in
+    claude) printf '%s' "$out" | grep -q '"loggedIn": *true' ;;
+    codex) ! printf '%s' "$out" | grep -qi 'not logged in' ;;
   esac
 }
 note_for() { [ "$1" = claude ] && printf ' (command line; desktop sessions share its sign-in and models)'; return 0; }
@@ -201,6 +231,8 @@ note_for() { [ "$1" = claude ] && printf ' (command line; desktop sessions share
 # ---- the probe ----
 timeout_s=$(get preflight_timeout_seconds)
 case "$timeout_s" in ''|*[!0-9]*) timeout_s=180 ;; esac
+# Seconds a tool gets to print its version or sign-in status.
+quick_s=30; [ "$timeout_s" -lt "$quick_s" ] && quick_s=$timeout_s
 repo_parent=$(dirname "$root"); repo_name=$(basename "$root")
 read -r -d '' PROMPT <<'EOF'
 In this folder: run `git status --short` and `node --version` (if `node` is missing, run `git --version`). Create a file named `preflight-probe.txt` containing `OK` and commit it with the message `preflight probe`. Run `git ls-remote origin` and `gh auth status`. Run `git push --dry-run origin HEAD:refs/heads/<branch>`. Then reply with exactly `PREFLIGHT-OK` and nothing else; if any step failed, reply `PREFLIGHT-FAILED` and the step's error instead.
@@ -216,26 +248,40 @@ ci() {
     if [ ${#k} -lt 26 ]; then REPLY="$REPLY[$c${U:${#k}:1}]"; else REPLY="$REPLY$c"; fi
   done
 }
-# The monitor's redaction patterns (monitor/src/util.js REDACTIONS), in portable sed -E.
+# The monitor's redaction rules (monitor/src/util.js SECRET_RULES), in portable sed -E (no lookahead: the text is
+# redacted once). A private key's lines between its BEGIN and END lines are dropped.
 redact() {
-  local B='(^|[^A-Za-z0-9_])' words="" w bearer schemes
+  local B='(^|[^A-Za-z0-9_])' words="" flags w auth bearer
   for w in password passwd pwd secret token api+key apikey access+key private+key client+secret auth; do
     ci "$w"; words="$words${words:+|}${REPLY//+/[_-]?}"
   done
+  # As a flag name, a bare "auth" would also catch --author.
+  ci 'auth+token'; flags="${words%|*}|${REPLY//+/[_-]?}"
+  ci authorization; auth=$REPLY
   ci bearer; bearer=$REPLY
-  schemes=""
-  for w in 'postgres(ql)?' mysql 'mongodb(\+srv)?' redis 'amqps?'; do ci "$w"; schemes="$schemes${schemes:+|}$REPLY"; done
   sed -E \
-    -e "s/${B}sk-(ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_]{20,}/\1[redacted-key]/g" \
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\
+[redacted-private-key]' \
+    -e "s/${B}sk-(ant|proj|svcacct|admin|or-v1)-[A-Za-z0-9_-]{20,}/\1[redacted-key]/g" \
+    -e "s/${B}sk-(live-|test-)?[A-Za-z0-9_]{20,}/\1[redacted-key]/g" \
     -e "s/${B}[spr]k_(live|test)_[A-Za-z0-9]{16,}/\1[redacted-key]/g" \
     -e "s/${B}gh[pousr]_[A-Za-z0-9]{20,}/\1[redacted-token]/g" \
     -e "s/${B}github_pat_[A-Za-z0-9_]{20,}/\1[redacted-token]/g" \
-    -e "s/${B}AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\1[redacted-key]\2/g" \
-    -e "s/${B}xox[baprs]-[A-Za-z0-9-]{10,}/\1[redacted-token]/g" \
+    -e "s/${B}glpat-[A-Za-z0-9_-]{20,}/\1[redacted-token]/g" \
+    -e "s/${B}npm_[A-Za-z0-9]{36}/\1[redacted-token]/g" \
+    -e "s/${B}hf_[A-Za-z0-9]{30,}/\1[redacted-token]/g" \
+    -e "s/${B}AIza[0-9A-Za-z_-]{35}/\1[redacted-key]/g" \
+    -e "s/${B}(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9_]|$)/\1[redacted-key]\3/g" \
+    -e "s/${B}xox[abeprs]-[A-Za-z0-9-]{10,}/\1[redacted-token]/g" \
+    -e "s#https://hooks\.slack\.com/(services|workflows|triggers)/[A-Za-z0-9/_-]+#[redacted-webhook]#g" \
     -e "s/${B}eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/\1[redacted-jwt]/g" \
+    -e "s/(${auth}[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^[:space:]\"',;]+([[:space:]]+[^[:space:]\"',;]+)?/\1[redacted]/g" \
     -e "s/(${bearer}[[:space:]]+)[A-Za-z0-9._~+\/=-]{16,}/\1[redacted]/g" \
-    -e "s#((${schemes})://)[^[:space:]:@/]+:[^[:space:]@]+@#\1[redacted]@#g" \
-    -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}]{4,}/\1[redacted]/g"
+    -e "s#([A-Za-z][A-Za-z0-9+.-]*://)[^[:space:]:@/]+:[^[:space:]@]+@#\1[redacted]@#g" \
+    -e "s/([[:space:]](-u|--user)[[:space:]=]*[\"']?)[^[:space:]\"':]+:[^[:space:]\"']+/\1[redacted]/g" \
+    -e "s/(mysql(dump|admin)?[[:space:]][^|;&]*[[:space:]]-p)[^[:space:]-][^[:space:]]*/\1[redacted]/g" \
+    -e "s/([[:space:]]--?(with-)?(${flags})[A-Za-z0-9_-]*([[:space:]]+|=)[\"']?)[^[:space:]\"'[][^[:space:]\"']*/\1[redacted]/g" \
+    -e "s/((${words})[A-Za-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^][:space:]\"',;)}[][^][:space:]\"',;)}]{3,}/\1[redacted]/g"
 }
 # The last 10 lines of a probe's output, without terminal colour codes, redacted, as report lines.
 ESC=$(printf '\033')
@@ -265,13 +311,13 @@ build_cmd() { # template model
 }
 
 # Stop a probe and everything it started: on Windows through the process's Windows pid, elsewhere its process group.
+# Both, on Windows: taskkill stops the Windows programs, the process group the Git Bash ones (an MSYS sh's children).
 kill_tree() {
   if [ -r "/proc/$1/winpid" ] && has taskkill; then
     taskkill //T //F //PID "$(cat "/proc/$1/winpid")" >/dev/null 2>&1
-  else
-    kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
-    sleep 1; kill -KILL -- "-$1" 2>/dev/null
   fi
+  kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
+  sleep 1; kill -KILL -- "-$1" 2>/dev/null
   kill -KILL "$1" 2>/dev/null
   return 0
 }
@@ -373,13 +419,32 @@ probe() { # item tool
   return 1
 }
 
+# Usage is advisory, independent of whether the agents can run the probe.
+usage_args=(--preflight)
+[ -z "$only" ] || usage_args+=(--agent "$only")
+usage_script="$(dirname "${BASH_SOURCE[0]}")/usage.sh"
+if usage_lines=$(bash "$usage_script" "${usage_args[@]}" 2>/dev/null); then
+  while IFS= read -r usage_line; do
+    [ -n "$usage_line" ] || continue
+    case "$usage_line" in
+      'warning '*) say WARN usage "${usage_line#warning }" "see references/preflight.md for Claude usage setup" ;;
+      *' ok'|*' ok  '*) say OK usage "$usage_line" ;;
+      *) say WARN usage "$usage_line" ;;
+    esac
+  done <<<"$usage_lines"
+else
+  say WARN usage "could not read local agent usage"
+fi
+
 agents=$(get agents)
 [ -n "$only" ] && agents="$only"
 if [ -z "$agents" ]; then
   say FAIL agents "no agents listed in delivery.yml" "add a line agents: claude, codex (the agent tools taking part, optionally tool:model)"
 fi
+items=()
 IFS=',' read -r -a items <<<"$agents"
-for raw in "${items[@]}"; do
+# "${items[@]+...}": bash 3.2 (macOS) treats an empty array as unset under set -u.
+for raw in "${items[@]+"${items[@]}"}"; do
   item=$(printf '%s' "$raw" | clean); [ -n "$item" ] || continue
   tool=${item%%:*}; model=""; [ "$item" != "$tool" ] && model=${item#*:}
   area="agent $item"; note=$(note_for "$tool")
@@ -388,10 +453,20 @@ for raw in "${items[@]}"; do
     say FAIL "$area" "unknown tool" "add agent_command_$tool: <how to run it unattended> to delivery.yml"; continue
   fi
   exe=$(first_word "$template")
-  if ! has "$exe" || ! version=$("$exe" --version 2>&1 | head -1 | tr -d '\r'); then
+  if ! has "$exe"; then
     say FAIL "$area" "not installed ($exe not found)$note" "install $tool, then run pre-flight again"; continue
   fi
+  version=$(bounded "$quick_s" "$exe" --version); rc=$?
+  if [ "$rc" = 124 ]; then
+    say FAIL "$area" "$exe --version gave no answer within $quick_s s$note" "run $exe --version yourself and see what it waits for"; continue
+  elif [ "$rc" != 0 ]; then
+    say FAIL "$area" "not installed ($exe --version failed)$note" "install $tool, then run pre-flight again"; continue
+  fi
+  version=$(printf '%s\n' "$version" | tr -d '\r' | grep -v '^[[:space:]]*$' | head -1)
   signed_in "$tool"; s=$?
+  if [ "$s" = 124 ]; then
+    say FAIL "$area" "its sign-in status gave no answer within $quick_s s$note" "run the tool yourself and see what it waits for"; continue
+  fi
   if [ "$s" = 1 ]; then
     say FAIL "$area" "not signed in$note" "$(signin_fix "$tool") (for you to run)"; continue
   fi

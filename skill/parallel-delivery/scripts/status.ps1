@@ -1,5 +1,7 @@
 # The state of the work, for a status report: open pull requests, open issues by label, the latest merges on the
-# working branch, and the test server's health. Reads delivery.yml at the repository root. Needs git and gh.
+# working branch, and the test server's health. Reads delivery.yml at the repository root. Needs git, gh and
+# PowerShell 7.
+#Requires -Version 7
 param([int]$Merges = 10, [switch]$Help)
 $ErrorActionPreference = 'Stop'
 if ($Help) { 'Usage: status.ps1 [-Merges N]   (default 10 latest merges on the working branch)'; exit 0 }

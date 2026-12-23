@@ -129,7 +129,10 @@ process.exit(rule.code);
 const AGENT_JS = String.raw`const fs = require('fs'); const cp = require('child_process');
 const [o, tool, beh, ghJs] = JSON.parse(process.env.FAKE_AGENT || 'null') || __CFG__;
 const args = process.argv.slice(2); const line = args.join(' ');
-if (args[0] === '--version') { console.log(tool + ' 9.9.9'); process.exit(0); }
+if (args[0] === '--version') {
+  if (beh === 'versionhang') { setInterval(() => {}, 1000); return; }
+  console.log(tool + ' 9.9.9'); process.exit(0);
+}
 if (/^(auth status|login status|providers list)/.test(line)) {
   if (beh === 'signedout') { console.log('Not logged in'); process.exit(1); }
   console.log(tool === 'claude' ? JSON.stringify({ loggedIn: true }, null, 2) : 'Logged in'); process.exit(0);
@@ -230,13 +233,36 @@ function minimalPath(bin) {
   return [...new Set(dirs)].join(path.delimiter);
 }
 
-function runScript(kind, args, { root, bin, script = 'wait-and-merge', env = {} }) {
+// The command line that runs one of the skill's scripts: [command, args, options]. env entries set to undefined are
+// removed from the environment.
+function scriptCommand(kind, args, { root, bin, script = 'wait-and-merge', env = {} }) {
   const e = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, ...env };
-  const r = kind === 'sh'
-    ? run(findBash(), [posix(path.join(scripts, `${script}.sh`)), ...args], { cwd: root, env: e })
-    : run('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-      path.join(scripts, `${script}.ps1`), ...args], { cwd: root, env: e });
+  for (const [k, v] of Object.entries(e)) if (v === undefined) delete e[k];
+  return kind === 'sh'
+    ? [findBash(), [posix(path.join(scripts, `${script}.sh`)), ...args], { cwd: root, env: e }]
+    : ['pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(scripts, `${script}.ps1`), ...args], { cwd: root, env: e }];
+}
+
+function runScript(kind, args, opts) {
+  const r = run(...scriptCommand(kind, args, opts));
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr };
+}
+
+// As runScript, but in the background, so that two runs can overlap. Returns { done, output }: done resolves to what
+// runScript returns, and output() is what the run has printed so far.
+function startScript(kind, args, opts) {
+  const [cmd, a, o] = scriptCommand(kind, args, opts);
+  const child = require('node:child_process').spawn(cmd, a, { ...o, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = ''; let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; });
+  child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
+  const timer = setTimeout(() => child.kill(), 180000);
+  const done = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr, all: stdout + stderr }); });
+  });
+  return { done, output: () => stdout + stderr };
 }
 
 // gh answers for preflight: the bash script reads --jq lines, the PowerShell script JSON.
@@ -256,17 +282,20 @@ function opt(kind, name) {
 
 // One scenario, answered the way each script asks: the bash script reads gh --jq lines, the PowerShell script JSON.
 function rulesFor(kind, s) {
-  const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc', checks: 'green', mergeable: 'MERGEABLE',
-    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, ...s };
+  const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc1234567890abcdef1234567890abcdef12345', checks: 'green', mergeable: 'MERGEABLE',
+    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, mergedAnyway: false, ...s };
+  const comments = sc.comments ?? [`Review: pass at ${sc.head.slice(0, 7)}\n\nnone`];
   const pr = sc.pr;
   const sh = kind === 'sh';
-  const bad = sc.checks === 'green' ? 'BAD ' : 'BAD lint: fail';
+  // checks: green | red | pending (still running when the wait ends)
+  const bad = { green: 'BAD ', red: 'BAD lint: fail', pending: 'BAD lint: pending' }[sc.checks];
+  const waiting = { green: 'WAIT 0 0', red: 'WAIT 0 1', pending: 'WAIT 1 0' }[sc.checks];
   return [
     { match: new RegExp(`^pr view ${pr} --json state,baseRefName,headRefOid`),
       out: sh ? `${sc.state} ${sc.base} ${sc.head}` : JSON.stringify({ state: sc.state, baseRefName: sc.base, headRefOid: sc.head }) },
     { match: new RegExp(`^pr checks ${pr} .*COUNT`), out: 'COUNT 1' },
     { match: new RegExp(`^pr checks ${pr} .*BAD`), out: bad },
-    { match: new RegExp(`^pr checks ${pr} --watch`), code: sc.checks === 'green' ? 0 : 1 },
+    { match: new RegExp(`^pr checks ${pr} .*WAIT`), out: waiting },
     // mergeable and mergeState may be lists, one entry per read, as GitHub answers UNKNOWN until it has worked it out.
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable,mergeStateStatus`),
       out: [].concat(sc.mergeable).map((m, i) => {
@@ -275,9 +304,15 @@ function rulesFor(kind, s) {
       }) },
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable`),
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
+    { match: new RegExp(sh
+        ? `^pr view ${pr} --json comments --jq \\.comments\\[\\]\\.body \\| \\(\\. \\+ "\\\\n"\\) \\| split\\("\\\\n"\\)\\[0\\]$`
+        : `^pr view ${pr} --json comments$`),
+      out: sh ? comments.map((b) => b.split(/\r?\n/)[0]).join('\n') : JSON.stringify({ comments: comments.map((body) => ({ body })) }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },
-    { match: new RegExp(`^pr merge ${pr} `), code: sc.mergeFails ? 1 : 0 },
+    // mergedAnyway: gh fails after the merge (deleting a branch a worktree holds), and GitHub shows it merged.
+    { match: new RegExp(`^pr merge ${pr} `), code: sc.mergeFails || sc.mergedAnyway ? 1 : 0 },
+    { match: new RegExp(`^pr view ${pr} --json state --jq`), out: sc.mergedAnyway ? 'STATE MERGED' : 'STATE OPEN' },
     { match: /^pr list /, code: sc.listFails ? 1 : 0,
       out: sc.listFails ? '' : sh
         ? sc.open.flatMap((p) => p.files.map((f) => `${p.number}\t${f}`)).join('\n')
@@ -293,4 +328,5 @@ function setup(kind, scenario = {}, projectOpts = {}) {
 }
 
 module.exports = { makeProject, fakeGh, fakeTool, fakeAgent, startHealthServer, minimalPath, preflightRules, runScript,
+  startScript,
   rulesFor, setup, opt, findBash, git };

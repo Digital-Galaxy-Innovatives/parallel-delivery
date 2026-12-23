@@ -84,3 +84,10 @@ test('scrubs Git Bash, WSL and Cygwin forms of roots and home', () => {
   const short = makeScrubber({ roots: [], home: 'C:\\Users\\jo', user: 'jo' });
   assert.equal(short('cd /c/Users/jo/x'), 'cd ~/x');
 });
+
+test('wire_background_stays_counts', () => {
+  const sum = fullSummary();
+  sum.background.items = [{ id: 'b1', lastLine: 'x', progress: { done: 1, total: 2 }, lastOutputAt: 5 }];
+  const w = toWire(sum, { scrub, hashKey, project: 'p' });
+  assert.deepEqual(Object.keys(w.background).sort(), ['failed', 'recentFailed', 'running', 'total']);
+});

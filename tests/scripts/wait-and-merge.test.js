@@ -3,7 +3,7 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { setup, opt } = require('./harness');
+const { setup, opt, fakeGh, rulesFor, runScript } = require('./harness');
 
 const merged = (p) => /^pr merge 7 /m.test(p.read('gh-log'));
 
@@ -26,6 +26,45 @@ for (const kind of ['sh', 'ps1']) {
       assert.equal(r.code, 1, r.all);
       assert.match(r.stderr, /Not merging #7: lint: fail/);
       assert.ok(!merged(p));
+    });
+
+    scenario('pending_checks_stop_at_the_timeout', { checks: 'pending' }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /Stopped waiting after 0 minutes/);
+      assert.match(r.stderr, /Not merging #7: lint: pending/);
+      assert.ok(!merged(p));
+    }, { deliveryExtra: 'checks_timeout_minutes: 0' });
+
+    scenario('merge_method_is_used', {}, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.match(p.read('gh-log'), /pr merge 7 --rebase --delete-branch/);
+    }, { deliveryExtra: 'merge_method: rebase' });
+
+    scenario('unknown_merge_method_refused', {}, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /merge_method in delivery.yml is 'fast'/);
+      assert.ok(!merged(p));
+    }, { deliveryExtra: 'merge_method: fast' });
+
+    scenario('merged_despite_gh_error_goes_on', { mergedAnyway: true }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stderr, /GitHub shows it merged/);
+      assert.match(r.stdout, /Merged #7 into dev/);
+      assert.match(p.read('check-log'), /ran/);
+    });
+
+    scenario('crlf_delivery_yml_still_checks', {}, (p) => {
+      const file = path.join(p.root, 'delivery.yml');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\r?\n/g, '\r\n'));
+      p.git('commit', '-q', '--allow-empty', '-am', 'crlf');
+      p.git('push', '-q', 'origin', 'dev');
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, /dev passes its checks after #7/);
     });
 
     scenario('release_base_refused', { base: 'main' }, (p) => {
@@ -233,6 +272,98 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(r.all.includes('Did not check dev: no check_command in delivery.yml.'), r.all);
       assert.equal(p.read('deploy-log'), '');
     }, { checkCommand: '' });
+
+    // Review record checks.
+    scenario('missing_review_record_refuses', { head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12', comments: [] }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('Not merging #7: no "Review: pass at 1a2b3c4" comment for its head commit 1a2b3c4. Review it, post the result, then run this again.'), r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('older_commit_review_record_refuses', {
+      head: '2b3c4d5e6f7890abcdef1234567890abcdef1234',
+      comments: ['Review: pass at 1a2b3c4\n\nnone'],
+    }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('Not merging #7: no "Review: pass at 2b3c4d5" comment for its head commit 2b3c4d5.'), r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('second_line_or_short_review_record_refuses', {
+      head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12',
+      comments: ['Looks good\nReview: pass at 1a2b3c4', 'Review: pass at 1a2b3c\nnone'],
+    }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('Not merging #7: no "Review: pass at 1a2b3c4" comment for its head commit 1a2b3c4.'), r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('full_sha_review_record_merges', {
+      head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12',
+      comments: ['Old comment', 'Review: pass at 1a2b3c4d5e6f7890abcdef1234567890abcdef12\r\nnone'],
+    }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    });
+
+    scenario('review_record_required_refuses_without_comment', { comments: [] }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(!merged(p));
+    }, { deliveryExtra: 'review_record: required' });
+
+    scenario('review_record_off_skips_check_and_merges', { comments: [] }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.ok(r.stdout.includes('Review record was not checked (review_record: off in delivery.yml).'), r.all);
+      assert.doesNotMatch(p.read('gh-log'), /--json comments/);
+      assert.ok(merged(p));
+    }, { deliveryExtra: 'review_record: off' });
+
+    scenario('review_record_with_trailing_text_merges', {
+      head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12',
+      comments: ['Review: pass at 1a2b3c4 (no findings)\n\nnone'],
+    }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    });
+
+    scenario('review_record_with_non_hex_suffix_refuses', {
+      head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12',
+      comments: ['Review: pass at abc1234x\n\nnone', 'Review: pass at 1a2b3c4x (looks good)'],
+    }, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('unknown_review_record_refused', {}, (p) => {
+      const r = p.run('7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /review_record in delivery\.yml is 'maybe'/);
+      assert.ok(!merged(p));
+    }, { deliveryExtra: 'review_record: maybe' });
   });
 }
+
+test('harness fake gh does not cut comments for an unknown --jq expression', () => {
+  const os = require('node:os');
+  const { spawnSync } = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-jq-'));
+  try {
+    const bin = fakeGh(tmp, rulesFor('sh', {
+      head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12',
+      comments: ['Looks good\nReview: pass at 1a2b3c4'],
+    }));
+    const r = spawnSync(process.execPath, [path.join(bin, 'gh.js'), 'pr', 'view', '7', '--json', 'comments', '--jq', '.comments[].body'], { encoding: 'utf8' });
+    assert.ok(r.status !== 0 || r.stdout.includes('Review: pass at 1a2b3c4'), `stdout=${r.stdout} stderr=${r.stderr}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
 

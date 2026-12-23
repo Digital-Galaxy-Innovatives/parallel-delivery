@@ -4,6 +4,7 @@ const path = require('node:path');
 const { SessionState, onToolStart, onToolResult, recordTest } = require('../session');
 const { Tailer } = require('../tail');
 const { classifyCommand } = require('../testparse');
+const { parseProgress } = require('../progress');
 const { clip, parseTs, shortPath, filetimeToMs, stripAnsi } = require('../util');
 
 /**
@@ -328,7 +329,11 @@ function applyNotification(s, id, body, ts) {
   if (/^Monitor event/.test(summary)) {
     const t = s.background.get(id);
     const ev = summary.replace(/^Monitor event:\s*/, '').replace(/^"|"$/g, '');
-    if (t && ev && ev !== t.description) t.lastLine = clip(ev, 200, { oneLine: true });
+    if (t && ev && ev !== t.description) {
+      t.lastLine = clip(ev, 200, { oneLine: true });
+      t.progress = parseProgress([ev]);
+      if (ts != null) t.lastOutputAt = ts;
+    }
     return;
   }
   const prev = s.background.get(id);
@@ -400,6 +405,8 @@ function refreshBackground(s) {
     if (out == null) continue;
     const lines = stripAnsi(out).split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
     const last = lines[lines.length - 1];
+    t.progress = parseProgress(lines);
+    t.lastOutputAt = stat.mtimeMs || null;
     const end = last && EXIT_LINE.exec(last);
     if (end) {
       const code = end[1] != null ? Number(end[1]) : null;

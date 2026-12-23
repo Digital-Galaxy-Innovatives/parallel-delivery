@@ -181,3 +181,51 @@ test('background: the store reads the last output line, ends a command from its 
     store.stop();
   }
 });
+
+async function oneCommand(content) {
+  const homes = fakeHomes();
+  const tasks = path.join(homes.root, 'tasks');
+  fs.mkdirSync(tasks);
+  const out = path.join(tasks, 'p1.output');
+  fs.writeFileSync(out, content);
+  fs.appendFileSync(homes.claudeFile, jl(startBg('tp', 'p1', { outputFile: out })));
+  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0'], env: {} });
+  const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'claude' }] });
+  const store = new Store(cfg, { procs });
+  await store.prime();
+  const item = store.list().find((s) => s.key === `claude:${homes.sessionId}`).background.items[0];
+  store.stop();
+  return { item, mtimeMs: fs.statSync(out).mtimeMs };
+}
+
+test('background: progress and last output time come from the output file', async () => {
+  const { item, mtimeMs } = await oneCommand('Running 3/10\nRunning 7/10\n');
+  assert.deepEqual(item.progress, { done: 7, total: 10 });
+  assert.ok(Math.abs(item.lastOutputAt - mtimeMs) <= 1);
+});
+
+test('background: no progress when the output has none', async () => {
+  const { item } = await oneCommand('compiling\nready\n');
+  assert.equal(item.progress, null);
+  assert.equal(item.lastLine, 'ready');
+});
+
+test('background: a Monitor watch\'s newest event sets lastOutputAt', () => {
+  const s = session();
+  feed(s, startBg('t1', 'm9', { name: 'Monitor', command: 'tail -f x', description: 'watch x' }));
+  const t = s.background.get('m9');
+  assert.equal(t.lastOutputAt, null);
+  assert.equal(t.progress, null);
+  const rec = userNote(notification('m9', 'completed', 'Monitor event: "step 4/8"'));
+  feed(s, [rec]);
+  assert.equal(t.lastOutputAt, Date.parse(rec.timestamp));
+  assert.deepEqual(t.progress, { done: 4, total: 8 });
+  assert.deepEqual(toSummary(s, { now: Date.now(), cfg: CFG, git: null }).background.items[0].progress, { done: 4, total: 8 });
+});
+
+test('background: a command ended by its exit line still gets progress and last output time', async () => {
+  const { item, mtimeMs } = await oneCommand('Running 9/10\n[exited with code 0]\n');
+  assert.equal(item.status, 'completed');
+  assert.deepEqual(item.progress, { done: 9, total: 10 });
+  assert.ok(Math.abs(item.lastOutputAt - mtimeMs) <= 1);
+});

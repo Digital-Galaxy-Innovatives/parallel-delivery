@@ -1,124 +1,61 @@
 'use strict';
-/* Agent Monitor UI. All data is rendered through textContent / text nodes — never innerHTML —
-   because transcripts can contain arbitrary markup. */
+/* Agent Monitor page. All data is rendered through textContent / text nodes — never innerHTML —
+   because transcripts can contain arbitrary markup. View logic lives in shared/view.js (AMView),
+   the robot in shared/robot.js (AMRobot) and the small DOM builders in ui.js (AMUI). */
 (() => {
+  const V = globalThis.AMView;
+  const UI = globalThis.AMUI;
+  const P = globalThis.AMPanel;
+  const { h } = UI;
   const $ = (s) => document.querySelector(s);
 
-  function h(tag, props, ...kids) {
-    const e = document.createElement(tag);
-    if (props) {
-      for (const [k, v] of Object.entries(props)) {
-        if (v == null || v === false) continue;
-        if (k === 'class') e.className = v;
-        else if (k === 'text') e.textContent = v;
-        else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-        else e.setAttribute(k, v === true ? '' : v);
-      }
-    }
-    for (const kid of kids.flat(Infinity)) {
-      if (kid == null || kid === false) continue;
-      e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
-    }
-    return e;
-  }
-
-  const STATUS = {
-    waiting: { label: 'Needs you', glyph: '?', rank: 0 },
-    failed: { label: 'Failed', glyph: '✕', rank: 1 },
-    interrupted: { label: 'Interrupted', glyph: '!', rank: 1 },
-    stalled: { label: 'Stalled', glyph: '⏸', rank: 2 },
-    running: { label: 'Running', glyph: '▶', rank: 3 },
-    idle: { label: 'Idle', glyph: '●', rank: 4 },
-    completed: { label: 'Completed', glyph: '✓', rank: 5 },
-    ended: { label: 'Ended', glyph: '–', rank: 6 },
-  };
-  const ATTENTION = new Set(['waiting', 'failed', 'interrupted', 'stalled']);
-  const FINISHED = new Set(['completed', 'ended', 'failed', 'interrupted']);
   const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex' };
-
-  const NO_REPO = '(no git repository)';
+  const NO_REPO = '(no git repository)'; // the same name AMView.groupRooms gives
   const projectOf = (s) => s.project || NO_REPO;
+
   function loadPref(k) {
     try { return localStorage.getItem('amd.' + k) || ''; } catch { return ''; }
   }
   function savePref(k, v) {
     try { v ? localStorage.setItem('amd.' + k, v) : localStorage.removeItem('amd.' + k); } catch { /* storage unavailable */ }
   }
+  const oneOf = (v, allowed) => (allowed.includes(v) ? v : '');
 
+  const VIEWS = ['floor', 'cards'];
+  const GROUPS = ['project', 'none']; // how the Cards view groups its cards
+  const FILTERS = Object.keys(V.FILTER_STATES); // need, run, fail, idle, done
   const state = {
     sessions: new Map(),
     raw: new Map(), // key -> raw JSON string, used as a cheap change signature
     meta: null,
-    tab: 'active',
     q: '',
-    agent: '',
+    agent: oneOf(loadPref('agent'), Object.keys(AGENT_NAME)),
     project: loadPref('project'),
-    group: 'project',
-    subs: loadPref('subs') || 'show', // 'show' | 'hide' Claude subagents
+    view: oneOf(loadPref('view'), VIEWS) || 'floor',
+    group: oneOf(loadPref('group'), GROUPS) || 'project',
+    filter: oneOf(loadPref('filter'), FILTERS),
+    expanded: new Set(), // projects whose shelf is shown as desks; '*' for the Cards end row
     children: new Map(), // parentKey -> [subagent summaries], rebuilt on every render
-    selected: null,
-    detail: null,
     connected: false,
   };
 
   // ---- formatting ----
-  const ago = (ts, now = Date.now()) => {
-    if (!ts) return '—';
-    const s = Math.max(0, Math.round((now - ts) / 1000));
-    if (s < 5) return 'just now';
-    if (s < 60) return `${s}s ago`;
-    const m = Math.floor(s / 60);
-    if (m < 60) return `${m}m ago`;
-    const hr = Math.floor(m / 60);
-    if (hr < 48) return `${hr}h ${m % 60}m ago`;
-    return `${Math.floor(hr / 24)}d ago`;
-  };
-  const clock = (ts) => (ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
-  const kfmt = (n) => (n == null ? '—' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
-  const timeEl = (ts, cls) => h('time', { class: 'ago ' + (cls || ''), 'data-ts': ts || '', text: ago(ts) });
-  const title = (s) => (s.name || (s.task || '').split('\n')[0] || s.id.slice(0, 8)).slice(0, 160);
+  const agoText = (ts, now) => V.ago(ts, now) || '—';
+  const timeEl = (ts, cls) => h('time', { class: 'ago ' + (cls || ''), 'data-ts': ts || '', text: agoText(ts) });
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-  // ---- filtering ----
-  const inScope = (s) => (!state.agent || s.agent === state.agent) && !(state.subs === 'hide' && s.subagent);
-  function visible() {
+  // ---- filtering: search, project and agent (the summary filter comes after folding) ----
+  function scoped() {
     const q = state.q.trim().toLowerCase();
     return [...state.sessions.values()].filter((s) => {
-      if (!inScope(s)) return false;
+      if (state.agent && s.agent !== state.agent) return false;
       if (state.project && projectOf(s) !== state.project) return false;
-      if (state.tab === 'active' && FINISHED.has(s.status) && !s.blocked) return false;
-      if (state.tab === 'attention' && !(ATTENTION.has(s.status) || s.blocked)) return false;
-      if (state.tab === 'finished' && !FINISHED.has(s.status)) return false;
       if (q) {
         const hay = [s.name, s.task, s.branch, s.project, s.worktree, s.cwd, s.id, s.pid, s.model, s.activity && s.activity.text].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }
-  const urgency = (s) => (s.blocked && !FINISHED.has(s.status) ? -1 : STATUS[s.status] ? STATUS[s.status].rank : 9);
-  const byUrgency = (a, b) => urgency(a) - urgency(b) || (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
-
-  /**
-   * Keeps each subagent right after the session that started it. A family sorts by its most urgent
-   * member, so a quiet parent with a running subagent still rises with the running cards. A subagent
-   * whose parent is not in the list (filtered out, or in another group) stands on its own.
-   */
-  function orderFamilies(items) {
-    const keys = new Set(items.map((s) => s.key));
-    const kids = new Map();
-    const roots = [];
-    for (const s of items) {
-      if (s.parentKey && keys.has(s.parentKey)) {
-        if (!kids.has(s.parentKey)) kids.set(s.parentKey, []);
-        kids.get(s.parentKey).push(s);
-      } else roots.push(s);
-    }
-    const fam = (r) => [r, ...(kids.get(r.key) || []).sort(byUrgency)];
-    const rank = (members) => ({ u: Math.min(...members.map(urgency)), t: Math.max(...members.map((m) => m.lastActivityAt || 0)) });
-    return roots
-      .map((r) => { const m = fam(r); return { m, ...rank(m) }; })
-      .sort((a, b) => a.u - b.u || b.t - a.t)
-      .flatMap((f) => f.m);
   }
 
   function indexChildren() {
@@ -129,50 +66,11 @@
       state.children.get(s.parentKey).push(s);
     }
   }
-  const LIVE = new Set(['running', 'waiting', 'stalled']);
 
-  // ---- background commands (Bash/PowerShell run_in_background, Monitor watches) ----
-  const BG = {
-    running: { glyph: '▶', cls: 'act', label: 'running' },
-    completed: { glyph: '✓', cls: 'done', label: 'completed' },
-    failed: { glyph: '✕', cls: 'bad', label: 'failed' },
-    stopped: { glyph: '■', cls: 'pend', label: 'stopped' },
-    ended: { glyph: '–', cls: 'pend', label: 'no longer running' },
-  };
-  const bgName = (t) => t.description || (t.command || '').split('\n')[0] || t.id;
-  const dur = (ms) => {
-    if (ms == null || ms < 0) return null;
-    const sec = Math.round(ms / 1000);
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    return m < 60 ? `${m}m ${sec % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
-  };
-  function bgChips(s) {
-    const b = s.background;
-    if (!b || !b.total) return [];
-    return [
-      b.running ? h('span', { class: 'chip bgc', title: 'Background shell commands and Monitor watches still running', text: `${b.running} command${b.running === 1 ? '' : 's'} running` }) : null,
-      b.recentFailed ? h('span', { class: 'chip warn', title: `Background commands that exited non-zero in the last hour (${b.failed} in all)`, text: `${b.recentFailed} command${b.recentFailed === 1 ? '' : 's'} failed` }) : null,
-    ];
-  }
-  function bgRunning(s) {
-    const b = s.background;
-    if (!b || !b.running) return null;
-    const items = b.items.filter((t) => t.status === 'running').slice(0, 3);
-    return h('div', { class: 'bgl' }, items.map((t) =>
-      h('div', { class: 'bgi', title: [t.command, t.lastLine].filter(Boolean).join('\n') },
-        h('span', { class: 'k', text: t.kind === 'monitor' ? '◉ ' : '⟳ ' }),
-        h('span', { class: 'n', text: bgName(t) }),
-        t.startedAt ? h('span', { class: 'm', text: ` · ${ago(t.startedAt).replace(' ago', '')}` }) : null,
-        t.lastLine ? h('span', { class: 'm', text: ` · ${t.lastLine}` }) : null,
-      )),
-      b.running > items.length ? h('div', { class: 'bgi m', text: `+${b.running - items.length} more` }) : null,
-    );
-  }
-
-  function childCounts(key) {
-    const kids = state.children.get(key) || [];
-    return { total: kids.length, live: kids.filter((k) => LIVE.has(k.status)).length };
+  /** Team hubs this session is being sent to (from the reporter's status in meta). */
+  function sharedTo(key) {
+    const r = state.meta && state.meta.report;
+    return r ? r.filter((x) => (x.sharedKeys || []).includes(key)).map((x) => x.url) : [];
   }
 
   // ---- rendering ----
@@ -181,30 +79,150 @@
     if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); });
   };
 
-  function renderTabs() {
-    const all = [...state.sessions.values()].filter((s) => inScope(s) && (!state.project || projectOf(s) === state.project));
-    const count = {
-      active: all.filter((s) => !FINISHED.has(s.status) || s.blocked).length,
-      attention: all.filter((s) => ATTENTION.has(s.status) || s.blocked).length,
-      finished: all.filter((s) => FINISHED.has(s.status)).length,
-      all: all.length,
-    };
-    const defs = [['active', 'Active'], ['attention', 'Needs attention'], ['finished', 'Finished'], ['all', 'All']];
-    const box = $('#tabs');
-    box.replaceChildren(
-      ...defs.map(([id, label]) =>
-        h('button', { class: 'tab' + (id === 'attention' && count.attention ? ' attn' : ''), role: 'tab', 'aria-selected': String(state.tab === id), onclick: () => { state.tab = id; render(); } }, label, h('b', { text: count[id] })),
-      ),
-    );
+  // Incremental rendering: each session keeps its node, only the parts whose text changed are
+  // updated, and a container is touched only when its child order changed. Sessions update every
+  // second or so (a pending approval's reason counts up each second); rebuilding the nodes would
+  // drop clicks and focus mid-interaction.
+  // Each view has its own caches (a desk and a card are laid out differently). Only one view is shown at
+  // a time, and the other view's nodes are dropped when the view switches (dropView).
+  const deskCache = new Map(); // key -> row: the Floor's desks
+  const roomCache = new Map(); // project -> row: the Floor's rooms
+  const cardCache = new Map(); // key -> row: the Cards view's cards
+  const groupCache = new Map(); // project -> row: the Cards view's project groups
+  const needCache = new Map(); // key -> row: the needs-you banner's rows
+  // Small robots are not cached here: each row of them (a desk's helpers, a shelf) owns its nodes (miniRow).
+
+  function rowFor(cache, key, create) {
+    let row = cache.get(key);
+    if (!row) cache.set(key, (row = create()));
+    return row;
+  }
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  const setAttr = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
+  /** Replaces a slot's content only when its signature changed. `build` may return null for nothing. */
+  function fill(slot, sig, build) {
+    if (slot.dataset.sig === sig) return;
+    slot.dataset.sig = sig;
+    const n = build();
+    if (n) slot.replaceChildren(n);
+    else slot.replaceChildren(); // replaceChildren(null) would print a literal "null"
+  }
+  const pose = (e) => `${e.s.agent}|${e.state}`;
+
+  const FOCUSABLE = 'button:not([disabled]), [tabindex="0"], a[href], input, select';
+  /** The element to focus in `n`: `n` itself when it takes focus, else its first focusable child. */
+  const focusIn = (n) => (n.matches(FOCUSABLE) ? n : n.querySelector(FOCUSABLE));
+  /** Focuses the first candidate that is shown and takes focus. */
+  function focusFirst(candidates) {
+    for (const el of candidates) {
+      if (!el || !el.isConnected || !el.getClientRects().length) continue;
+      el.focus({ preventScroll: true });
+      if (document.activeElement === el) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Focus is inside `leaving`, which is about to be removed from `parent` (a session that finished
+   * and went to the shelf, or left the summary filter). Removing it would send focus to <body>, so
+   * move it first: the next or previous sibling that stays, else the shelf button of the room (or of
+   * the Cards end row), else the room's or group's heading, else <main>.
+   */
+  function rehomeFocus(parent, leaving, want) {
+    const sibs = [...parent.children];
+    const i = sibs.indexOf(leaving);
+    const stays = (n) => want.has(n) && n.parentNode === parent;
+    const after = sibs.slice(i + 1).filter(stays).map(focusIn);
+    const before = sibs.slice(0, i).filter(stays).reverse().map(focusIn);
+    const box = parent.closest('.room, .cgroup, .cards-view');
+    const view = parent.closest('.cards-view');
+    focusFirst([...after, ...before, box && box.querySelector('.shelf-btn'), box && box.querySelector('h2'), view && view.querySelector('.cards-end .shelf-btn'), $('#main')]);
+  }
+
+  /**
+   * Puts `desired` in `parent` in that order, moving only the nodes that are out of place. The node
+   * holding focus is never moved (moving a node detaches it, which sends focus to <body>): the
+   * others are arranged around it. If the node holding focus is being removed, focus moves to a
+   * neighbour first (rehomeFocus).
+   */
+  function syncChildren(parent, desired) {
+    const cur = parent.children;
+    if (cur.length === desired.length && desired.every((n, i) => cur[i] === n)) return;
+    const want = new Set(desired);
+    const focused = document.activeElement;
+    const leaving = [...cur].find((c) => !want.has(c) && c.contains(focused));
+    if (leaving) rehomeFocus(parent, leaving, want);
+    for (const c of [...cur]) if (!want.has(c)) c.remove();
+    const active = document.activeElement;
+    const at = desired.findIndex((n) => n.parentNode === parent && n.contains(active));
+    const anchor = at < 0 ? null : desired[at];
+    // Before the anchor (or everything, without one): walk backwards, each node right before the next.
+    let next = anchor;
+    for (let i = (at < 0 ? desired.length : at) - 1; i >= 0; i--) {
+      const n = desired[i];
+      if (n.parentNode !== parent || n.nextSibling !== next) parent.insertBefore(n, next);
+      next = n;
+    }
+    // After the anchor: walk forwards, each node right after the previous one.
+    let prev = anchor;
+    for (let i = at + 1; at >= 0 && i < desired.length; i++) {
+      const n = desired[i];
+      if (n.parentNode !== parent || prev.nextSibling !== n) prev.after(n);
+      prev = n;
+    }
+  }
+
+  function setFilter(f) {
+    state.filter = oneOf(f, FILTERS);
+    savePref('filter', state.filter);
+    render();
+  }
+
+  /** The desks or cards of the current view that are shown, in render order. */
+  const tiles = () => [...$('#main').querySelectorAll('.desk')].filter((n) => n.getClientRects().length);
+  const tileFor = (key) => tiles().find((n) => n.dataset.key === key) || null;
+
+  /**
+   * Switches Floor/Cards. The filters, the search and an open panel stay as they are. If focus was in
+   * the old view, it moves to the same session in the new one, else to its first desk or card (the
+   * old view's nodes are gone, and the new one is not on the page yet when they leave).
+   */
+  function setView(v) {
+    const next = oneOf(v, VIEWS) || 'floor';
+    if (next === state.view) return;
+    const active = document.activeElement;
+    const wasIn = (state.view === 'cards' ? cardsEl : floorEl).contains(active);
+    const fromKey = wasIn && active.closest('[data-key]') ? active.closest('[data-key]').dataset.key : null;
+    state.view = next;
+    savePref('view', next === 'floor' ? '' : next);
+    render();
+    dropView(next === 'floor' ? 'cards' : 'floor'); // after the render, so it is no longer on the page
+    if (wasIn) focusFirst([fromKey && tileFor(fromKey), tiles()[0], $('#main')]);
+  }
+
+  function setGroup(g) {
+    state.group = oneOf(g, GROUPS) || 'project';
+    savePref('group', state.group === 'project' ? '' : state.group);
+    render();
+  }
+
+  function clearFilters() {
+    state.q = '';
+    $('#q').value = '';
+    state.project = '';
+    savePref('project', '');
+    state.agent = '';
+    $('#agent').value = '';
+    savePref('agent', '');
+    setFilter('');
   }
 
   // Options are rebuilt only when the set of projects (or counts) changes, so an open dropdown is not disturbed.
   function renderProjects() {
+    // Count what is shown: entries after folding helpers into their parents, under the agent filter.
     const counts = new Map();
-    for (const s of state.sessions.values()) {
-      if (!inScope(s)) continue;
-      counts.set(projectOf(s), (counts.get(projectOf(s)) || 0) + 1);
-    }
+    const pool = [...state.sessions.values()].filter((s) => !state.agent || s.agent === state.agent);
+    for (const e of V.foldFamilies(pool)) counts.set(projectOf(e.s), (counts.get(projectOf(e.s)) || 0) + 1);
     if (state.project && !counts.has(state.project) && state.sessions.size) {
       state.project = '';
       savePref('project', '');
@@ -218,151 +236,449 @@
     sel.value = state.project;
   }
 
-  function planBlock(s) {
-    if (!s.plan.total) return null;
-    const pct = Math.round((s.plan.done / s.plan.total) * 100);
-    const bar = h('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct), 'aria-label': 'Plan progress' }, h('i'));
-    bar.firstChild.style.width = pct + '%';
-    return h('div', { class: 'plan' }, bar, h('div', { class: 'txt' }, h('b', { text: `${s.plan.done}/${s.plan.total}` }), s.plan.active ? ` · ${s.plan.active}` : ' steps done'));
+  function renderTopBar() {
+    const n = (state.project ? 1 : 0) + (state.agent ? 1 : 0);
+    const badge = $('#filters-n');
+    const text = n ? String(n) : '';
+    if (badge.textContent !== text) badge.textContent = text;
+    badge.hidden = !n;
+    $('#filters > summary').setAttribute('aria-label', n ? `Filters, ${n} on` : 'Filters');
+    for (const b of document.querySelectorAll('.switch [data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === state.view));
   }
 
-  function testChip(t) {
-    if (!t) return null;
-    const ok = t.status === 'passed';
-    const bad = t.status === 'failed';
-    return h('span', { class: 'chip ' + (bad ? 'warn' : ok ? 'ok' : ''), title: `${t.kind}: ${t.summary}\n${t.command}` }, `${bad ? '✕' : ok ? '✓' : '·'} ${t.kind} ${t.summary}`.slice(0, 60));
+  // ---- summary row: five counts that double as filters ----
+  const SUMMARY = [
+    { k: 'need', label: 'Needs you', agent: 'claude', tip: 'Show only the sessions that need you' },
+    { k: 'run', label: 'Working', agent: 'claude', tip: 'Show only the working sessions' },
+    { k: 'fail', label: 'Failed', agent: 'codex', tip: 'Show only the failed, stopped and stuck sessions' },
+    { k: 'idle', label: 'Idle', agent: 'claude', tip: 'Show only the idle sessions' },
+    { k: 'done', label: 'Finished', agent: 'codex', tip: 'Show only the finished sessions' },
+  ];
+  const statEls = new Map(); // built once, then only counts and pressed state change
+
+  function buildSummary() {
+    $('#summary').replaceChildren(...SUMMARY.map(({ k, label, agent, tip }) => {
+      const n = h('b', { class: 'n', text: '0' });
+      const btn = h('button', { type: 'button', class: `stat s-${k}`, 'aria-pressed': 'false', title: tip, onclick: () => setFilter(state.filter === k ? '' : k) },
+        globalThis.AMRobot.make(document, { agent, state: k, size: 'sm' }),
+        h('span', { class: 'stat-txt' }, n, h('span', { class: 'lbl', text: label })));
+      statEls.set(k, { btn, n });
+      return btn;
+    }));
   }
 
-  /** Team hubs this session is being sent to (from the reporter's status in meta). */
-  function sharedTo(key) {
-    const r = state.meta && state.meta.report;
-    return r ? r.filter((x) => (x.sharedKeys || []).includes(key)).map((x) => x.url) : [];
+  function renderSummary(c) {
+    for (const [k, { btn, n }] of statEls) {
+      const v = String(c[k]);
+      if (n.textContent !== v) n.textContent = v;
+      btn.setAttribute('aria-pressed', String(state.filter === k));
+      btn.classList.toggle('hot', k === 'need' && c[k] > 0);
+    }
   }
 
-  function card(s) {
-    const st = STATUS[s.status] || STATUS.ended;
-    const act = s.activity || {};
-    const pidLabel = s.pid ? `${s.pidConfidence === 'best-effort' ? '~' : ''}pid ${s.pid}` : null;
-    const pidTitle = s.pidConfidence === 'best-effort' ? 'PID matched by start time — best effort' : s.pidConfidence === 'parent' ? 'PID of the session this subagent runs inside' : 'PID from the agent’s own registry';
-    const live = LIVE.has(s.status);
-    const parent = s.parentKey ? state.sessions.get(s.parentKey) : null;
-    const kids = childCounts(s.key);
-    const el = h(
-      'article',
-      { class: `card s-${s.status}${s.subagent ? ' sub' : ''}${s.blocked ? ' blocked' : ''}${state.selected === s.key ? ' sel' : ''}`, tabindex: '0', role: 'button', 'data-key': s.key, 'aria-label': `${AGENT_NAME[s.agent] || s.agent} ${s.subagent ? 'subagent' : 'session'} ${title(s)}, ${st.label}`, onclick: () => openDrawer(s.key), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDrawer(s.key); } } },
-      h('div', { class: 'row' },
-        h('span', { class: 'agent ' + s.agent, text: AGENT_NAME[s.agent] || s.agent }),
-        s.headless ? h('span', { class: 'chip', text: 'headless' }) : null,
-        s.subagent ? h('span', { class: 'chip subc', title: [s.subagent.type, s.subagent.background ? 'background' : 'foreground', s.subagent.workflow ? `workflow ${s.subagent.workflow}` : null].filter(Boolean).join(' · '), text: s.subagent.workflow ? 'workflow agent' : 'subagent' }) : null,
-        sharedTo(s.key).length ? h('span', { class: 'chip shared', title: `Sent to ${sharedTo(s.key).join(', ')}`, text: 'shared' }) : null,
-        kids.total ? h('span', { class: 'chip subc', title: `${kids.total} subagent(s) in the last ${state.meta ? state.meta.historyHours : 24}h`, text: kids.live ? `${kids.live} subagent${kids.live === 1 ? '' : 's'} running` : `${kids.total} subagent${kids.total === 1 ? '' : 's'}` }) : null,
-        h('span', { class: 'spacer' }),
-        h('span', { class: 'pill' }, h('span', { class: 'g', 'aria-hidden': 'true', text: st.glyph }), st.label),
-      ),
-      h('div', { class: 'title', text: title(s) }),
-      s.subagent ? h('div', { class: 'parent', title: parent ? 'Started by this session' : 'The session that started it is not tracked' , text: `↳ from ${parent ? title(parent) : s.subagent.parentId.slice(0, 8)}` }) : null,
-      h('div', { class: 'chips' },
-        s.branch ? h('span', { class: 'chip br', title: 'Git branch (read from .git/HEAD)', text: (s.detached ? '⌖ ' : '⎇ ') + s.branch }) : null,
-        s.worktree ? h('span', { class: 'chip', title: s.cwd || '', text: 'wt ' + s.worktree }) : null,
-        pidLabel ? h('span', { class: 'chip', title: pidTitle, text: pidLabel }) : null,
-        s.model ? h('span', { class: 'chip', text: s.model }) : null,
-        ...bgChips(s),
-      ),
-      s.statusReason && (live || s.status === 'failed' || s.status === 'interrupted') ? h('div', { class: 'reason' + (s.status === 'failed' || s.status === 'interrupted' ? ' bad' : ''), text: s.statusReason }) : null,
-      act.text ? h('div', { class: 'activity', title: act.text }, h('span', { class: 'k', text: act.inFlight && live ? '▸ ' : '' }), act.text) : null,
-      bgRunning(s),
-      planBlock(s),
-      s.blockers.length ? h('div', { class: 'bl', title: s.blockers.map((b) => b.text).join('\n'), text: `⚠ ${s.blockers[s.blockers.length - 1].text}` }) : null,
-      h('div', { class: 'foot' },
-        testChip(s.lastTest),
-        s.counts.tools ? h('span', { text: `${s.counts.tools} tool calls` }) : null,
-        s.tokens && s.tokens.contextUsed ? h('span', { title: 'Context used by the last request', text: `ctx ${kfmt(s.tokens.contextUsed)}` + (s.tokens.contextWindow ? ` (${Math.round((s.tokens.contextUsed / s.tokens.contextWindow) * 100)}%)` : '') }) : null,
-        h('span', { class: 'spacer' }),
-        timeEl(s.lastActivityAt),
-      ),
-    );
-    return el;
+  // ---- needs-you banner: up to three, then "and N more" ----
+  const moreBtn = h('button', { type: 'button', class: 'more', onclick: () => setFilter('need') });
+
+  function needRow(key) {
+    const robot = h('span', { class: 'slot' });
+    const title = h('b', { class: 'q-title' });
+    const head = h('small');
+    const text = h('span', { class: 'q-text' });
+    const btn = h('button', { type: 'button', class: 'btn', onclick: () => P.open(key) }, 'Open session');
+    const node = h('div', { class: 'need-row', 'data-key': key }, robot, h('div', { class: 'q' }, title, h('span', { class: 'q-say' }, head, text)), btn);
+    return {
+      node,
+      update(e) {
+        const b = V.bubbleFor(e.s);
+        const t = V.title(e.s);
+        fill(robot, pose(e), () => UI.robot(e, 'md'));
+        setText(title, `${t} · ${projectOf(e.s)}`);
+        setText(head, b.heading);
+        setText(text, `“${b.text}”`);
+        if (btn.getAttribute('aria-label') !== `Open session ${t}`) btn.setAttribute('aria-label', `Open session ${t}`);
+      },
+    };
   }
 
-  // Incremental rendering: a card node is rebuilt only when its data (or selection) changed, and a
-  // container is touched only when its child order changed. Sessions update every second or so; a
-  // full rebuild would drop clicks and focus mid-interaction.
-  const cardCache = new Map(); // key -> {sig, node}
-  const groupCache = new Map(); // name -> {section, head, grid}
-
-  function cardFor(s) {
-    const kids = childCounts(s.key);
-    const parent = s.parentKey ? state.sessions.get(s.parentKey) : null;
-    const sig = state.raw.get(s.key) + (state.selected === s.key ? '|sel' : '') + `|${kids.total}/${kids.live}|${parent ? title(parent) : ''}`;
-    const hit = cardCache.get(s.key);
-    if (hit && hit.sig === sig) return hit.node;
-    const node = card(s);
-    cardCache.set(s.key, { sig, node });
-    return node;
+  function renderNeeds(entries) {
+    const box = $('#needs');
+    const need = entries.filter((e) => e.state === 'need');
+    box.hidden = !need.length;
+    const top = need.slice(0, 3);
+    const rows = top.map((e) => {
+      const row = rowFor(needCache, e.s.key, () => needRow(e.s.key));
+      row.update(e);
+      return row.node;
+    });
+    for (const k of [...needCache.keys()]) if (!top.some((e) => e.s.key === k)) needCache.delete(k);
+    if (need.length > 3) {
+      setText(moreBtn, `and ${need.length - 3} more`);
+      rows.push(moreBtn);
+    }
+    syncChildren(box, rows);
   }
 
-  function syncChildren(parent, desired) {
-    const cur = parent.children;
-    if (cur.length === desired.length && desired.every((n, i) => cur[i] === n)) return;
-    parent.replaceChildren(...desired);
+  // ---- the view: the Floor (rooms of desks, with a shelf for idle and finished sessions) ----
+  const floorEl = h('div', { class: 'floor' });
+  const noteText = h('span');
+  const noteEl = h('div', { class: 'filter-note' }, noteText, h('button', { type: 'button', class: 'lnk', onclick: () => setFilter('') }, 'Show all'));
+  let emptyEl = null;
+  let emptySig = '';
+  let uid = 0; // for id/aria references inside rooms and desks
+  const SHELF_ROBOTS = 12;
+  const HELPER_ROBOTS = 8;
+
+  /**
+   * A row of small robots in `el` (a desk's helpers, a shelf, the Cards end row). Returns the function
+   * that puts a list of entries in it. Each row owns its nodes, so a node is never wanted in two rows
+   * at once (a helper can be both on its parent's desk and, as an orphan under a search, on a shelf).
+   * A robot keeps its node while its pose holds.
+   */
+  function miniRow(el) {
+    const cache = new Map(); // key -> node
+    return (list) => {
+      const keys = new Set(list.map((e) => e.s.key));
+      for (const k of [...cache.keys()]) if (!keys.has(k)) cache.delete(k);
+      syncChildren(el, list.map((e) => {
+        const node = rowFor(cache, e.s.key, () => h('span', { class: 'mini' }));
+        fill(node, pose(e), () => UI.robot(e, 'xs'));
+        return node;
+      }));
+    };
+  }
+
+  const stallMs = () => ((state.meta && Number(state.meta.stallMinutes)) || 10) * 60000;
+  const SHOWN_BG = 2;
+
+  /** The running background items a desk or card shows: newest first, at most two. */
+  function runningBg(s) {
+    const items = ((s.background && s.background.items) || []).filter((i) => i && i.status === 'running');
+    return items.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)).slice(0, SHOWN_BG);
+  }
+
+  /** What changes the background lines: ids, progress, quiet state and lastOutputAt; never the elapsed time. */
+  function bgSig(s, now) {
+    const run = (s.background && s.background.running) || 0;
+    return [run, ...runningBg(s).map((i) => V.bgLineSig(i, now, stallMs()))].join('|');
+  }
+
+  /** The shown lines in words for the tile's description; the elapsed time is as of this render only. */
+  const bgSpeech = (s, now) => runningBg(s).map((i) => V.bgSpeech(i, now, stallMs())).join('; ');
+
+  /** The background lines, then "+N more" and the failed tag. */
+  function bgNodes(s, now) {
+    const b = s.background;
+    if (!b || !b.total) return [];
+    const out = runningBg(s).map((i) => UI.bgLine(i, now, stallMs()));
+    if (b.running > SHOWN_BG) out.push(h('span', { class: 'tag', title: 'Background shell commands and Monitor watches still running', text: `+${b.running - SHOWN_BG} more` }));
+    if (b.recentFailed) out.push(h('span', { class: 'tag bad', title: `Background commands that exited non-zero in the last hour (${b.failed} in all)`, text: `${plural(b.recentFailed, 'command')} failed` }));
+    return out;
+  }
+
+  /**
+   * What differs between a Floor desk and a card; everything else is the same tile.
+   * - desk: robot `md`; title, then the state word; the footer has branch · model and the time.
+   * - card: robot `lg`; the state word, the title, then project · branch · model; "N helpers · note" on
+   *   one line; the footer has the time and an action ("Open" for need, "See error" for fail).
+   */
+  const TILES = {
+    desk: { cls: 'desk', bot: 'md', card: false },
+    card: { cls: 'desk card', bot: 'lg', card: true },
+  };
+  const ACTIONS = { need: { text: 'Open', cls: 'btn sm' }, fail: { text: 'See error', cls: 'btn sm ghost' } };
+
+  /** One session as a desk or a card, created once per key and then updated in place. */
+  function tile(key, kind) {
+    const L = TILES[kind];
+    const id = `${kind}-${++uid}`;
+    const bot = h('span', { class: 'slot' });
+    const title = h('b', { class: kind + '-title' });
+    const word = h('span', { class: 'slot' });
+    const head = h('small');
+    const sayText = h('span', { class: 'say-text' });
+    const say = h('div', { class: 'say', id: id + '-say' }, head, sayText);
+    // Read as part of the tile's description (the tile is a button, so its children are not exposed).
+    const bgSay = h('span', { id: id + '-bg', hidden: true });
+    const prog = h('div', { class: 'slot' });
+    const helperBots = h('span', { class: 'helper-bots', 'aria-hidden': 'true' });
+    const helperRow = miniRow(helperBots);
+    const helperN = h('span', { class: 'helper-n' });
+    const note = h(L.card ? 'span' : 'div', { class: 'helper-note' });
+    const helpers = h('div', { class: 'helpers' }, helperBots, helperN, L.card ? note : null);
+    const tags = h('div', { class: 'tags' });
+    const where = h('span', { class: 'where' });
+    const time = timeEl(null);
+    // The whole tile is the button that opens the panel, so the action is a visual label, not a second
+    // (nested) button; screen readers get the tile's own label.
+    const action = h('span', { 'aria-hidden': 'true', hidden: true });
+    const open = () => P.open(key);
+    const node = h('article', {
+      class: L.cls, tabindex: '0', role: 'button', 'data-key': key, 'aria-describedby': id + '-say',
+      onclick: open,
+      onkeydown: (ev) => {
+        if (ev.target !== node || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+      },
+    },
+    L.card
+      ? h('div', { class: 'card-top' }, bot, h('div', { class: 'who' }, word, title, where))
+      : h('div', { class: 'desk-top' }, bot, h('div', { class: 'who' }, title, word)),
+    say, bgSay, prog, helpers, L.card ? null : note, tags,
+    L.card ? h('div', { class: 'foot' }, time, action) : h('div', { class: 'foot' }, where, time));
+    let sig = '';
+    return {
+      node,
+      update(e) {
+        const s = e.s;
+        const shared = sharedTo(key);
+        const kids = e.helpers.slice().sort(V.byUrgency);
+        // Skip the tile when nothing it shows has changed. The time label is kept fresh by the ticker.
+        // (The helper robots are this tile's own nodes, so nothing else can have moved them meanwhile.)
+        const next = [state.raw.get(key), kids.map((k) => state.raw.get(k.s.key)).join('\n'), e.orphan, P.current() === key, shared.join(' '), bgSig(s, Date.now())].join('\u0000');
+        if (next === sig) return;
+        sig = next;
+
+        const t = V.title(s) || 'Untitled session';
+        const label = V.stateLabel(s);
+        node.className = `${L.cls} st-${e.state}${P.current() === key ? ' sel' : ''}`;
+        setAttr(node, 'aria-label', `${AGENT_NAME[s.agent] || 'Agent'} session ${t}, ${label}`);
+        fill(bot, pose(e), () => UI.robot(e, L.bot));
+        setText(title, t);
+        fill(word, `${e.state}|${label}`, () => UI.stateWord(e));
+
+        const b = V.bubbleFor(s);
+        const sayCls = `say t-${b.tone}`;
+        if (say.className !== sayCls) say.className = sayCls;
+        setText(head, b.heading);
+        setText(sayText, b.text);
+        const spoken = bgSpeech(s, Date.now());
+        setText(bgSay, spoken);
+        setAttr(node, 'aria-describedby', spoken ? `${id}-say ${id}-bg` : `${id}-say`);
+
+        const p = s.plan || {};
+        fill(prog, `${Number(p.done) || 0}/${Number(p.total) || 0}`, () => UI.progress(e));
+
+        helperRow(kids.slice(0, HELPER_ROBOTS));
+        helpers.hidden = !kids.length;
+        note.hidden = !kids.length;
+        setText(helperN, plural(kids.length, 'helper'));
+        const kidNote = V.helperNote(kids) || '';
+        setText(note, L.card && kidNote ? `· ${kidNote}` : kidNote);
+        note.classList.toggle('warn', kids.some((k) => k.state === 'need' || k.state === 'fail' || k.state === 'stuck'));
+
+        const tagList = [
+          e.orphan ? { cls: 'tag', text: 'helper', tip: 'A subagent whose parent session is not shown' } : null,
+          shared.length ? { cls: 'tag shared', text: 'Shared with team', tip: `Sent to ${shared.join(', ')}` } : null,
+        ].filter(Boolean);
+        const bgs = bgNodes(s, Date.now());
+        tags.hidden = !tagList.length && !bgs.length;
+        fill(tags, JSON.stringify(tagList) + bgSig(s, Date.now()) + (s.background ? s.background.recentFailed : ''), () => {
+          const f = document.createDocumentFragment();
+          f.append(...tagList.map((x) => h('span', { class: x.cls, title: x.tip, text: x.text })), ...bgs);
+          return f;
+        });
+
+        setText(where, [L.card ? s.project : null, s.branch, V.shortModel(s.model, s.agent)].filter(Boolean).join(' · '));
+        const ts = String(s.lastActivityAt || '');
+        if (time.dataset.ts !== ts) { time.dataset.ts = ts; time.textContent = agoText(s.lastActivityAt); }
+
+        const act = L.card && ACTIONS[e.state];
+        action.hidden = !act;
+        if (act) {
+          setText(action, act.text);
+          if (action.className !== act.cls) action.className = act.cls;
+        }
+      },
+    };
+  }
+
+  const deskNode = (e) => {
+    const row = rowFor(deskCache, e.s.key, () => tile(e.s.key, 'desk'));
+    row.update(e);
+    return row.node;
+  };
+
+  /** Shows or hides a room's shelf (key: the project) or the Cards end row (key '*') as desks or cards. */
+  function toggleExpanded(key) {
+    if (state.expanded.has(key)) state.expanded.delete(key);
+    else state.expanded.add(key);
+    render();
+  }
+
+  /**
+   * The "3 idle · 41 finished · show" row: small robots, the counts and a show/hide button. A room's
+   * shelf (key: the project) and the Cards end row (key '*') share it, and state.expanded.
+   */
+  function shelfRow(key, cls, where) {
+    const bots = h('span', { class: 'shelf-bots', 'aria-hidden': 'true' });
+    const botRow = miniRow(bots);
+    const text = h('span', { class: 'shelf-text' });
+    const btn = h('button', { type: 'button', class: 'shelf-btn', 'aria-expanded': 'false', onclick: () => toggleExpanded(key) });
+    const node = h('div', { class: cls }, bots, text, btn);
+    return {
+      node,
+      /** `list`: the idle and finished entries it stands for (none hides it). */
+      update(list) {
+        node.hidden = !list.length;
+        const open = state.expanded.has(key);
+        botRow(open || !list.length ? [] : list.slice(0, SHELF_ROBOTS));
+        if (!list.length) return;
+        const c = V.counts(list);
+        setText(text, [c.idle ? `${c.idle} idle` : null, c.done ? `${c.done} finished` : null].filter(Boolean).join(' · ') + ' ·');
+        setText(btn, open ? 'hide' : 'show');
+        setAttr(btn, 'aria-expanded', String(open));
+        setAttr(btn, 'aria-label', `${open ? 'Hide' : 'Show'} the idle and finished sessions${where}`);
+      },
+    };
+  }
+
+  function room(project) {
+    const id = `room-${++uid}`;
+    const name = h('h2', { id, tabindex: '-1', text: project }); // focusable from script only (rehomeFocus)
+    const line = h('span', { class: 'room-line' });
+    const desks = h('div', { class: 'desks' });
+    const shelf = shelfRow(project, 'shelf', ` in ${project}`);
+    const node = h('section', { class: 'room', 'aria-labelledby': id }, h('div', { class: 'room-h' }, name, line), desks, shelf.node);
+    return {
+      node,
+      /** `direct`: a summary filter of idle or done is on, so those sessions are desks and there is no shelf. */
+      update(r, direct) {
+        setText(line, V.roomLine(r.counts));
+        const open = !direct && state.expanded.has(project);
+        const list = direct || open ? r.active.concat(r.shelf) : r.active;
+        // The shelf first: a focused desk that leaves for the shelf hands its focus to the shelf
+        // button when no desk is left, so the button must already be shown.
+        shelf.update(direct ? [] : r.shelf);
+        syncChildren(desks, list.map(deskNode));
+        desks.hidden = !list.length; // after the sync, so focus has left a desk before its list is hidden
+      },
+    };
+  }
+
+  /** The Floor: one room per project, in AMView.groupRooms order. */
+  function renderFloor(entries) {
+    const rooms = V.groupRooms(entries);
+    const direct = state.filter === 'idle' || state.filter === 'done';
+    const names = new Set(rooms.map((r) => r.project));
+    for (const k of [...roomCache.keys()]) if (!names.has(k)) roomCache.delete(k);
+    syncChildren(floorEl, rooms.map((r) => {
+      const row = rowFor(roomCache, r.project, () => room(r.project));
+      row.update(r, direct);
+      return row.node;
+    }));
+    return floorEl;
+  }
+
+  // ---- the view: Cards (a uniform grid of cards, optionally grouped by project) ----
+  const cardsEl = h('div', { class: 'cards-view' });
+  const flatGrid = h('div', { class: 'cards' }); // the grid when cards are not grouped
+  const endRow = shelfRow('*', 'shelf cards-end', '');
+
+  const cardNode = (e) => {
+    const row = rowFor(cardCache, e.s.key, () => tile(e.s.key, 'card'));
+    row.update(e);
+    return row.node;
+  };
+
+  function cardGroup(project) {
+    const id = `group-${++uid}`;
+    const name = h('h2', { id, tabindex: '-1', text: project }); // focusable from script only (rehomeFocus)
+    const line = h('span', { class: 'room-line' });
+    const grid = h('div', { class: 'cards' });
+    const node = h('section', { class: 'cgroup', 'aria-labelledby': id }, h('div', { class: 'room-h' }, name, line), grid);
+    return {
+      node,
+      update(r) {
+        setText(line, V.roomLine(r.counts));
+        syncChildren(grid, r.active.concat(r.shelf).map(cardNode)); // groupRooms keeps the urgency order within each
+      },
+    };
+  }
+
+  /**
+   * The Cards view. With no summary filter, idle and finished sessions are left out and an end row
+   * stands for them ("3 idle · 41 finished · show"), like a room's shelf; "show" adds them as cards.
+   * With a summary filter, its sessions are all cards. Groups count only the cards they show.
+   */
+  function renderCards(entries) {
+    const quiet = (e) => e.state === 'idle' || e.state === 'done';
+    const rest = state.filter ? [] : entries.filter(quiet);
+    const list = state.filter || state.expanded.has('*') ? entries : entries.filter((e) => !quiet(e));
+    // The end row first, for the same reason as a room's shelf (focus can go to its button). It stays
+    // in place, hidden when not needed, so it can take focus during the sync below.
+    endRow.update(rest);
+    let blocks;
+    if (state.group === 'project') {
+      const groups = V.groupRooms(list);
+      const names = new Set(groups.map((r) => r.project));
+      for (const k of [...groupCache.keys()]) if (!names.has(k)) groupCache.delete(k);
+      blocks = groups.map((r) => {
+        const row = rowFor(groupCache, r.project, () => cardGroup(r.project));
+        row.update(r);
+        return row.node;
+      });
+    } else {
+      groupCache.clear();
+      syncChildren(flatGrid, list.map(cardNode));
+      flatGrid.hidden = !list.length;
+      blocks = [flatGrid];
+    }
+    syncChildren(cardsEl, [...blocks, endRow.node]);
+    return cardsEl;
+  }
+
+  /** Drops the nodes of the view that is not shown; they are built again when it is. */
+  function dropView(v) {
+    if (v === 'floor') {
+      deskCache.clear();
+      roomCache.clear();
+      floorEl.replaceChildren();
+    } else {
+      cardCache.clear();
+      groupCache.clear();
+      flatGrid.replaceChildren();
+      cardsEl.replaceChildren();
+    }
+  }
+
+  function emptyState() {
+    const any = state.sessions.size > 0;
+    const head = any ? 'No sessions match' : state.connected ? 'No sessions found yet' : 'Waiting for the monitor…';
+    const sig = head + '|' + any;
+    if (emptyEl && emptySig === sig) return emptyEl;
+    emptySig = sig;
+    emptyEl = h('div', { class: 'empty' },
+      h('strong', { text: head }),
+      any
+        ? h('button', { type: 'button', class: 'btn ghost', onclick: clearFilters }, 'Clear filters')
+        : 'Start a Claude Code or Codex session and it will appear here automatically.');
+    return emptyEl;
+  }
+
+  function renderView(shown) {
+    const main = $('#main');
+    main.dataset.view = state.view;
+    for (const cache of [deskCache, cardCache]) for (const k of [...cache.keys()]) if (!state.sessions.has(k)) cache.delete(k);
+    const kids = [];
+    if (state.filter) {
+      const label = SUMMARY.find((x) => x.k === state.filter).label;
+      setText(noteText, `Showing only: ${label} (${shown.length})`);
+      kids.push(noteEl);
+    }
+    const view = state.view === 'cards' ? renderCards : renderFloor;
+    kids.push(shown.length ? view(shown) : emptyState());
+    syncChildren(main, kids);
   }
 
   function render() {
     indexChildren();
     renderProjects();
-    renderTabs();
-    const list = orderFamilies(visible());
-    const main = $('#main');
-    for (const k of [...cardCache.keys()]) if (!state.sessions.has(k)) cardCache.delete(k);
-
-    if (!list.length) {
-      main.replaceChildren(
-        h('div', { class: 'empty' },
-          h('strong', { text: state.sessions.size ? 'No sessions match this filter' : state.connected ? 'No sessions found yet' : 'Waiting for the monitor…' }),
-          state.sessions.size ? 'Try another tab or clear the search.' : 'Start a Claude Code or Codex session and it will appear here automatically.',
-        ),
-      );
-      groupCache.clear();
-    } else if (state.group === 'none') {
-      let grid = main.firstElementChild && main.firstElementChild.classList.contains('flat') ? main.firstElementChild : null;
-      if (!grid) {
-        grid = h('div', { class: 'grid flat' });
-        main.replaceChildren(grid);
-      }
-      syncChildren(grid, list.map(cardFor));
-      groupCache.clear();
-    } else {
-      const groups = new Map();
-      for (const s of list) {
-        const k = s.project || '(no git repository)';
-        if (!groups.has(k)) groups.set(k, []);
-        groups.get(k).push(s);
-      }
-      for (const [k, items] of groups) groups.set(k, orderFamilies(items));
-      const ordered = [...groups.entries()].sort((a, b) => Math.min(...a[1].map(urgency)) - Math.min(...b[1].map(urgency)) || a[0].localeCompare(b[0]));
-      const sections = ordered.map(([name, items]) => {
-        let g = groupCache.get(name);
-        if (!g) {
-          g = { section: h('section', { class: 'group' }), head: h('h2'), grid: h('div', { class: 'grid' }) };
-          g.section.append(g.head, g.grid);
-          groupCache.set(name, g);
-        }
-        const branches = new Set(items.map((i) => i.branch).filter(Boolean)).size;
-        const subs = items.filter((i) => i.subagent).length;
-        const top = items.length - subs;
-        const label = `${top} session${top === 1 ? '' : 's'}${subs ? ` · ${subs} subagent${subs === 1 ? '' : 's'}` : ''} · ${branches} branch${branches === 1 ? '' : 'es'}`;
-        if (g.head.dataset.sig !== name + label) {
-          g.head.replaceChildren(name, h('span', { class: 'n', text: label }));
-          g.head.dataset.sig = name + label;
-        }
-        syncChildren(g.grid, items.map(cardFor));
-        return g.section;
-      });
-      for (const k of [...groupCache.keys()]) if (!groups.has(k)) groupCache.delete(k);
-      if (main.firstElementChild && main.firstElementChild.classList.contains('flat')) main.replaceChildren();
-      if (main.querySelector(':scope > .empty')) main.replaceChildren();
-      syncChildren(main, sections);
-    }
+    renderTopBar();
+    const entries = V.foldFamilies(scoped());
+    renderSummary(V.counts(entries));
+    renderNeeds(entries);
+    const allowed = state.filter ? V.FILTER_STATES[state.filter] : null;
+    renderView(allowed ? entries.filter((e) => allowed.includes(e.state)) : entries);
     renderBanner();
   }
 
@@ -377,131 +693,6 @@
       b.hidden = !bad.length;
       if (bad.length) b.textContent = bad.map((x) => `Team hub ${x.url}: ${x.lastError}`).join(' · ');
     }
-  }
-
-  // ---- drawer ----
-  let lastFocus = null;
-  function openDrawer(key) {
-    lastFocus = document.activeElement;
-    state.selected = key;
-    state.detail = null;
-    $('#drawer').hidden = false;
-    $('#scrim').hidden = false;
-    renderDrawer();
-    fetchDetail();
-    render();
-    $('#drawer').querySelector('.x')?.focus();
-  }
-  function closeDrawer() {
-    state.selected = null;
-    state.detail = null;
-    $('#drawer').hidden = true;
-    $('#scrim').hidden = true;
-    render();
-    if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
-  }
-  async function fetchDetail() {
-    const key = state.selected;
-    if (!key) return;
-    try {
-      const r = await fetch('/api/sessions/' + encodeURIComponent(key), { cache: 'no-store' });
-      if (!r.ok) throw new Error(String(r.status));
-      const d = await r.json();
-      if (state.selected === key) {
-        state.detail = d;
-        renderDrawer();
-      }
-    } catch {
-      /* the next update retries */
-    }
-  }
-  let detailTimer = 0;
-  const refreshDetailSoon = () => {
-    if (!state.selected || detailTimer) return;
-    detailTimer = setTimeout(() => { detailTimer = 0; fetchDetail(); }, 1200);
-  };
-
-  function iconFor(status) {
-    return status === 'completed' ? h('span', { class: 'ic done', text: '✓' }) : status === 'in_progress' ? h('span', { class: 'ic act', text: '▶' }) : status === 'cancelled' ? h('span', { class: 'ic pend', text: '–' }) : h('span', { class: 'ic pend', text: '○' });
-  }
-
-  function renderDrawer() {
-    const body = $('#drawer-body');
-    const s = state.detail || state.sessions.get(state.selected);
-    if (!s) return;
-    const st = STATUS[s.status] || STATUS.ended;
-    const section = (name, content, note) => (content ? h('section', { class: 'sec' }, h('h3', { text: name }), content, note ? h('div', { class: 'note', text: note }) : null) : null);
-    const detail = !!state.detail;
-
-    const plan = s.plan.items.length ? h('ul', { class: 'list' }, s.plan.items.map((i) => h('li', null, iconFor(i.status), h('span', { class: 'tx', text: i.content }), h('span')))) : null;
-    const ms = s.milestones && s.milestones.length ? h('ul', { class: 'list' }, [...s.milestones].reverse().map((m) => h('li', null, h('span', { class: 'ic done', text: '◆' }), h('span', { class: 'tx', text: m.text }), h('span', { class: 't', text: clock(m.ts) })))) : null;
-    const tests = s.tests && s.tests.length ? h('ul', { class: 'list' }, [...s.tests].reverse().map((t) => h('li', { title: t.command }, h('span', { class: 'ic ' + (t.status === 'passed' ? 'done' : t.status === 'failed' ? 'bad' : 'pend'), text: t.status === 'passed' ? '✓' : t.status === 'failed' ? '✕' : '·' }), h('span', { class: 'tx', text: `${t.kind}: ${t.summary}${t.durationMs ? ` · ${(t.durationMs / 1000).toFixed(1)}s` : ''}` }), h('span', { class: 't', text: clock(t.ts) })))) : null;
-    const blk = s.blockers && s.blockers.length ? h('ul', { class: 'list' }, [...s.blockers].reverse().map((b) => h('li', null, h('span', { class: 'ic ' + (b.open ? (b.severity === 'blocking' ? 'bad' : 'warn') : 'pend'), text: b.open ? '⚠' : '✓' }), h('span', { class: 'tx', text: `${b.kind}: ${b.text}${b.open ? '' : ' (resolved)'}` }), h('span', { class: 't', text: clock(b.ts) })))) : null;
-    const tl = s.timeline && s.timeline.length ? h('ul', { class: 'list tl' }, [...s.timeline].reverse().slice(0, 80).map((e) => h('li', null, h('span', { class: 'k ' + e.kind, text: e.kind }), h('span', { class: 'tx', text: `${clock(e.ts)}  ${e.text}` })))) : null;
-    const bgItems = s.background && s.background.items.length ? h('ul', { class: 'list' }, s.background.items.map((t) => {
-      const b = BG[t.status] || BG.ended;
-      const took = dur(t.endedAt && t.startedAt ? t.endedAt - t.startedAt : t.status === 'running' && t.startedAt ? Date.now() - t.startedAt : null);
-      const meta = [t.kind === 'monitor' ? 'watch' : null, b.label, t.exitCode != null ? `exit ${t.exitCode}` : null, took].filter(Boolean).join(' · ');
-      return h('li', { title: [t.command, t.lastLine].filter(Boolean).join('\n') },
-        h('span', { class: 'ic ' + b.cls, text: b.glyph }),
-        h('span', { class: 'tx' }, bgName(t), h('span', { class: 'bgm', text: `  ${meta}` }), t.lastLine ? h('span', { class: 'bgo', text: t.lastLine }) : null),
-        h('span', { class: 't', text: clock(t.startedAt) }));
-    })) : null;
-    const files = s.files && s.files.length ? h('ul', { class: 'list' }, s.files.slice(0, 40).map((f) => h('li', null, h('span', { class: 'ic pend', text: '✎' }), h('span', { class: 'tx', text: f }), h('span')))) : null;
-
-    const link = (k) => {
-      const o = state.sessions.get(k);
-      const ost = o ? STATUS[o.status] || STATUS.ended : null;
-      return h('li', null, h('span', { class: 'ic ' + (o && LIVE.has(o.status) ? 'act' : o && o.status === 'completed' ? 'done' : 'pend'), text: ost ? ost.glyph : '·' }),
-        h('button', { class: 'lnk', onclick: () => openDrawer(k), text: o ? title(o) : k }), h('span', { class: 't', text: ost ? ost.label : '' }));
-    };
-    const kidKeys = (state.children.get(s.key) || []).sort(byUrgency).map((k) => k.key);
-    const subList = kidKeys.length ? h('ul', { class: 'list' }, kidKeys.slice(0, 60).map(link)) : null;
-    const parentList = s.parentKey && state.sessions.has(s.parentKey) ? h('ul', { class: 'list' }, link(s.parentKey)) : null;
-
-    const kv = (pairs) => h('dl', { class: 'kv' }, pairs.filter((p) => p[1] != null && p[1] !== '').map(([k, v]) => [h('dt', { text: k }), h('dd', { text: String(v) })]));
-
-    const parts = [
-      h('div', { class: 'dh' },
-        h('div', { class: 'row' },
-          h('span', { class: 'agent ' + s.agent, text: AGENT_NAME[s.agent] || s.agent }),
-          h('span', { class: 'spacer' }),
-          h('span', { class: `pill s-${s.status}` }, h('span', { class: 'g', 'aria-hidden': 'true', text: st.glyph }), st.label),
-          h('button', { class: 'x', onclick: closeDrawer, 'aria-label': 'Close details' }, 'Close ✕'),
-        ),
-        h('h2', { text: title(s) }),
-        s.statusReason ? h('div', { class: 'reason' + (s.status === 'failed' ? ' bad' : ''), text: s.statusReason }) : null,
-      ),
-      section('Started by', parentList),
-      s.task ? h('section', { class: 'sec' }, h('h3', { text: s.subagent ? 'Brief' : 'Task' }), h('div', { class: 'task', text: s.task })) : null,
-      s.finalMessage ? h('section', { class: 'sec' }, h('h3', { text: 'Final message' }), h('div', { class: 'task', text: s.finalMessage })) : null,
-      section(`Plan · ${s.plan.done}/${s.plan.total}`, plan),
-      section(`Subagents · ${kidKeys.length}`, subList, kidKeys.length > 60 ? `Showing 60 of ${kidKeys.length}` : null),
-      section('Blockers', blk, s.unresolvedAtEnd ? `${s.unresolvedAtEnd} issue(s) were still open when this session ended.` : null),
-      section('Tests & checks', tests),
-      section('Milestones', ms),
-      section(`Background commands · ${s.background ? s.background.total : 0}`, bgItems, s.background && s.background.total > s.background.items.length ? `Showing ${s.background.items.length} of ${s.background.total}` : null),
-      section('Files changed', files, s.counts.files > 40 ? `Showing 40 of ${s.counts.files}` : null),
-      section('Where', kv([
-        ['Project', s.project], ['Worktree', s.worktree], ['Branch', s.branch ? s.branch + (s.detached ? ' (detached)' : '') : null], ['Directory', s.cwd],
-        ['PID', s.pid ? `${s.pid}${s.pidConfidence === 'best-effort' ? ' (best effort, matched by start time)' : s.pidConfidence === 'parent' ? ' (the parent session’s process)' : ''}` : 'unknown'],
-        ['Process', s.alive === true ? 'running' : s.alive === false ? 'not running' : 'unknown'],
-      ])),
-      section('Session', kv([
-        [s.subagent ? 'Subagent ID' : 'Session ID', s.subagent ? s.subagent.agentId : s.id],
-        ['Subagent type', s.subagent ? [s.subagent.type, s.subagent.background ? 'background' : 'foreground'].filter(Boolean).join(' · ') : null],
-        ['Workflow run', s.subagent ? s.subagent.workflow : null],
-        ['Mode', [s.kind, s.entrypoint].filter(Boolean).join(' · ')], ['Model', s.model], ['Version', s.version], ['Permissions', s.permissionMode],
-        ['Started', s.startedAt ? new Date(s.startedAt).toLocaleString() : null], ['Last activity', s.lastActivityAt ? new Date(s.lastActivityAt).toLocaleString() : null],
-        ['Tool calls', `${s.counts.tools} (${s.counts.errors} failed)`], ['Turns', s.counts.turns],
-        ['Tokens', s.tokens ? `in ${kfmt(s.tokens.input)} · cached ${kfmt(s.tokens.cacheRead)} · out ${kfmt(s.tokens.output)}` : null],
-        ['Rate limit used', s.tokens && s.tokens.rateUsedPct != null ? s.tokens.rateUsedPct + '%' : null],
-        ['Log file', s.source],
-      ]), s.historyTruncated ? 'This transcript is very large; only its beginning and most recent part were read.' : null),
-      detail ? section('Recent activity', tl) : h('section', { class: 'sec' }, h('div', { class: 'note', text: 'Loading timeline…' })),
-      h('div', { class: 'sec' }, h('div', { class: 'note', text: `Read-only view. Nothing here can send input to or stop this ${s.subagent ? 'subagent' : 'session'}.` })),
-    ];
-    body.replaceChildren(...parts.filter(Boolean)); // replaceChildren would print a literal "null"
   }
 
   // ---- live connection ----
@@ -521,14 +712,14 @@
       state.raw = new Map(d.sessions.map((s) => [s.key, JSON.stringify(s)]));
       state.meta = d.meta;
       schedule();
-      if (state.selected) refreshDetailSoon();
+      if (P.isOpen()) P.refresh();
     });
     es.addEventListener('session', (e) => {
       const s = JSON.parse(e.data);
       state.sessions.set(s.key, s);
       state.raw.set(s.key, e.data);
       schedule();
-      if (state.selected === s.key) refreshDetailSoon();
+      if (P.isOpen() && (P.current() === s.key || s.parentKey === P.current())) P.refresh(); // its detail, or its subagents list
     });
     es.addEventListener('remove', (e) => {
       const k = JSON.parse(e.data).key;
@@ -536,24 +727,103 @@
       state.raw.delete(k);
       schedule();
     });
-    es.addEventListener('meta', (e) => { state.meta = JSON.parse(e.data); renderBanner(); });
+    es.addEventListener('meta', (e) => { state.meta = JSON.parse(e.data); schedule(); }); // the desks' "Shared with team" tag reads it
   }
 
   // ---- wiring ----
+  const typing = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
   $('#q').addEventListener('input', (e) => { state.q = e.target.value; schedule(); });
   $('#project').addEventListener('change', (e) => { state.project = e.target.value; savePref('project', state.project); schedule(); });
-  $('#agent').addEventListener('change', (e) => { state.agent = e.target.value; schedule(); });
-  $('#group').addEventListener('change', (e) => { state.group = e.target.value; schedule(); });
-  $('#subs').value = state.subs;
-  $('#subs').addEventListener('change', (e) => { state.subs = e.target.value; savePref('subs', state.subs === 'show' ? '' : state.subs); schedule(); });
-  $('#scrim').addEventListener('click', closeDrawer);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.selected) closeDrawer(); });
-  // keep "5s ago" labels moving without re-rendering the whole page
+  $('#agent').value = state.agent;
+  $('#agent').addEventListener('change', (e) => { state.agent = oneOf(e.target.value, Object.keys(AGENT_NAME)); savePref('agent', state.agent); schedule(); });
+  $('#group').value = state.group;
+  $('#group').addEventListener('change', (e) => setGroup(e.target.value));
+  for (const b of document.querySelectorAll('.switch [data-view]')) b.addEventListener('click', () => setView(b.dataset.view));
+  // The Filters menu closes on a click outside it.
+  document.addEventListener('click', (e) => {
+    const f = $('#filters');
+    if (f.open && !f.contains(e.target)) f.open = false;
+  });
+
+  // ---- keyboard ----
+  /** Moves focus to the next (+1) or previous (-1) desk or card; from elsewhere, to the first or last. */
+  function moveFocus(step) {
+    const list = tiles();
+    if (!list.length) return;
+    const at = list.findIndex((n) => n.contains(document.activeElement));
+    const next = at < 0 ? list[step > 0 ? 0 : list.length - 1] : list[Math.min(list.length - 1, Math.max(0, at + step))];
+    next.focus();
+  }
+  function clearSearch() {
+    const q = $('#q');
+    q.value = '';
+    state.q = '';
+    if (document.activeElement === q) q.blur();
+    schedule();
+  }
+  // / search · j k (or the arrows, on a desk or card) move · Enter opens (the tile's own handler) ·
+  // Esc closes the panel, the Filters menu, or clears search · f c switch Floor/Cards. While the
+  // panel is open only Esc acts here (the panel traps Tab itself).
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
+    if (e.key === 'Escape') {
+      if (P.isOpen()) P.close();
+      else if ($('#filters').open) { $('#filters').open = false; $('#filters > summary').focus(); }
+      else if (e.target === $('#q') || state.q) clearSearch();
+      else return;
+      e.preventDefault();
+      return;
+    }
+    if (P.isOpen() || typing(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+    const onTile = tiles().some((n) => n === e.target);
+    switch (e.key) {
+      case '/': $('#q').focus(); break;
+      case 'j': moveFocus(1); break;
+      case 'k': moveFocus(-1); break;
+      case 'ArrowDown': if (!onTile) return; moveFocus(1); break;
+      case 'ArrowUp': if (!onTile) return; moveFocus(-1); break;
+      case 'f': setView('floor'); break;
+      case 'c': setView('cards'); break;
+      default: return;
+    }
+    e.preventDefault();
+  });
+
+  // ---- legend: the agents' robots ----
+  for (const slot of document.querySelectorAll('.legend [data-agent]')) slot.replaceChildren(globalThis.AMRobot.make(document, { agent: slot.dataset.agent, state: 'run', size: 'xs' }));
+
+  // keep "5 s ago" labels moving without re-rendering the whole page
   setInterval(() => {
     const now = Date.now();
-    for (const t of document.querySelectorAll('time.ago')) t.textContent = ago(Number(t.dataset.ts) || 0, now);
+    for (const t of document.querySelectorAll('time.ago')) t.textContent = agoText(Number(t.dataset.ts) || 0, now);
+    for (const t of document.querySelectorAll('time.el')) {
+      const d = V.dur(now - Number(t.dataset.ts));
+      if (d && t.textContent !== d) t.textContent = d;
+    }
+    // A line that crossed the quiet threshold (or came back) between server pushes: render once.
+    let flipped = false;
+    let inPanel = false;
+    for (const l of document.querySelectorAll('.bgl[data-lo]')) {
+      if (l.closest('[hidden]')) continue; // a closed drawer or hidden tile is not rebuilt, so it must not keep asking
+      if (V.quietFlipped(Number(l.dataset.lo), l.dataset.quiet === '1', now, stallMs())) {
+        flipped = true;
+        if (l.closest('#drawer')) inPanel = true;
+      }
+    }
+    if (flipped) { schedule(); if (inPanel && P.isOpen()) P.refresh(); }
+    for (const q of document.querySelectorAll('.q[data-lo]')) {
+      const d = V.quietText(Number(q.dataset.lo), now, stallMs());
+      if (d && q.textContent !== d) q.textContent = d;
+    }
   }, 1000);
 
+  P.connect({
+    session: (key) => state.sessions.get(key) || null,
+    children: (key) => state.children.get(key) || [],
+    stallMs,
+    onChange: render, // the open session's desk or card is marked selected
+  });
+  buildSummary();
   render();
   connect();
 })();

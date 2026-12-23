@@ -9,31 +9,89 @@ It lives outside every project repository and has **no dependencies** (Node 22+;
 ```powershell
 node src/index.js            # then open http://127.0.0.1:4317
 node src/index.js --once     # print a JSON snapshot and exit
-npm test                     # 49 tests, no network, no real session data
+npm test                     # no network, no real session data
 ```
 
 ## What you see
 
-Per session: agent, status, name/task, project → worktree → **branch**, **PID**, current activity,
-plan progress (the agent's own todo/plan list), last test/lint/build result, open blockers, token/context
-use, last activity. Click a card for the full plan, milestones, tests, blockers, changed files and a
-timeline.
+![The Floor view: a room per project, a desk and a robot per session, a needs-you banner above](../docs/images/monitor-floor.png)
 
-Claude **subagents** (the Agent tool, background or not, and workflow agents) get a card of their own, placed right
-after the session that started it and marked *subagent* with "↳ from <parent>". The parent's card says how many of its
-subagents are running, and its detail lists them; a subagent's detail links back to its parent. **Show / Hide
-subagents** in the toolbar hides them all.
+**Floor** (the default) gives each project a room. Every session sits at a desk with a robot, a one-line speech
+bubble ("Asking you", "Doing now", "What went wrong") and, when it has a plan, a progress bar. Idle and finished
+sessions go on a shelf at the bottom of the room as small robots; click **show** to see them as desks. **Cards** is the
+same sessions as a grouped list of cards (switch in the top right, or press `f` or `c`). Both have a summary row
+(Needs you, Working, Failed, Idle, Finished: click one to filter), and a banner at the top that lists the sessions
+waiting for you, each with an **Open session** button.
 
-**Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) stay on the card of the
-session or subagent that started them: "N commands running" (and "N failed"), with up to three running ones under the
-current activity, each with its age and the last line it printed. The detail lists all of them with status, exit code
-and duration. A long-running dev server does not keep a card "running": the card's status is unchanged by them.
+![Cards view](../docs/images/monitor-cards.png)
+
+Orange robots are Claude Code, teal robots are Codex; small robots are helpers (subagents). The robot's pose says
+what the session is doing, and the state is always written in words next to it too:
+
+| Word | Pose |
+|---|---|
+| **Needs you** | waves one arm; a question is open or an edit/read looks like it is waiting for approval |
+| **Working** | blinks and types with both arms |
+| **Stuck** | still, eyes half-closed, orange body: a turn is open but the transcript has been silent for `--stall-minutes` |
+| **Failed** | red body, crossed-out eyes (also shown as **Stopped** when the process died mid-turn) |
+| **Idle** | faded, waiting for the next prompt |
+| **Done** | smiling; the session finished or ended |
+
+Motion stops when your system asks for reduced motion.
+
+Click a desk or card (or focus it and press `Enter`) to open the detail panel with the full story:
+
+![The detail panel on a failed session](../docs/images/monitor-panel.png)
+
+Per session the panel shows what went wrong or what it is doing, the task, blockers, tests and checks, milestones,
+the plan, changed files, and where it runs (project, worktree, branch, directory, PID), plus its subagents and
+background commands.
+
+**Keyboard**
+
+| Key | Does |
+|---|---|
+| `/` | search sessions, branches and tasks |
+| `j` / `k` (or the arrow keys on a desk or card) | move to the next / previous desk or card |
+| `Enter` | open the focused session's panel |
+| `Esc` | close the panel or the Filters menu, or clear the search |
+| `f` / `c` | Floor view / Cards view |
+
+**Try it without real sessions:** `npm run demo` (in `monitor/`) starts the monitor on made-up sessions of two
+invented projects, `acme-shop` and `atlas-api`, on http://127.0.0.1:4398, and reads nothing of yours. See
+`demo/README.md`.
+
+Claude **subagents** (the Agent tool, background or not, and workflow agents) get an entry of their own, shown
+with the session that started it and marked as a helper. The parent's card says how many of its
+subagents are running, and its detail lists them; a subagent's detail links back to its parent. On the Floor they
+sit as small helper robots by their parent's desk.
+
+**Background commands** (Bash or PowerShell run with `run_in_background`, and Monitor watches) belong to the session or
+subagent that started them. Its desk and card show up to two lines for the running ones, newest first, then "+N more".
+Each line has the command's name, a live elapsed time, and then one of: a progress bar with its text, shown only when
+the command's output prints a clear count or percentage (such as `45/120` or `60%`; never estimated); otherwise, once the
+output file has not changed for `stallMinutes` (default 10), "no output for N min"; otherwise the latest output line.
+Monitor watches never show the quiet note. The card also keeps the "N commands failed" tag when any exited non-zero in
+the last hour. Open the detail panel for the full list under "Background commands", each with its status, exit code,
+duration, start time and the same line. None of this changes the session's status: a long-running dev server does not
+keep a desk or card "running", and a quiet command is information only.
 
 Updates arrive over Server-Sent Events; the layout is responsive and follows light/dark mode.
 
-Statuses: **running**, **waiting** (needs you: a question is open, or an edit/read has been pending
-long enough to look like an approval prompt), **stalled** (a turn is open but the transcript has been
-silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupted** (process died mid-turn), **ended**.
+The raw `status` values in the API (`/api/sessions`) are: **running**, **waiting** (needs you: a question is open, or
+an edit/read has been pending long enough to look like an approval prompt), **stalled** (a turn is open but the
+transcript has been silent for `--stall-minutes`), **idle**, **completed**, **failed**, **interrupted** (process died
+mid-turn) and **ended**. The page shows them as the words above, in this order of precedence:
+
+| API status | Shown as |
+|---|---|
+| `failed` | Failed |
+| `interrupted` | Failed (labelled **Stopped**) |
+| `completed`, `ended` | Done |
+| `waiting`, or any other live status with an open blocking blocker | Needs you |
+| `running` | Working |
+| `stalled` | Stuck |
+| `idle` (and anything else) | Idle |
 
 ## Where the data comes from
 
@@ -89,8 +147,9 @@ monitor sends to it only when its config file has a `report` block, and only ses
   subagent type, start and last activity times, current activity text, plan (up to 30 items), the last 6 milestones,
   the last test result, up to 6 open blockers, token counts and background command counts. Session keys are hashed.
 * **What never is:** local paths, the PID, later prompts, final messages, the timeline, changed files, the output of
-  background commands, the detail view. Every text sent is redacted, and paths in it are rewritten (`<repo>`, `~`,
-  `…/last/two`); the OS user name becomes `<user>`.
+  background commands, the detail view. Every text sent goes through the redactor below, and paths in it are rewritten
+  (`<repo>`, `~`, `…/last/two`); the OS user name becomes `<user>`. Redaction is pattern matching: a secret in a form
+  it does not know can still be sent inside a command or an error line.
 * **Be aware:** a blocker's text, and the status reason while a blocker is open, is the first line of a failed tool's
   error (up to 240 characters). The test result's summary and command are sent too. Paths under your home folder keep
   their folder names after `~`, so text can name other folders there.
@@ -107,8 +166,10 @@ Transcripts contain whatever the agent saw, including `.env` files and tokens.
 * Binds to `127.0.0.1` only; a non-loopback `--host` is refused unless you pass `--allow-remote`.
 * Requests whose `Host` is not a loopback name get `403` (DNS-rebinding guard); no CORS headers.
 * Strict CSP (`default-src 'none'`, scripts/styles from self); the UI renders with `textContent`, never `innerHTML`.
-* Everything extracted from logs is truncated and run through a redactor (API keys, bearer tokens, JWTs,
-  `password=`/`token=` pairs, credentialed connection strings) before it is stored or served. Redaction is
+* Everything extracted from logs is truncated and run through a redactor (API keys and tokens in the common formats
+  of Anthropic, OpenAI, GitHub, GitLab, npm, Hugging Face, Google, AWS, Slack and Stripe; private keys; JWTs;
+  `Authorization` headers; `password=`/`token=` pairs and `--password`/`--api-key`-style flags; `curl -u`, `mysql -p`
+  and credentials in URLs) before it is stored or served. Redaction is
   best-effort pattern matching, not a guarantee: treat the dashboard as sensitive.
 
 ## Configuration
@@ -140,7 +201,8 @@ src/server.js         HTTP, SSE, static files, security headers
 src/adapters/         claude.js, codex.js — log records → common session state
 src/session.js        session state, tool lifecycle, blockers/tests/milestones, status derivation
 src/{tail,git,procs,plan,testparse,util,config}.js
-public/               index.html, app.js, style.css (no build step)
+public/               index.html, app.js, ui.js, panel.js, style.css, shared/ (view logic, robot, tokens); no build step
+demo/                 made-up sessions for `npm run demo`
 test/                 node:test suites over synthetic fixtures
 ```
 

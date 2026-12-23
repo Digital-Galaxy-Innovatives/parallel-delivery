@@ -15,10 +15,21 @@ check_command: npm run check
 
 setup_command:                      # optional: run in a fresh worktree before check_command (for example npm ci)
 
-# Agent tools taking part: scripts/preflight checks each before stories start (references/preflight.md)
+# Agent tools taking part: the skill's scripts/preflight checks each before stories start (its references/preflight.md)
 agents: claude, codex               # tool or tool:model, comma-separated; a tool may be listed once per model
 # agent_command_codex: codex exec --sandbox workspace-write -m {model}   # how to run a tool unattended; needed for unknown tools
+usage_limit: 90                     # switch at this percent (50–100); 100 disables early switching
 preflight_timeout_seconds: 180      # how long one probe run may take
+
+# Merging into the working branch (scripts/wait-and-merge)
+merge_method: squash                # squash | merge | rebase: whichever the repository allows
+checks_timeout_minutes: 60          # stop waiting for a pull request's checks, or for another merge's check, after this long
+review_record: required             # required | off: check for a "Review: pass at <commit>" comment before merging
+# A database of its own for each working-branch check after a merge (references/merge-and-deploy.md); leave the prefix empty for none
+check_database_prefix:              # for example myapp_test_merge: each check gets myapp_test_merge_<pr>
+check_database_variable: TEST_DATABASE_URL       # the variable the check reads its test database's address from
+check_database_from: TEST_DATABASE_URL DATABASE_URL   # the first one set (environment, else .env) gives server and login
+check_database_drop_command:        # drops the database named in check_database_variable, for example npm run db:drop-test
 
 # Who merges
 merge_working_branch_by: coordinator   # coordinator (the agent that coordinates, after review) | people
@@ -46,6 +57,12 @@ owner_reviews:
   - security and permissions
   - anything that reads real client data
   - servers
+# Paths checked by scripts/release-check before releasing into release_branch (ending in / for a folder, * within one name)
+owner_review_paths:
+  - src/auth/
+  - src/shared/*Guard*.ts
+  - config/server.*
+owner_approved_label: owner-approved   # label the product owner puts on merged pull requests they have reviewed
 
 # Data
 real_data_allowed_in: nowhere       # for example: local database and test server, never in git

@@ -32,6 +32,22 @@ medium: docs-only re-check." The session that gets the brief uses exactly that a
 
 The most capable model is not the safe default: on a small job it spends the user's credits and time for nothing.
 
+## Check usage before assigning a job
+
+- Run `scripts/usage.sh` or `scripts/usage.ps1` before every build, review, and check. Give work to an eligible
+  agent that is `ok`, or `unknown` with no recent limit hit. Within the job's model requirements, prefer the agent
+  with the most room left in its tighter window. See `references/preflight.md` for the output and setup.
+- For Claude, prefer usage reported by the coordinator's harness, such as Claude desktop's `get_usage`. Apply
+  `usage_limit` to the 5-hour and all-models weekly windows for the whole tool, and to each model's weekly window
+  for that model. Use the local file when the harness has no reading. An active 5-hour or session limit hit in a
+  transcript still applies. A weekly limit message is not counted, because it does not say which model it is for.
+- If the coordinator's own tool is `over`, it keeps planning, briefing, reading results, and merging, and delegates
+  all new builds, reviews, and checks. Let jobs already running finish.
+- If every agent is `over`, start no new jobs. Tell the user the earliest reset time and which stories are waiting.
+  Recheck usage at that reset and resume as soon as an eligible agent has room.
+- Record a usage-driven switch in the brief and pull request, for example, “Agent: Codex, because Claude is at 91%
+  of its weekly window until Dec 16 at 08:30 UTC.”
+
 ## Keep the review independent
 
 The reviewer is never the session that built the change. Where a second tool or model is available, the coordinator
@@ -42,6 +58,6 @@ may give the review to it, so the reading is its own.
 - **A model is refused.** First check the tool is up to date: an old version often does not know a newer model.
   Updating a tool needs the user's yes. If a current version still refuses the model, ask the user. Never switch to
   another model without saying so in the brief or the pull request.
-- **Out of credits or quota.** Stop that step; do not retry it in a loop. Give the job to another available tool or a
-  fresh session, with the same brief and none of the coordinator's conclusions. The pull request says which tool did
+- **Out of credits or quota.** Stop that step; do not retry it in a loop. Recheck usage and give the job to another
+  eligible tool or model, with the same brief and none of the coordinator's conclusions. The pull request says which tool did
   the review and why it changed.
