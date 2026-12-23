@@ -146,6 +146,11 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
     },
     deploy: async (a) => {
       if (dryRun) { say(`deploy ${short(a.sha)}`); return; }
+      if (!gh.catchUp(s.cfg.working_branch)) {
+        say(`deploy ${short(a.sha)}: not started`);
+        refused.push(`deploy of ${short(a.sha)}: this checkout of ${s.cfg.working_branch} cannot be brought up to it.`);
+        return;
+      }
       // Recorded before the command runs, so a pass that dies here does not deploy the commit twice.
       state.deployTriedSha = a.sha;
       writeStatus(true);
@@ -160,6 +165,11 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
       // 4: merged, and the working branch was not checked here.
       if (r.code === 0 || r.code === 4) {
         state.lastMergeAt = Date.now();
+        const story = s.prs.find((x) => x.number === a.pr)?.story;
+        if (stories.inReview.includes(story)) {
+          stories.inReview = stories.inReview.filter((n) => n !== story);
+          stories.done.push(story);
+        }
         say(`merge #${a.pr}: merged`);
       } else {
         say(`merge #${a.pr}: refused (exit ${r.code})`);
@@ -192,8 +202,9 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
       const line = `start ${b.kind} for #${a.issue}: ${b.tool} ${b.model} on ${a.server} (attempt ${b.attempt})`;
       if (dryRun) { say(line); return; }
       if (a.claim) {
-        gh.assign(a.issue, s.me);
+        // Labels first: a pass that dies here must not leave an assigned story that looks like a person's.
         gh.addLabels(a.issue, ['fleet', 'in-progress']);
+        gh.assign(a.issue, s.me);
         const now = gh.issue(a.issue).assignees.map((x) => x.login);
         if (now.length !== 1 || now[0] !== s.me) {
           say(`#${a.issue}: someone else claimed it, nothing started`);

@@ -95,6 +95,9 @@ function connect(root) {
     headRuns: (sha) => json(['api', `${REPO}/actions/runs?head_sha=${sha}&per_page=100`]).workflow_runs,
 
     fetch: () => git('fetch', '-q', '--prune', 'origin'),
+    // What deploy_command finds in this checkout is the commit being deployed. False when it cannot be.
+    catchUp: (branch) => git('branch', '--show-current').trim() !== branch
+      || run('git', ['merge', '-q', '--ff-only', `origin/${branch}`], { cwd: root }).code === 0,
     head: (branch) => git('rev-parse', '--verify', `refs/remotes/origin/${branch}`).trim(),
     remoteBranches: () => git('for-each-ref', 'refs/remotes/origin', '--format=%(refname:strip=3)').split('\n').filter((b) => b && b !== 'HEAD'),
     changedFiles: (base, branch) => git('diff', '--name-only', '-z', `origin/${base}...origin/${branch}`).split('\0').filter(Boolean),

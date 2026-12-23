@@ -119,11 +119,11 @@ function statusIssue(issues, me) {
     .sort((a, b) => a.number - b.number)[0] || null;
 }
 
-// The open issues whose comments can matter.
-function wanted(issues, me) {
+// The open issues whose comments can matter: named are those a pull request or a branch points to.
+function wanted(issues, me, named) {
   const status = statusIssue(issues, me);
   return issues.filter((i) => !i.pull_request && i.comments > 0
-    && (i.number === status?.number || i.assignees.length || i.labels.some((l) => RELEVANT.includes(l.name)))).map((i) => i.number);
+    && (i.number === status?.number || named.has(i.number) || i.assignees.length || i.labels.some((l) => RELEVANT.includes(l.name)))).map((i) => i.number);
 }
 
 function snapshot(raw, cfg, now) {
@@ -236,13 +236,24 @@ function read(gh, cfg, now) {
   const me = gh.me();
   const issues = gh.openIssues();
   const prs = gh.openPrs();
+  const remoteBranches = gh.remoteBranches();
+  const pattern = patternRegex(cfg.branch_pattern);
+  const named = new Set([...prs.map((p) => storyOf(p.headRefName, p.body, [], cfg.branch_pattern)),
+    ...remoteBranches.map((b) => Number(pattern.exec(b)?.[1]))]);
   const comments = {};
-  for (const n of [...wanted(issues, me), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
+  for (const n of [...wanted(issues, me, named), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
   const head = gh.head(cfg.working_branch);
   const raw = { me, issues, comments, prs, head, merged: gh.mergedPrs(cfg.working_branch), jobRuns: gh.jobRuns(), headRuns: gh.headRuns(head),
-    remoteBranches: gh.remoteBranches(), lock: readLock(gh.lockFile()) };
+    remoteBranches, lock: readLock(gh.lockFile()) };
   const s = snapshot(raw, cfg, now);
-  s.changes = storyBranches(s).map((b) => ({ ...b, files: gh.changedFiles(cfg.working_branch, b.branch) }));
+  s.changes = storyBranches(s).flatMap((b) => {
+    try {
+      return [{ ...b, files: gh.changedFiles(cfg.working_branch, b.branch) }];
+    } catch {
+      s.bad.push(`The branch of #${b.story} cannot be compared with ${cfg.working_branch}: the overlap watch leaves it out.`);
+      return [];
+    }
+  });
   return s;
 }
 

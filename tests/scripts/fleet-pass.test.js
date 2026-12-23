@@ -377,6 +377,36 @@ describe('room, cards and the lock', () => {
     assert.deepEqual(left(NOW - MIN), []);
   });
 
+  test('the newest run of a job is the one that counts', () => {
+    const run = (id, status) => ({ workflow: 'fleet-review', id, status, conclusion: status === 'completed' ? 'failure' : null, pr: 34, head: HEAD });
+    // Newest first, as GitHub lists them.
+    assert.equal(pass(snapshot({ prs: [pr(34)], runs: [run(2, 'in_progress'), run(1, 'completed')] })).of('review').length, 0);
+    const build = (id, status) => ({ workflow: 'fleet-build', id, status, conclusion: status === 'completed' ? 'failure' : null, brief: 101, issue: 12 });
+    // Briefed an hour ago: inside the job's time limit.
+    const r = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12, { at: NOW - HOUR })], runs: [build(2, 'in_progress'), build(1, 'completed')] }));
+    assert.equal(r.actions.length, 0);
+  });
+
+  test('a story taken back from the fleet keeps its pull requests', () => {
+    const r = pass(snapshot({ issues: [issue(12, { assignees: ['someone'] })], briefs: [brief(101, 12), brief(102, 12, { attempt: 2 })],
+      results: [done(101), done(102)], remoteBranches: ['feature/x-12-thing-a1', 'feature/x-12-thing-a2'],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', mergeable: 'CONFLICTING', reviews: [review('pass')] })] }));
+    assert.deepEqual(types(r), ['comment']);
+  });
+
+  test('a story with a merged or open pull request is not waiting for a build', () => {
+    const r = pass(snapshot({ issues: [ready(12), ready(13)], merged: [{ number: 34, branch: 'b', story: 12, mergedAt: NOW }],
+      prs: [pr(35, { story: 13, reviews: [review('pass')], checks: [] })] }));
+    assert.deepEqual(Object.keys(r.state.waits.since).filter((k) => k.startsWith('build:')), []);
+  });
+
+  test('a cancelled check is said, not fixed', () => {
+    const r = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', checks: [{ name: 't', state: 'cancel', url: '' }], reviews: [review('pass')] })] }));
+    assert.deepEqual(types(r), []);
+    assert.match(r.notes.join(' '), /#34.*cancelled/);
+  });
+
   test('a person\'s assignment on a fleet story ends the pass\'s work on it', () => {
     const r = pass(snapshot({ issues: [fleetIssue(12, { assignees: ['fleet-bot', 'someone'] })], briefs: [brief(101, 12)], results: [done(101, 'failed')] }),
       { retries: [{ issue: 12, again: true, note: 'x' }] });
@@ -440,6 +470,20 @@ describe('what GitHub\'s answers become', () => {
         { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'ci', detailsUrl: 'https://example.invalid/1' },
         { __typename: 'StatusContext', context: 'other', state: 'PENDING', targetUrl: 'javascript:x' }] }] })).prs[0].checks;
     assert.deepEqual(checks.map((c) => [c.name, c.state, c.url]), [['test', 'pass', 'https://example.invalid/1'], ['other', 'pending', '']]);
+  });
+
+  test('the claim of a story that only a pull request names is read, and a branch git cannot compare is passed over', () => {
+    const asked = [];
+    const gh = { fetch() {}, me: () => 'fleet-bot', openIssues: () => [ghIssue(12, { comments: 1 }), ghIssue(14, { comments: 1 })],
+      openPrs: () => [{ number: 34, headRefName: 'feature/aa-12-x', headRefOid: HEAD, baseRefName: 'dev', body: '' },
+        { number: 35, headRefName: 'other', headRefOid: HEAD, baseRefName: 'dev', body: 'Fixes #14' }],
+      comments: (n) => { asked.push(n); return []; }, head: () => SHA, mergedPrs: () => [], jobRuns: () => [], headRuns: () => [],
+      remoteBranches: () => ['dev', 'feature/aa-12-x', 'other'], lockFile: () => 'no-such-lock',
+      changedFiles: (base, branch) => { if (branch === 'other') throw new Error('no merge base'); return ['a.js']; } };
+    const s = h.load('board').read(gh, h.settings(), NOW);
+    assert.ok(asked.includes(12) && asked.includes(14), asked.join());
+    assert.deepEqual(s.changes, [{ story: 12, branch: 'feature/aa-12-x', files: ['a.js'] }]);
+    assert.match(s.bad.join(' '), /#14/);
   });
 
   test('a file claimed on the issue is read from the claim comment, not from the pass\'s own briefs', () => {

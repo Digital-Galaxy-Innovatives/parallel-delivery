@@ -41,16 +41,19 @@ function offered(s) {
 const serverOf = (runner) => runner[runner.length - 1];
 const runnerOf = (server) => ['self-hosted', server];
 
+// GitHub lists runs newest first, and one job may have several.
+const newest = (runs) => runs.reduce((a, r) => (a && a.id > r.id ? a : r), undefined);
+
 function jobState(s, b) {
   const result = s.results.filter((r) => r.brief === b.id).pop();
   if (result) return result.outcome;
-  const run = s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === b.id).pop();
+  const run = newest(s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === b.id));
   if (!run) return s.now - b.at < GRACE ? 'running' : 'lost';
   if (run.status !== 'completed') return s.now - b.at > s.cfg.jobTimeout * MIN ? 'timedout' : 'running';
   return run.conclusion === 'success' ? 'done' : 'lost';
 }
 
-const reviewRun = (s, number, head) => s.runs.filter((r) => r.workflow === 'fleet-review' && r.pr === number && r.head === head).pop();
+const reviewRun = (s, number, head) => newest(s.runs.filter((r) => r.workflow === 'fleet-review' && r.pr === number && r.head === head));
 function reviewRunning(s, number, record) {
   const run = reviewRun(s, number, record.head);
   return run ? run.status !== 'completed' : s.now - record.at < GRACE;
@@ -126,9 +129,10 @@ function waits(s) {
     total[kind] = [n + 1, minutes + Math.max(0, Math.round(ms / MIN))];
   };
   const waiting = new Map();
+  const taken = new Set([...s.prs, ...s.merged].map((p) => p.story));
   const merged = new Map(s.merged.map((m) => [`merge:${m.number}`, m.mergedAt]));
   for (const i of s.issues) {
-    if (has(i, 'agent-ready') && !i.assignees.length && !stopped(i)) waiting.set(`build:${i.number}`, true);
+    if (has(i, 'agent-ready') && !i.assignees.length && !stopped(i) && !taken.has(i.number)) waiting.set(`build:${i.number}`, true);
   }
   for (const p of s.prs.filter((x) => x.base === s.cfg.working_branch && !x.fork)) {
     if (!verdict(p)) waiting.set(`review:${p.number}:${short(p.head)}`, true);
@@ -210,7 +214,7 @@ function plan(s, answer) {
   // Cleanup: stale attempts and claims that never got a brief.
   const closing = new Set();
   for (const story of stories) {
-    if (OWNERS.some((l) => has(story.issue, l))) continue;
+    if (!story.driven || OWNERS.some((l) => has(story.issue, l))) continue;
     const old = [...new Set(story.briefs.filter((b) => b.attempt < story.current).map((b) => b.branch))];
     const newest = pushedBranch(s, story)?.attempt ?? 0;
     for (const p of s.prs.filter((x) => !x.fork && old.includes(x.branch))) {
@@ -271,9 +275,13 @@ function plan(s, answer) {
   // A person's conflicting branch: said once per head commit.
   for (const p of s.prs) {
     const story = p.story === null ? null : storyOf(p.story);
-    if (p.mergeable !== 'CONFLICTING' || p.base !== s.cfg.working_branch || closing.has(p.number) || (story && story.branch === p.branch)) continue;
+    if (p.mergeable !== 'CONFLICTING' || p.base !== s.cfg.working_branch || closing.has(p.number) || (story?.driven && story.branch === p.branch)) continue;
     const body = `This branch conflicts with ${code(s.cfg.working_branch)} at ${short(p.head)}: merge ${code(s.cfg.working_branch)} into it and resolve the conflict.`;
     if (!p.own.includes(body)) actions.push({ type: 'comment', issue: p.number, body, why: 'conflict' });
+  }
+
+  for (const p of s.prs.filter((x) => x.checks.some((c) => c.state === 'cancel') && !x.checks.some((c) => c.state === 'fail'))) {
+    notes.push(`A check of #${p.number} was cancelled: it is neither merged nor fixed until the check runs again.`);
   }
 
   // Fixes and retries.
@@ -291,7 +299,7 @@ function plan(s, answer) {
       from: pushedBranch(s, story)?.branch ?? s.cfg.working_branch, tool: null, model: null, effort, runner: null, counts }, text, place);
   }
   const sameAttempt = (story, kind, counts, effort) => ({ issue: story.issue.number, attempt: story.current, kind, branch: story.branch,
-    from: s.cfg.working_branch, tool: null, model: null, effort, runner: null, counts });
+    from: story.branch, tool: null, model: null, effort, runner: null, counts });
   const noPlace = (n) => notes.push(`#${n} waits: no current server has room and allowance for it.`);
 
   for (const story of stories) {
@@ -313,7 +321,7 @@ function plan(s, answer) {
     if (['failed', 'lost', 'timedout'].includes(story.state)) {
       if (pr && verdict(pr) === 'pass' && checksGreen(pr) && pr.mergeable === 'MERGEABLE') continue;
       if (story.state === 'timedout') {
-        const run = s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === last.id).pop();
+        const run = newest(s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === last.id));
         actions.push({ type: 'cancel-run', id: run.id, issue: n });
       }
       if (story.used >= s.cfg.maxAttempts) { attention(n, `The job failed, timed out or was lost after ${story.used} attempt(s).`); continue; }

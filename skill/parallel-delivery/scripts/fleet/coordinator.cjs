@@ -113,7 +113,8 @@ function prompt(s, asked) {
   const data = {
     workingBranch: s.cfg.working_branch,
     available: offered(s).map(({ tool, model, server }) => ({ tool, model, server })),
-    inProgress: s.changes.map(({ story, files }) => ({ issue: story, files: files.slice(0, 50) })),
+    inProgress: s.issues.filter((i) => i.assignees.length || s.prs.some((p) => p.story === i.number)).map((i) => ({ issue: i.number,
+      title: i.title, claimed: i.claimed, files: s.changes.filter((c) => c.story === i.number).flatMap((c) => c.files).slice(0, 50) })),
     start: [], fixes: [], retries: [], reviews: [],
   };
   const included = { start: [], fixes: [], retries: [], reviews: [] };
@@ -129,7 +130,13 @@ function prompt(s, asked) {
 }
 
 async function ask(agent, text, { cwd, env = process.env, timeoutMs = 5 * 60000 }) {
-  const r = await runLong([...command(agent.tool), ...COMMANDS[agent.tool](agent.model, text)], { cwd, env, timeoutMs });
+  let program;
+  try {
+    program = command(agent.tool);
+  } catch (e) {
+    return { error: e.message };
+  }
+  const r = await runLong([...program, ...COMMANDS[agent.tool](agent.model, text)], { cwd, env, timeoutMs });
   if (r.timedOut) return { error: `the coordinator did not answer within ${Math.round(timeoutMs / 1000)} seconds` };
   if (r.code !== 0) return { error: `the coordinator ${agent.tool} failed (${r.error || `exit ${r.code}`})` };
   return { text: r.stdout };

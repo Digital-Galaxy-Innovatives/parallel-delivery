@@ -89,7 +89,9 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     const r = await p.run();
     assert.equal(r.code, 0, r.all);
     const log = p.gh();
-    assert.match(log, /api -X POST repos\/\{owner\}\/\{repo\}\/issues\/12\/assignees -f assignees\[\]=fleet-bot/);
+    // Labelled first: a pass that dies in between must not leave a story that looks like a person's.
+    assert.ok(log.indexOf('issues/12/labels -f') < log.indexOf('issues/12/assignees -f'), log);
+    assert.match(log,/api -X POST repos\/\{owner\}\/\{repo\}\/issues\/12\/assignees -f assignees\[\]=fleet-bot/);
     assert.match(log, /issues\/12\/labels -f labels\[\]=fleet -f labels\[\]=in-progress/);
     assert.match(log, /issues\/12\/comments -f body=<!-- fleet:brief \{"issue":12,"attempt":1,"kind":"build"/);
     assert.match(log, /workflow run fleet-build\.yml -f issue=12 -f attempt=1 -f kind=build -f tool=codex -f model=model-b -f effort=high -f runner=\["self-hosted","one"\] -f brief=900 -f branch=feature\/fleet-12-story-12-a1 -f from=dev/);
@@ -229,6 +231,17 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.equal(r.code, 0, r.all);
     assert.ok(!fs.existsSync(lock));
     assert.match(statusBody(p.gh()), /A stale check lock \(#7, process 999999999\) was removed/);
+  });
+
+  test('a checkout on the working branch is brought up to the commit before it is deployed', async (t) => {
+    const p = using(t, { board: {} });
+    p.advanceRemote('later.txt');
+    const head = p.git('ls-remote', 'origin', 'refs/heads/dev').slice(0, 40);
+    p.setBoard({ headRuns: [ciRun(head)] });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.equal(p.git('rev-parse', 'HEAD').trim(), head);
+    assert.equal(statusState(statusBody(p.gh())).deployedSha, head);
   });
 
   test('a failed deploy is tried once per commit and put in the status comment', async (t) => {
