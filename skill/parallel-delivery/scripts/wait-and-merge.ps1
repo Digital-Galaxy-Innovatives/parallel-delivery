@@ -6,8 +6,9 @@ param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [swit
   [Parameter(ValueFromRemainingArguments)][string[]]$Extra)
 $ErrorActionPreference = 'Stop'
 function Stop-With([string]$Message, [int]$Code = 1) { [Console]::Error.WriteLine($Message); exit $Code }
-if ($Extra -and -not $Help) {
-  if (-not $Pr -or $Extra[0].StartsWith('-')) { Stop-With "Unknown option '$($Extra[0])': -Help lists the options." }
+# Count, not $Extra alone: a list holding one empty word is false.
+if ($Extra.Count -and -not $Help) {
+  if ($Extra[0].StartsWith('-')) { Stop-With "Unknown option '$($Extra[0])': -Help lists the options." }
   Stop-With "Give one pull request number: got '$Pr' and '$($Extra[0])'."
 }
 if ($Help -or -not $Pr) {

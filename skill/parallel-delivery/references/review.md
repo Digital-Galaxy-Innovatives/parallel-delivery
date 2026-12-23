@@ -32,6 +32,5 @@ lines. A finding the builder disputes goes to the product owner. Note on the pul
 
 After a review with no open findings, the coordinator posts a comment on the pull request whose first line is
 `Review: pass at <commit>`, where `<commit>` is the head commit that was reviewed (full or at least 7 characters).
-The reviewer's findings, or `none`, follow on the next lines. `wait-and-merge` counts it only from the repository's owner, a member, a collaborator or the
-account it runs as.
-
+The reviewer's findings, or `none`, follow on the next lines. `wait-and-merge` counts the comment only from the
+repository's owner, a member, a collaborator or the account it runs as.

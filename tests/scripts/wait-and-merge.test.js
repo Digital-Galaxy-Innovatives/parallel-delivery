@@ -482,6 +482,21 @@ for (const kind of ['sh', 'ps1']) {
       assert.equal(p.read('gh-log'), '');
     });
 
+    // An empty word, as an unset variable in quotes gives, is a second word too.
+    scenario('empty_second_word_refused', {}, (p) => {
+      const r = p.run('7', noCheck, '');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes("Give one pull request number: got '7' and ''."), r.all);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    scenario('number_after_a_zero_is_not_called_an_option', {}, (p) => {
+      const r = p.run('0', '7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes("Give one pull request number: got '0' and '7'."), r.all);
+      assert.equal(p.read('gh-log'), '');
+    });
+
     // An option without its dash, before the number.
     scenario('word_before_the_number_refused', {}, (p) => {
       const r = p.run('deploy', '7');
