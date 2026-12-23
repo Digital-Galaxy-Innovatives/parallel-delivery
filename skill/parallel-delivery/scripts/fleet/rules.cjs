@@ -60,9 +60,8 @@ function reviewRunning(s, number, record) {
 }
 const resultOfReview = (s, number, record) => s.results.filter((r) => r.on === number && r.at >= record.at).pop();
 
-function verdict(pr) {
-  return pr.reviews.filter((r) => pr.head.toLowerCase().startsWith(r.commit.toLowerCase())).sort((a, b) => a.id - b.id).pop()?.verdict ?? null;
-}
+const headReview = (pr) => pr.reviews.filter((r) => pr.head.toLowerCase().startsWith(r.commit.toLowerCase())).sort((a, b) => a.id - b.id).pop();
+const verdict = (pr) => headReview(pr)?.verdict ?? null;
 const checksGreen = (pr) => pr.checks.length > 0 && pr.checks.every((c) => c.state === 'pass');
 const checksDone = (pr) => pr.checks.length > 0 && pr.checks.every((c) => c.state !== 'pending');
 
@@ -150,7 +149,7 @@ function waits(s) {
       if (merged.has(key)) add(kind, merged.get(key) - at);
     } else {
       const p = s.prs.find((x) => x.number === Number(id) && short(x.head) === head);
-      if (p && kind === 'review') add(kind, (p.reviews.filter((r) => p.head.startsWith(r.commit)).pop()?.at ?? s.now) - at);
+      if (p && kind === 'review') add(kind, (headReview(p)?.at ?? s.now) - at);
       if (p && kind === 'check') add(kind, s.now - at);
     }
   }
@@ -350,7 +349,7 @@ function plan(s, answer) {
 
     const failing = pr.checks.filter((c) => c.state === 'fail').map((c) => `${code(c.name)} ${c.url}`.trim()).join(', ');
     asked.fixes.push({ issue: n, pr: pr.number, why, brief: story.briefs[0].text,
-      details: why === 'check' ? failing : why === 'findings' ? pr.reviews[pr.reviews.length - 1].body : '' });
+      details: why === 'check' ? failing : why === 'findings' ? headReview(pr).body : '' });
     const entry = reply('fixes', 'issue', n);
     // Findings need judgement; a failing check or a conflict has a brief the script can write.
     if (!entry && why === 'findings') { waiting = true; continue; }

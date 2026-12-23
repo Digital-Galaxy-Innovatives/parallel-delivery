@@ -400,6 +400,13 @@ describe('room, cards and the lock', () => {
     assert.deepEqual(Object.keys(r.state.waits.since).filter((k) => k.startsWith('build:')), []);
   });
 
+  test('a findings fix is asked about with the review of the head commit', () => {
+    const other = { ...review('pass', { commit: 'c'.repeat(7), id: 2 }), body: 'Review of another commit' };
+    const r = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', reviews: [review('findings'), other] })] }));
+    assert.match(r.asked.fixes[0].details, /^Review: findings at bbbbbbb/);
+  });
+
   test('a cancelled check is said, not fixed', () => {
     const r = pass(snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101)],
       prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', checks: [{ name: 't', state: 'cancel', url: '' }], reviews: [review('pass')] })] }));
