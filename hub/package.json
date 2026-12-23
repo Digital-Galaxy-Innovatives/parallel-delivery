@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "0.8.0",
+  "version": "0.9.1",
   "description": "Team hub for the agent monitor: one view-only dashboard of every developer's and device's shared sessions.",
   "private": true,
   "license": "MIT",

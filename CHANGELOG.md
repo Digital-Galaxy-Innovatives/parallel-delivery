@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 (22 December 2026)
 
 - **Scripts:** new `release-check` (`.sh` and `.ps1`) lists pull requests and direct pushes on `working_branch` since
   `release_branch` touching `owner_review_paths` in `delivery.yml`, shows whether each has `owner_approved_label`
