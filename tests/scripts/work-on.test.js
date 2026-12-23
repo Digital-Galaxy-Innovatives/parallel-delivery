@@ -1222,4 +1222,182 @@ describe('work-on', () => {
       p.cleanup();
     }
   });
+
+  test('fetch_refmap_empty_keeps_unpushed_commits_in_mirror_and_bare', () => {
+    for (const mode of ['mirror', 'bare']) {
+      const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
+      try {
+        p.git('add', 'delivery.yml');
+        p.git('commit', '-q', '-m', 'allow server-common');
+        p.git('push', '-q', 'origin', 'dev');
+        pushRemoteBranch(p, 'feature/xx-99-other', 'other.txt', 'remote\n');
+
+        const commonDir = path.join(p.tmp, `shared-${mode}`);
+        fs.mkdirSync(commonDir);
+        const commonRepo = path.join(commonDir, 'demo.git');
+        if (mode === 'mirror') {
+          git(commonDir, 'clone', '-q', '--mirror', p.remote, commonRepo);
+        } else {
+          git(commonDir, 'clone', '-q', '--bare', p.remote, commonRepo);
+          git(commonRepo, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
+        }
+
+        const otherWt = path.join(p.tmp, `other-wt-${mode}`);
+        git(commonRepo, 'worktree', 'add', '-q', otherWt, 'feature/xx-99-other');
+        fs.writeFileSync(path.join(otherWt, 'unpushed.txt'), 'keep me\n');
+        git(otherWt, 'add', 'unpushed.txt');
+        git(otherWt, 'commit', '-q', '-m', 'unpushed local commit');
+        const unpushedSha = git(otherWt, 'rev-parse', 'HEAD').trim();
+        git(commonRepo, 'worktree', 'remove', otherWt);
+
+        const gitCalls = [];
+        const r = runWorkOn(['26', '--common', commonRepo, '--initials', 'ab'], { cwd: p.tmp, gitCalls });
+        assert.equal(r.code, 0, r.stderr);
+
+        const fetchCalls = gitCalls.filter((a) => a.includes('fetch'));
+        assert.ok(fetchCalls.length > 0, `expected fetch call in ${mode}`);
+        for (const fc of fetchCalls) {
+          assert.ok(fc.includes('--refmap='), `expected --refmap= in ${fc.join(' ')}`);
+          assert.ok(fc.includes('--no-tags'), `expected --no-tags in ${fc.join(' ')}`);
+          assert.ok(fc.includes('--no-prune'), `expected --no-prune in ${fc.join(' ')}`);
+        }
+
+        assert.equal(
+          git(commonRepo, 'rev-parse', 'refs/heads/feature/xx-99-other').trim(),
+          unpushedSha,
+          `${mode} clone must keep unpushed commit on another story branch`,
+        );
+      } finally {
+        p.cleanup();
+      }
+    }
+  });
+
+  test('rebase_in_another_worktree_refused_without_moving_branch', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      fs.writeFileSync(path.join(p.root, 'conflict.txt'), 'base\n');
+      p.git('add', 'conflict.txt');
+      p.git('commit', '-q', '-m', 'add conflict file');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const other = pushRemoteBranch(p, 'feature/zz-26-rebase', 'conflict.txt', 'branch\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-rebase:refs/heads/feature/zz-26-rebase');
+      const origSha = p.git('rev-parse', 'refs/heads/feature/zz-26-rebase').trim();
+
+      fs.writeFileSync(path.join(p.root, 'conflict.txt'), 'dev\n');
+      p.git('add', 'conflict.txt');
+      p.git('commit', '-q', '-m', 'conflicting dev change');
+      p.git('push', '-q', 'origin', 'dev');
+
+      fs.writeFileSync(path.join(other, 'extra.txt'), 'newer\n');
+      git(other, 'add', 'extra.txt');
+      git(other, 'commit', '-q', '-m', 'newer remote commit');
+      git(other, 'push', '-q', 'origin', 'feature/zz-26-rebase');
+
+      const rebaseWt = path.join(p.tmp, 'rebase-wt');
+      p.git('worktree', 'add', '-q', rebaseWt, 'feature/zz-26-rebase');
+      const startRebase = spawnSync('git', ['-C', rebaseWt, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'rebase', 'origin/dev'], { encoding: 'utf8' });
+      assert.notEqual(startRebase.status, 0, 'rebase must stop with a conflict');
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /already checked out at/i);
+      assert.ok(r.stderr.includes('rebase-wt'), `stderr should name rebase worktree: ${r.stderr}`);
+      assert.equal(
+        p.git('rev-parse', 'refs/heads/feature/zz-26-rebase').trim(),
+        origSha,
+        'branch commit must not move while rebase is stopped',
+      );
+
+      fs.writeFileSync(path.join(rebaseWt, 'conflict.txt'), 'resolved\n');
+      git(rebaseWt, 'add', 'conflict.txt');
+      const cont = spawnSync(
+        'git',
+        ['-C', rebaseWt, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.editor=true', 'rebase', '--continue'],
+        { encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'true' } },
+      );
+      assert.equal(cont.status, 0, cont.stderr);
+      assert.equal(git(rebaseWt, 'branch', '--show-current').trim(), 'feature/zz-26-rebase');
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('deleted_worktree_behind_link_prints_prune_hint', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workon-link-'));
+    const link = path.join(linkDir, 'parent-link');
+    try {
+      const gh = makeFakeGh({ user: 'dev1' });
+      fs.symlinkSync(path.dirname(p.root), link, 'junction');
+      const linkedRoot = path.join(link, path.basename(p.root));
+
+      const first = runWorkOn(['26'], { cwd: linkedRoot, gh });
+      assert.equal(first.code, 0, first.stderr);
+      const wt = lastLine(first.stdout);
+      fs.rmSync(wt, { recursive: true, force: true });
+
+      const second = runWorkOn(['26'], { cwd: linkedRoot, gh });
+      assert.equal(second.code, 1);
+      assert.equal(second.stdout, '');
+      assert.match(second.stderr, /git worktree prune/);
+    } finally {
+      fs.rmSync(linkDir, { recursive: true, force: true, maxRetries: 5 });
+      p.cleanup();
+    }
+  });
+
+  test('new_branch_warns_about_unrecognised_pushed_branches_for_issue', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      pushRemoteBranch(p, 'feature/a_b-26-x', 'u1.txt', '1\n');
+      pushRemoteBranch(p, 'feature/ab-26-fix/login', 'u2.txt', '2\n');
+      pushRemoteBranch(p, 'feature/é-26-x', 'u3.txt', '3\n');
+      pushRemoteBranch(p, 'feature/ab-126-x', 'other1.txt', '4\n');
+      pushRemoteBranch(p, 'feature/ab-260-x', 'other2.txt', '5\n');
+
+      const r = runWorkOn(['26', '--initials', 'ab'], { cwd: p.root });
+      assert.equal(r.code, 0, r.stderr);
+      const wt = lastLine(r.stdout);
+      assert.equal(git(wt, 'branch', '--show-current').trim(), 'feature/ab-26-add-work-on-script');
+
+      const noteLines = r.stderr
+        .split(/\r?\n/)
+        .filter((line) => line.includes('feature/a_b-26-x'));
+      assert.equal(noteLines.length, 1, `expected one stderr line naming unrecognised branches: ${r.stderr}`);
+      const noteLine = noteLines[0];
+      assert.ok(noteLine.includes('feature/ab-26-fix/login'), `missing slash branch in note: ${noteLine}`);
+      assert.ok(noteLine.includes('feature/é-26-x'), `missing non-ASCII branch in note: ${noteLine}`);
+      assert.doesNotMatch(r.stderr, /feature\/ab-126-x/);
+      assert.doesNotMatch(r.stderr, /feature\/ab-260-x/);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('registered_worktree_replaced_by_another_clone_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const wt = path.join(path.dirname(p.root), 'project-26');
+      p.git('worktree', 'add', '-q', '-b', 'feature/ab-26-registered', wt);
+      fs.rmSync(wt, { recursive: true, force: true });
+
+      git(p.tmp, 'clone', '-q', p.remote, wt);
+      const beforeEntries = fs.readdirSync(wt).sort();
+      const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+      const beforeGitEntries = fs.readdirSync(wtGitDir).sort();
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /another repository/i);
+      assert.deepEqual(fs.readdirSync(wt).sort(), beforeEntries);
+      assert.deepEqual(fs.readdirSync(wtGitDir).sort(), beforeGitEntries);
+      assert.ok(!fs.existsSync(path.join(wtGitDir, 'fleet-env')));
+    } finally {
+      p.cleanup();
+    }
+  });
 });

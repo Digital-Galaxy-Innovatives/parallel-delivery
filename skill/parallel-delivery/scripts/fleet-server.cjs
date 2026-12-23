@@ -313,14 +313,18 @@ function userCommands(args, stdout) {
     `#   sudo tee -a /home/${name}/.ssh/authorized_keys < <path-to-second-key-file> >/dev/null`,
     `(`,
     `  set -e`,
+    `  # Replace <path-to-public-key-file> with the user's SSH public key file:`,
+    `  KEY_FILE='<path-to-public-key-file>'`,
     `  if id -u ${name} >/dev/null 2>&1; then`,
     `    echo "User ${name} already exists; nothing done."`,
+    `  elif ! test -r "$KEY_FILE"; then`,
+    `    echo "Cannot read public key file $KEY_FILE; nothing done." >&2`,
+    `    exit 1`,
     `  else`,
     `    sudo useradd --create-home --shell /bin/bash ${name}`,
     `    sudo chmod 700 /home/${name}`,
     `    sudo install -d -m 700 -o ${name} -g ${name} /home/${name}/.ssh`,
-    `    # Replace <path-to-public-key-file> with the user's SSH public key file:`,
-    `    sudo test -e /home/${name}/.ssh/authorized_keys || sudo install -m 600 -o ${name} -g ${name} <path-to-public-key-file> /home/${name}/.ssh/authorized_keys`,
+    `    sudo test -e /home/${name}/.ssh/authorized_keys || sudo install -m 600 -o ${name} -g ${name} "$KEY_FILE" /home/${name}/.ssh/authorized_keys`,
     `    sudo loginctl enable-linger ${name}`,
     `  fi`,
     `)`,
@@ -394,6 +398,7 @@ function runnerCommands(args, stdout) {
     `#   ${tokenUrl}`,
     `# (Repository Settings -> Actions -> Runners -> New self-hosted runner)`,
     `# Run as an administrator after creating the fleet user.`,
+    `# Note: sudo may write the registration token to the server's log; it is short-lived.`,
   ];
   if (kind === 'build' && tools.length === 0) {
     lines.push('# Note: no --tools given, so no agent label is set.');
@@ -442,6 +447,7 @@ function commonCommands(args, stdout) {
   const lines = [
     `# Commands for the administrator (not run). Creates a shared bare repository at ${repoPath}.`,
     `sudo groupadd -f ${validGroup}`,
+    `# Every administrator who runs these lines must be a member of ${validGroup} first (and sign in again).`,
     `# Add each person who shares the repository: sudo usermod -aG ${validGroup} <user>`,
     `test -d ${validDir} || sudo install -d -m 3770 -o "$(id -un)" -g ${validGroup} ${validDir}`,
     `test -d ${repoPath} || git clone --bare -c core.sharedRepository=group git@github.com:${validRepo}.git ${repoPath}`,
@@ -451,7 +457,7 @@ function commonCommands(args, stdout) {
     `sudo chmod -R g+rwX,o-rwx ${repoPath}`,
     `sudo find ${repoPath} -type d -exec chmod g+s {} +`,
     `# Git needs safe.directory because the people using this repository do not own it.`,
-    `sudo git config --system --add safe.directory ${repoPath}`,
+    `git config --system --get-all safe.directory | grep -qxF ${repoPath} || sudo git config --system --add safe.directory ${repoPath}`,
   ];
   stdout.write(lines.join('\n') + '\n');
   return 0;

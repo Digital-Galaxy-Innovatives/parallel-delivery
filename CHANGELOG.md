@@ -7,26 +7,33 @@
   `FLEET_DB_SUFFIX`.
 - **Scripts:** new `work-on.cjs` claims an open story issue (checking `work_modes`, `needs-decision`, `fleet`
   case-insensitively, assignees, claim races, and verifying the assignment after claiming), fetches with
-  `--no-write-fetch-head origin "+refs/heads/*:refs/remotes/origin/*"` before reading branches (skipping fetch when
-  returning to an existing worktree), reads `delivery.yml` from `origin/<HEAD branch>` with `--common` (refusing paths
-  that are not the top of a repository), refuses `branch_pattern` without `<issue>` and `--branch` values naming the
-  working or release branch or failing the pattern, matches pushed branches with `.` in initials, `_`/`.` in slugs, or
-  no slug (without matching other issues), fast-forwards behind local branches, warns on ahead local branches, refuses
-  parted local branches naming both commits, notes unpushed local branches when starting a new one, verifies a returning
-  worktree's git common directory (accepting detached rebase states via `head-name`) and names `git worktree prune` when
-  a registered folder is gone, says when a claim stays assigned after a later refusal, shows git's own error on
-  "Not a git repository", writes `fleet-env` inside the worktree's git directory, runs `setup_command` with no time or
-  output limit straight to stderr with an incomplete marker left on failure and reported without rerunning on return,
-  prints the worktree path alone on stdout, and optionally attaches a `tmux` session (requiring 3.2+ and no timeout).
+  `--no-write-fetch-head --refmap= --no-tags --no-prune origin "+refs/heads/*:refs/remotes/origin/*"` before reading
+  branches (skipping fetch when returning to an existing worktree) and uses the same safe flags when fetching a single
+  tracking ref, reads `delivery.yml` from `origin/<HEAD branch>` with `--common` (refusing paths that are not the top
+  of a repository), refuses `branch_pattern` without `<issue>` and `--branch` values naming the working or release
+  branch or failing the pattern, matches pushed branches with `.` in initials, `_`/`.` in slugs, or no slug (without
+  matching other issues), notes unrecognised pushed branches holding the issue number as a whole number when starting a
+  new branch, fast-forwards behind local branches, warns on ahead local branches, refuses parted local branches naming
+  both commits, notes unpushed local branches when starting a new one, checks `rebase-merge/head-name` and
+  `rebase-apply/head-name` across registered worktrees (via one shared helper) so a branch mid-rebase is accepted on
+  return and refused as already checked out elsewhere without moving it, verifies a returning worktree's git common
+  directory, resolves the nearest existing parent when comparing deleted worktree paths so the `git worktree prune`
+  hint works through links and Windows short names, says when a claim stays assigned after a later refusal, shows git's
+  own error on "Not a git repository", writes `fleet-env` inside the worktree's git directory, runs `setup_command`
+  with no time or output limit straight to stderr with an incomplete marker left on failure and reported without
+  rerunning on return, prints the worktree path alone on stdout, and optionally attaches a `tmux` session (requiring
+  3.2+ and no timeout).
 - **Scripts:** new `fleet-server.cjs` checks Linux work server prerequisites (`check [--json]`, warning on `tmux`
   older than 3.2, with suggested build-runner count and linger status) and prints read-only pasteable administrator
   commands with strict validation and placeholder tokens only: `user` wraps setup in an idempotent `( set -e; ... )`
-  block that preserves `authorized_keys`; `runner` adds `--number <n>`, uses `<server>-<owner>-<repo>-<kind>-<n>`
-  (lower case, max 64 chars), checks a placeholder archive SHA-256 before unpacking, passes `--no-default-labels`, and
-  refuses `--tools` outside `--kind build`; `common` defaults to group `fleet-common`, refuses administrator groups,
-  restricts `--dir` below `/srv`, `/opt`, `/mnt`, or `/data` with no `.` or `..` segments, creates the folder with mode
-  `3770`, clones without `sudo` using `core.sharedRepository=group`, strips `.git` from repo names (refusing empty
-  names), closes the repo to other accounts, and adds `safe.directory`. There is no `monitor` command yet.
+  block that checks `KEY_FILE` is readable before `useradd` and preserves `authorized_keys`; `runner` adds
+  `--number <n>`, uses `<server>-<owner>-<repo>-<kind>-<n>` (lower case, max 64 chars), checks a placeholder archive
+  SHA-256 before unpacking, passes `--no-default-labels`, notes that `sudo` may log the short-lived registration token,
+  and refuses `--tools` outside `--kind build`; `common` defaults to group `fleet-common`, refuses administrator groups,
+  notes that administrators running the block must join the group first and sign in again, restricts `--dir` below
+  `/srv`, `/opt`, `/mnt`, or `/data` with no `.` or `..` segments, creates the folder with mode `3770`, clones without
+  `sudo` using `core.sharedRepository=group`, strips `.git` from repo names (refusing empty names), closes the repo to
+  other accounts, and adds `safe.directory` only if not already set. There is no `monitor` command yet.
 
 ## 0.9.1 (22 December 2026)
 

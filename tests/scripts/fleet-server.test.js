@@ -312,8 +312,38 @@ describe('fleet-server', () => {
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /\(\s*\n\s*set -e/);
     assert.match(r.stdout, /if id -u bob/);
-    assert.match(r.stdout, /test -e \/home\/bob\/\.ssh\/authorized_keys \|\| sudo install -m 600 -o bob -g bob <path-to-public-key-file> \/home\/bob\/\.ssh\/authorized_keys/);
+    assert.match(r.stdout, /test -e \/home\/bob\/\.ssh\/authorized_keys \|\| sudo install -m 600 -o bob -g bob "\$KEY_FILE" \/home\/bob\/\.ssh\/authorized_keys/);
     assert.match(r.stdout, /#.*second key/i);
+  });
+
+  test('user_checks_key_file_before_useradd', () => {
+    const r = invoke(['user', 'bob']);
+    assert.equal(r.code, 0, r.stderr);
+    const setE = r.stdout.indexOf('set -e');
+    const keyAssign = r.stdout.indexOf("KEY_FILE='<path-to-public-key-file>'");
+    const keyCheck = r.stdout.indexOf('test -r "$KEY_FILE"');
+    const useradd = r.stdout.indexOf('sudo useradd');
+    assert.ok(setE > 0 && keyAssign > setE, 'KEY_FILE must be defined at top of the ( set -e ... ) block');
+    assert.ok(keyCheck > keyAssign, 'test -r "$KEY_FILE" must follow KEY_FILE');
+    assert.ok(useradd > keyCheck, 'test -r "$KEY_FILE" must run before useradd');
+    assert.match(r.stdout, /test -r "\$KEY_FILE"[\s\S]*echo "[^"]*nothing done/i);
+    assert.match(r.stdout, /exit 1/);
+  });
+
+  test('common_group_member_comment_and_idempotent_safe_directory', () => {
+    const r = invoke(['common', 'acme/app', '--group', 'devs', '--dir', '/srv/shared']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^#.*administrator.*member.*devs.*first.*sign in again/im);
+    assert.match(
+      r.stdout,
+      /git config --system --get-all safe\.directory \| grep -qxF \/srv\/shared\/app\.git \|\| sudo git config --system --add safe\.directory \/srv\/shared\/app\.git/,
+    );
+  });
+
+  test('runner_notes_sudo_may_log_short_lived_token', () => {
+    const r = invoke(['runner', '--repo', 'acme/app', '--server', 'work-1', '--kind', 'build', '--tools', 'claude']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^#.*sudo.*registration token.*log.*short-lived/im);
   });
 
   test('user_ssh_dir_mode_is_700', () => {
