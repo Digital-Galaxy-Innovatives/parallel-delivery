@@ -5,7 +5,6 @@ const fs = require('node:fs');
 const STATUS_TITLE = 'Delivery status';
 const FLEET_WORKFLOWS = ['fleet-supervise', 'fleet-build', 'fleet-review', 'fleet-preflight'];
 const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
-const RELEVANT = ['agent-ready', 'fleet', 'needs-decision', 'human-only', 'needs-attention', 'overlap'];
 
 const ms = (v) => (typeof v === 'number' ? v : Date.parse(v) || 0);
 const trusted = (c) => TRUSTED.includes(c.author_association);
@@ -16,7 +15,8 @@ const count = (v) => Number.isInteger(v) && v >= 0;
 // Each kind of marked comment: who may write it, and its shape.
 const MARKERS = {
   brief: { mine: true, ok: (d) => count(d.issue) && count(d.attempt) && ['build', 'fix', 'update'].includes(d.kind) && ref(d.branch)
-    && ref(d.from) && word(d.tool) && word(d.model) && word(d.effort) && Array.isArray(d.runner) && d.runner.length > 0 && d.runner.every(word)
+    && ref(d.from) && word(d.tool) && word(d.model) && word(d.effort) && Array.isArray(d.runner) && d.runner.every(word)
+    && d.runner.some((l) => /^server-./.test(l))
     && typeof d.counts === 'boolean' },
   status: { mine: true, ok: () => true },
   result: { mine: false, ok: (d) => ['done', 'failed', 'over'].includes(d.outcome) },
@@ -120,10 +120,11 @@ function statusIssue(issues, me) {
 }
 
 // The open issues whose comments can matter: named are those a pull request or a branch points to.
-function wanted(issues, me, named) {
+function wanted(issues, me, named, cfg) {
   const status = statusIssue(issues, me);
+  const relevant = ['fleet', 'needs-attention', 'overlap', cfg.labels.ready, ...cfg.labels.decision, ...cfg.labels.person];
   return issues.filter((i) => !i.pull_request && i.comments > 0
-    && (i.number === status?.number || named.has(i.number) || i.assignees.length || i.labels.some((l) => RELEVANT.includes(l.name)))).map((i) => i.number);
+    && (i.number === status?.number || named.has(i.number) || i.assignees.length || i.labels.some((l) => relevant.includes(l.name.toLowerCase())))).map((i) => i.number);
 }
 
 function snapshot(raw, cfg, now) {
@@ -241,7 +242,7 @@ function read(gh, cfg, now) {
   const named = new Set([...prs.map((p) => storyOf(p.headRefName, p.body, [], cfg.branch_pattern)),
     ...remoteBranches.map((b) => Number(pattern.exec(b)?.[1]))]);
   const comments = {};
-  for (const n of [...wanted(issues, me, named), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
+  for (const n of [...wanted(issues, me, named, cfg), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
   const head = gh.head(cfg.working_branch);
   const raw = { me, issues, comments, prs, head, merged: gh.mergedPrs(cfg.working_branch), jobRuns: gh.jobRuns(), headRuns: gh.headRuns(head),
     remoteBranches, lock: readLock(gh.lockFile()) };

@@ -38,7 +38,7 @@ describe('one test per row of the table', () => {
     assert.equal(job.claim, true);
     assert.equal(job.text, 'Build 12.');
     assert.deepEqual(job.brief, { issue: 12, attempt: 1, kind: 'build', branch: 'feature/fleet-12-add-a-list-of-items-a1',
-      from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['self-hosted', 'one'], counts: true });
+      from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true });
   });
 
   test('a pull request with no review of its head commit gets a review', () => {
@@ -128,7 +128,7 @@ describe('one test per row of the table', () => {
       assert.ok(job, name);
       assert.deepEqual([job.brief.attempt, job.brief.kind, job.brief.branch, job.brief.from, job.brief.counts],
         [2, 'build', 'feature/x-12-thing-a2', 'feature/x-12-thing-a1', true], name);
-      assert.deepEqual(job.brief.runner, ['self-hosted', 'two'], name);
+      assert.deepEqual(job.brief.runner, ['fleet', 'server-two', 'agent-claude'], name);
       assert.match(job.text, /Build story 12\.[\s\S]*Start with the failing test\./, name);
       assert.equal(r.of('cancel-run').length, name === 'timedOut' ? 1 : 0, name);
     }
@@ -270,7 +270,7 @@ describe('whatever the agent answers', () => {
     const r = pass(snapshot({ cards, issues: [fleetIssue(12)], briefs: [brief(101, 12)],
       results: [done(101, 'over', { account: 'A', resetAt: NOW + HOUR })] }), anything);
     const [job] = jobs(r);
-    assert.deepEqual(job.brief.runner, ['self-hosted', 'two']);
+    assert.deepEqual(job.brief.runner, ['fleet', 'server-two', 'agent-claude']);
   });
 
   test('stale_attempt_pr_closed', () => {
@@ -421,6 +421,84 @@ describe('room, cards and the lock', () => {
   });
 });
 
+describe('runners, who merges, and the project\'s label names', () => {
+  const yml = (line, ...more) => h.load('settings').parse([h.settingsText().replace('merge_working_branch_by: coordinator', line), ...more].join('\n'));
+  const renamed = h.settings(['labels:', '  agent_ready: Ready-For-Agent   # ours', '  human_only: by-hand', '  needs_decision: Waiting-Decision']);
+
+  test('a build and a review job ask for the fleet, their server and their tool', () => {
+    const r = pass(snapshot({ issues: [ready(12)], prs: [pr(34)] }), { start: [start(12)] });
+    assert.deepEqual(jobs(r)[0].brief.runner, ['fleet', 'server-one', 'agent-codex']);
+    assert.deepEqual(r.of('review')[0].runner, ['fleet', 'server-one', `agent-${r.of('review')[0].tool}`]);
+  });
+
+  test('load is counted per server, read from the server- label wherever it stands', () => {
+    const cards = [card('one', { jobs: 1 }), card('two', { jobs: 1 })];
+    const running = (id, server) => brief(id, id, { at: NOW - MIN, runner: ['agent-claude', `server-${server}`, 'fleet'] });
+    const issues = [fleetIssue(101), fleetIssue(102), ready(12)];
+    const one = pass(snapshot({ cards, issues, briefs: [running(101, 'one')] }), { start: [start(12)] });
+    assert.equal(jobs(one)[0].brief.runner[1], 'server-two');
+    assert.equal(jobs(pass(snapshot({ cards, issues, briefs: [running(101, 'one'), running(102, 'two')] }), { start: [start(12)] })).length, 0);
+  });
+
+  test('people_merges_nothing_and_lists_it', () => {
+    for (const line of ['merge_working_branch_by: people', 'merge_working_branch_by: Coordinator', 'merge_working_branch_by: agents']) {
+      const r = pass(snapshot({ cfg: yml(line), status: { state: { deployedSha: null, deployTriedSha: null } },
+        prs: [pr(34, { reviews: [review('pass')] }), pr(35), pr(36, { reviews: [review('pass')], checks: h.red })] }));
+      assert.deepEqual(types(r), ['deploy', 'review'], line);
+      assert.deepEqual(r.readyToMerge, [34], line);
+    }
+    assert.deepEqual(pass(snapshot({ prs: [pr(34, { reviews: [review('pass')] })] })).readyToMerge, []);
+  });
+
+  test('unset_merges_nothing_and_lists_it', () => {
+    for (const line of ['merge_working_branch_by:', '# merge_working_branch_by: coordinator']) {
+      const r = pass(snapshot({ cfg: yml(line), prs: [pr(34, { reviews: [review('pass')] })] }));
+      assert.equal(r.of('merge').length, 0, line);
+      assert.deepEqual(r.readyToMerge, [34], line);
+    }
+  });
+
+  test('renamed_needs_decision_never_started', () => {
+    const issues = [ready(11, { labels: ['ready-for-agent', 'waiting-decision'] }), ready(12, { labels: ['Ready-For-Agent', 'by-hand'] }),
+      ready(13, { labels: ['ready-for-agent', 'needs-decision'] }), ready(14, { labels: ['ready-for-agent', 'Human-Only'] }),
+      ready(15, { labels: ['agent-ready'] }), ready(16, { labels: ['READY-for-agent'] })];
+    const r = pass(snapshot({ cfg: renamed, issues }), { start: issues.map((i) => start(i.number)) });
+    assert.deepEqual(jobs(r).map((a) => a.issue), [16]);
+    assert.deepEqual(r.stories.needsDecision, [11, 13]);
+    assert.deepEqual(r.stories.humanOnly, [12, 14]);
+  });
+
+  test('the other labels are compared without regard to case', () => {
+    const stopped = pass(snapshot({ issues: [fleetIssue(12, { labels: ['Fleet', 'Needs-Attention'] })], briefs: [brief(101, 12)], results: [done(101, 'failed')] }),
+      { retries: [{ issue: 12, again: true, note: 'x' }] });
+    assert.deepEqual(types(stopped), []);
+    const red = pass(snapshot({ prs: [pr(34, { reviews: [review('pass')] })], status: { labels: ['Working-Branch-Red'] },
+      working: { sha: SHA, check: 'running', failed: [] } }));
+    assert.deepEqual(types(red), []);
+    assert.equal(pass(snapshot({ issues: [issue(12, { labels: ['Overlap'] })] })).of('label').length, 1);
+  });
+
+  test('comments are read for a story that carries only a renamed label', () => {
+    const asked = [];
+    const gh = { fetch() {}, me: () => 'fleet-bot', openPrs: () => [], head: () => SHA, mergedPrs: () => [], jobRuns: () => [], headRuns: () => [],
+      openIssues: () => [{ number: 12, title: 't', labels: [{ name: 'Waiting-Decision' }], assignees: [], comments: 1 },
+        { number: 13, title: 't', labels: [{ name: 'READY-FOR-AGENT' }], assignees: [], comments: 1 }],
+      comments: (n) => { asked.push(n); return []; }, remoteBranches: () => ['dev'], lockFile: () => 'no-such-lock' };
+    h.load('board').read(gh, renamed, NOW);
+    assert.deepEqual(asked, [12, 13]);
+  });
+
+  test('a brief whose runner names no server is named and not used', () => {
+    const data = { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev', tool: 'claude', model: 'model-a', effort: 'high',
+      runner: ['self-hosted', 'one'], counts: true };
+    const s = h.load('board').snapshot({ me: 'fleet-bot', head: SHA, issues: [{ number: 12, title: 't', labels: [], assignees: [] }],
+      comments: { 12: [{ id: 7, body: `<!-- fleet:brief ${JSON.stringify(data)} -->`, user: { login: 'fleet-bot' } }] }, prs: [], merged: [],
+      jobRuns: [], headRuns: [], remoteBranches: [], lock: null }, h.settings(), NOW);
+    assert.equal(s.briefs.length, 0);
+    assert.match(s.bad.join(' '), /comment 7 on #12/);
+  });
+});
+
 describe('what GitHub\'s answers become', () => {
   const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', created_at: new Date(NOW - HOUR).toISOString(), ...o });
   const raw = (o = {}) => ({ me: 'fleet-bot', head: SHA, issues: [], comments: {}, prs: [], merged: [], jobRuns: [], headRuns: [],
@@ -430,7 +508,7 @@ describe('what GitHub\'s answers become', () => {
   const read = (r) => h.load('board').snapshot(r, h.settings(), NOW);
   const marker = (kind, data) => `<!-- fleet:${kind} ${JSON.stringify(data)} -->\ntext`;
   const briefData = { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev', tool: 'claude', model: 'model-a',
-    effort: 'high', runner: ['self-hosted', 'one'], counts: true };
+    effort: 'high', runner: ['fleet', 'server-one', 'agent-claude'], counts: true };
   const cardData = { server: 'one', jobs: 2, at: new Date(NOW).toISOString(), tools: [{ tool: 'claude', models: ['model-a'], account: 'A' }] };
 
   test('forged_marker_ignored', () => {

@@ -6,12 +6,12 @@ const MIN = 60000;
 const DAY = 24 * 60 * MIN;
 const GRACE = 10 * MIN;
 const NEW_BUILDS = 3;
-const OWNERS = ['needs-decision', 'human-only'];
-const STOP = [...OWNERS, 'needs-attention'];
 const RED = 'working-branch-red';
 
-const has = (issue, label) => !!issue && issue.labels.includes(label);
-const stopped = (issue) => STOP.some((l) => has(issue, l));
+// Label names are compared without regard to case, as GitHub does; the names given here are in lower case.
+const has = (issue, ...names) => !!issue && issue.labels.some((l) => names.includes(l.toLowerCase()));
+const owners = (cfg) => [...cfg.labels.decision, ...cfg.labels.person];
+const stopped = (cfg, issue) => has(issue, ...owners(cfg), 'needs-attention');
 const short = (sha) => String(sha).slice(0, 7);
 const code = (text) => `\`${String(text).replace(/[`\r\n]+/g, ' ')}\``;
 const series = (branch) => branch.replace(/-a\d+$/, '');
@@ -38,8 +38,9 @@ function offered(s) {
   return list;
 }
 
-const serverOf = (runner) => runner[runner.length - 1];
-const runnerOf = (server) => ['self-hosted', server];
+// The runners carry these labels and no default ones.
+const runnerOf = (server, tool) => ['fleet', `server-${server}`, `agent-${tool}`];
+const serverOf = (runner) => runner.find((l) => l.startsWith('server-'))?.slice('server-'.length);
 
 // GitHub lists runs newest first, and one job may have several.
 const newest = (runs) => runs.reduce((a, r) => (a && a.id > r.id ? a : r), undefined);
@@ -107,12 +108,12 @@ function classify(s, overlapping) {
   for (const i of s.issues) {
     if (i.number === s.status.issue) continue;
     if (has(i, 'needs-attention')) st.needsAttention.push(i.number);
-    else if (has(i, 'needs-decision')) st.needsDecision.push(i.number);
-    else if (has(i, 'human-only')) st.humanOnly.push(i.number);
+    else if (has(i, ...s.cfg.labels.decision)) st.needsDecision.push(i.number);
+    else if (has(i, ...s.cfg.labels.person)) st.humanOnly.push(i.number);
     else if (open.has(i.number)) st.inReview.push(i.number);
     else if (merged.has(i.number)) continue;
     else if (i.assignees.length || has(i, 'fleet')) st.inProgress.push(i.number);
-    else if (has(i, 'agent-ready')) st.ready.push(i.number);
+    else if (has(i, s.cfg.labels.ready)) st.ready.push(i.number);
   }
   st.done = [...merged].sort((a, b) => a - b);
   return st;
@@ -131,7 +132,7 @@ function waits(s) {
   const taken = new Set([...s.prs, ...s.merged].map((p) => p.story));
   const merged = new Map(s.merged.map((m) => [`merge:${m.number}`, m.mergedAt]));
   for (const i of s.issues) {
-    if (has(i, 'agent-ready') && !i.assignees.length && !stopped(i) && !taken.has(i.number)) waiting.set(`build:${i.number}`, true);
+    if (has(i, s.cfg.labels.ready) && !i.assignees.length && !stopped(s.cfg, i) && !taken.has(i.number)) waiting.set(`build:${i.number}`, true);
   }
   for (const p of s.prs.filter((x) => x.base === s.cfg.working_branch && !x.fork)) {
     if (!verdict(p)) waiting.set(`review:${p.number}:${short(p.head)}`, true);
@@ -213,7 +214,7 @@ function plan(s, answer) {
   // Cleanup: stale attempts and claims that never got a brief.
   const closing = new Set();
   for (const story of stories) {
-    if (!story.driven || OWNERS.some((l) => has(story.issue, l))) continue;
+    if (!story.driven || has(story.issue, ...owners(s.cfg))) continue;
     const old = [...new Set(story.briefs.filter((b) => b.attempt < story.current).map((b) => b.branch))];
     const newest = pushedBranch(s, story)?.attempt ?? 0;
     for (const p of s.prs.filter((x) => !x.fork && old.includes(x.branch))) {
@@ -228,13 +229,13 @@ function plan(s, answer) {
     }
   }
   for (const i of s.issues) {
-    if (has(i, 'fleet') && !stopped(i) && !storyOf(i.number) && i.assignees.length === 1 && i.assignees[0] === s.me && s.now - i.updatedAt > GRACE) {
+    if (has(i, 'fleet') && !stopped(s.cfg, i) && !storyOf(i.number) && i.assignees.length === 1 && i.assignees[0] === s.me && s.now - i.updatedAt > GRACE) {
       actions.push({ type: 'release', issue: i.number });
     }
   }
 
   // The working branch, then deploy and merge.
-  let labelled = s.status.labels.includes(RED);
+  let labelled = s.status.labels.some((l) => l.toLowerCase() === RED);
   if (s.working.check === 'red' && !labelled) { actions.push({ type: 'red', failed: s.working.failed }); labelled = true; }
   if (s.working.check === 'green' && labelled) { actions.push({ type: 'unred' }); labelled = false; }
   const blocked = labelled || s.working.check !== 'green';
@@ -243,14 +244,15 @@ function plan(s, answer) {
   if (!blocked && s.cfg.deploy_command && state.deployedSha !== s.working.sha && state.deployTriedSha !== s.working.sha) {
     actions.push({ type: 'deploy', sha: s.working.sha });
   }
-  let merging = null;
-  if (!blocked && s.cfg.working_branch !== s.cfg.release_branch) {
-    merging = s.prs.filter((p) => p.base === s.cfg.working_branch && !p.fork && !p.draft && !closing.has(p.number)
-      && p.mergeable === 'MERGEABLE' && checksGreen(p) && verdict(p) === 'pass'
-      && !stopped(issueOf(p.story)) && storyOf(p.story)?.state !== 'running')
-      .sort((a, b) => a.createdAt - b.createdAt)[0] || null;
-    if (merging) actions.push({ type: 'merge', pr: merging.number });
-  }
+  const reviewedGreen = s.prs.filter((p) => p.base === s.cfg.working_branch && !p.fork && !p.draft && !closing.has(p.number)
+    && p.mergeable === 'MERGEABLE' && checksGreen(p) && verdict(p) === 'pass'
+    && !stopped(s.cfg, issueOf(p.story)) && storyOf(p.story)?.state !== 'running')
+    .sort((a, b) => a.createdAt - b.createdAt);
+  // Only "coordinator" lets an agent merge; otherwise people do, and are told what is ready.
+  const mayMerge = s.cfg.merge_working_branch_by === 'coordinator';
+  const readyToMerge = mayMerge ? [] : reviewedGreen.map((p) => p.number);
+  const merging = (mayMerge && !blocked && s.cfg.working_branch !== s.cfg.release_branch && reviewedGreen[0]) || null;
+  if (merging) actions.push({ type: 'merge', pr: merging.number });
 
   // The overlap watch.
   const found = overlaps(s.changes.filter((c) => issueOf(c.story)).map((c) => {
@@ -290,7 +292,7 @@ function plan(s, answer) {
     busy(place.server);
     started.add(story);
     actions.push({ type: 'job', claim: false, issue: story, server: place.server, text,
-      brief: { ...brief, tool: place.tool, model: place.model, runner: runnerOf(place.server) } });
+      brief: { ...brief, tool: place.tool, model: place.model, runner: runnerOf(place.server, place.tool) } });
   }
   function nextAttempt(story, { counts, text, effort }, place) {
     const attempt = story.current + 1;
@@ -303,7 +305,7 @@ function plan(s, answer) {
 
   for (const story of stories) {
     const n = story.issue.number;
-    if (!story.driven || stopped(story.issue) || story.merged || story.state === 'running') continue;
+    if (!story.driven || stopped(s.cfg, story.issue) || story.merged || story.state === 'running') continue;
     const last = story.latest;
     const previous = { tool: last.tool, model: last.model };
     const pr = story.pr && story.pr.base === s.cfg.working_branch ? story.pr : null;
@@ -373,7 +375,7 @@ function plan(s, answer) {
     const issue = p.story === null ? undefined : issueOf(p.story);
     const story = p.story === null ? undefined : storyOf(p.story);
     const built = story && series(story.branch) === series(p.branch) ? story : null;
-    if (stopped(issue) || started.has(p.story) || (built?.driven && built.state === 'running')) continue;
+    if (stopped(s.cfg, issue) || started.has(p.story) || (built?.driven && built.state === 'running')) continue;
     const record = reviews[p.number]?.head === p.head ? reviews[p.number] : null;
     const run = reviewRun(s, p.number, p.head);
     if ((run && run.status !== 'completed') || (record && reviewRunning(s, p.number, record))) continue;
@@ -402,13 +404,13 @@ function plan(s, answer) {
     if (!place) { notes.push(`The review of #${p.number} waits: no current server has room and allowance for it.`); continue; }
     busy(place.server);
     actions.push({ type: 'review', pr: p.number, issue: issue ? p.story : null, server: place.server, tool: place.tool, model: place.model,
-      effort: entry?.effort ?? 'medium', runner: runnerOf(place.server), head: p.head, round, tries: tries + 1, account: place.account });
+      effort: entry?.effort ?? 'medium', runner: runnerOf(place.server, place.tool), head: p.head, round, tries: tries + 1, account: place.account });
   }
 
   // New builds.
   const hasRoom = all.some(usable);
   const ready = s.issues.filter((i) => {
-    if (!has(i, 'agent-ready') || i.assignees.length || stopped(i) || i.number === s.status.issue) return false;
+    if (!has(i, s.cfg.labels.ready) || i.assignees.length || stopped(s.cfg, i) || i.number === s.status.issue) return false;
     if (s.prs.some((p) => p.story === i.number) || s.merged.some((m) => m.story === i.number)) return false;
     return !s.briefs.some((b) => b.issue === i.number && jobState(s, b) === 'running');
   }).sort((a, b) => a.number - b.number);
@@ -436,7 +438,7 @@ function plan(s, answer) {
   if (allOver) notes.push(`Every account is over: nothing new starts. The earliest reset is ${new Date(earliestReset).toISOString()}.`);
   else if (ready.length && !hasRoom) notes.push('New stories wait: no current server has room for them.');
 
-  return { actions, asked, refused, notes, waiting, earliestReset, stories: classify(s, [...overlapping].sort((a, b) => a - b)),
+  return { actions, asked, refused, notes, waiting, earliestReset, readyToMerge, blocked, stories: classify(s, [...overlapping].sort((a, b) => a - b)),
     state: { ...state, waits: { ...waits(s), over, reviews: records } } };
 }
 

@@ -34,7 +34,10 @@ async function deploy(cfg, root) {
   }
 }
 
-const list = (numbers) => numbers.map((n) => `#${n}`).join(', ');
+// An agent's words must not notify anyone.
+const quiet = (text) => text.replace(/@(?=\w)/g, '@\u200b');
+
+const list = (numbers) =>numbers.map((n) => `#${n}`).join(', ');
 
 function waitLines(waits, now) {
   const lines = [];
@@ -65,6 +68,7 @@ function render(s, p, { state, stories, refused, paragraph, down, deploying }) {
     lines.push(`- ${label}: ${st[key].length ? list(st[key]) : 'none'}`);
   }
   const owner = [...st.needsDecision.map((n) => `- #${n}: needs a decision`), ...st.humanOnly.map((n) => `- #${n}: for a person (human-only)`),
+    ...p.readyToMerge.map((n) => `- #${n}: reviewed and green, ready to merge${p.blocked ? ' once the working branch is green' : ''}`),
     ...s.prs.filter((x) => x.fork).map((x) => `- #${x.number}: a pull request from a fork, neither reviewed nor merged by the pass`)];
   lines.push('', '### Waits for the owner', ...(owner.length ? owner : ['Nothing.']));
   const attention = st.needsAttention.map((n) => {
@@ -79,8 +83,7 @@ function render(s, p, { state, stories, refused, paragraph, down, deploying }) {
   const notes = [...p.notes, ...(down && p.waiting ? ['The coordinator gave no usable answer: new stories wait.'] : []), ...s.bad];
   if (notes.length) lines.push('', '### Notes', ...notes.map((n) => `- ${n}`));
   if (refused.length) lines.push('', '### Refused this pass', ...refused.map((r) => `- ${r}`));
-  // An agent's words must not notify anyone.
-  if (paragraph) lines.push('', '### From the coordinator', paragraph.replace(/\s+/g, ' ').replace(/@(?=\w)/g, '@​'));
+  if (paragraph) lines.push('', '### From the coordinator', quiet(paragraph.replace(/\s+/g, ' ')));
   return lines.join('\n').slice(0, 60000);
 }
 
@@ -191,7 +194,7 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
       move(a.issue, 'needsAttention');
       if (dryRun) return;
       gh.addLabels(a.issue, ['needs-attention']);
-      gh.comment(a.issue, `Needs attention: ${a.reason}`);
+      gh.comment(a.issue, `Needs attention: ${quiet(a.reason)}`);
     },
     'cancel-run': (a) => {
       say(`cancel the run of #${a.issue}: over its time`);
@@ -215,7 +218,7 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
         }
         move(a.issue, 'inProgress');
       }
-      const id = gh.comment(a.issue, `<!-- fleet:brief ${JSON.stringify(b).replace(/>/g, '\\u003e')} -->\n${a.text}`);
+      const id = gh.comment(a.issue, `<!-- fleet:brief ${JSON.stringify(b).replace(/>/g, '\\u003e')} -->\n${quiet(a.text)}`);
       gh.startWorkflow('fleet-build.yml', { issue: b.issue, attempt: b.attempt, kind: b.kind, tool: b.tool, model: b.model, effort: b.effort,
         runner: JSON.stringify(b.runner), brief: id, branch: b.branch, from: b.from });
       say(line);

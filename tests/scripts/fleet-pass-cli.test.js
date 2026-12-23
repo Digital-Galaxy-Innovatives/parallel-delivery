@@ -94,8 +94,8 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.match(log,/api -X POST repos\/\{owner\}\/\{repo\}\/issues\/12\/assignees -f assignees\[\]=fleet-bot/);
     assert.match(log, /issues\/12\/labels -f labels\[\]=fleet -f labels\[\]=in-progress/);
     assert.match(log, /issues\/12\/comments -f body=<!-- fleet:brief \{"issue":12,"attempt":1,"kind":"build"/);
-    assert.match(log, /workflow run fleet-build\.yml -f issue=12 -f attempt=1 -f kind=build -f tool=codex -f model=model-b -f effort=high -f runner=\["self-hosted","one"\] -f brief=900 -f branch=feature\/fleet-12-story-12-a1 -f from=dev/);
-    assert.match(log, new RegExp(`workflow run fleet-review\\.yml -f pr=35 -f issue= -f tool=claude -f model=model-a -f effort=medium -f runner=\\["self-hosted","one"\\] -f head=${'c'.repeat(40)} -f round=1`));
+    assert.match(log, /workflow run fleet-build\.yml -f issue=12 -f attempt=1 -f kind=build -f tool=codex -f model=model-b -f effort=high -f runner=\["fleet","server-one","agent-codex"\] -f brief=900 -f branch=feature\/fleet-12-story-12-a1 -f from=dev/);
+    assert.match(log, new RegExp(`workflow run fleet-review\\.yml -f pr=35 -f issue= -f tool=claude -f model=model-a -f effort=medium -f runner=\\["fleet","server-one","agent-claude"\\] -f head=${'c'.repeat(40)} -f round=1`));
     assert.equal(p.read('merge-log').trim().replace(/\s+/g, ' '), '34 --no-wait --no-check');
     assert.equal(p.read('deploy-log'), 'deployed\n');
     const state = statusState(statusBody(log));
@@ -181,7 +181,7 @@ describe('fleet-pass', { concurrency: 4 }, () => {
 
   test('a lost job is noted and a stale attempt is closed', async (t) => {
     const brief = (id, o) => ghComment(id, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev',
-      tool: 'codex', model: 'model-b', effort: 'high', runner: ['self-hosted', 'one'], counts: true, ...o }, 'Build it.'), { created_at: iso(DAY) });
+      tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true, ...o }, 'Build it.'), { created_at: iso(DAY) });
     const p = using(t, { answer: { retries: [{ issue: 12, again: true, note: 'again' }] } });
     p.git('push', '-q', 'origin', 'dev:feature/x-12-a1', 'dev:feature/x-12-a2');
     p.setBoard({
@@ -242,6 +242,29 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.equal(r.code, 0, r.all);
     assert.equal(p.git('rev-parse', 'HEAD').trim(), head);
     assert.equal(statusState(statusBody(p.gh())).deployedSha, head);
+  });
+
+  test('merge_working_branch_by: people is listed in the status comment and nothing is merged', async (t) => {
+    const p = using(t, { board: { comments: passed, prs: [ghPr(34, HEAD)] } });
+    const yml = path.join(p.root, 'delivery.yml');
+    fs.writeFileSync(yml, fs.readFileSync(yml, 'utf8').replace('merge_working_branch_by: coordinator', 'merge_working_branch_by: people'));
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.equal(p.read('merge-log'), '');
+    assert.equal(p.read('deploy-log'), 'deployed\n');
+    assert.match(statusBody(p.gh()), /### Waits for the owner\n- #34: reviewed and green, ready to merge/);
+  });
+
+  test('text an agent wrote notifies nobody, and the job still reads it', async (t) => {
+    const old = ghComment(100, marker('brief', { issue: 13, attempt: 1, kind: 'build', branch: 'feature/x-13-a1', from: 'dev', tool: 'codex',
+      model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true }, 'Build thirteen.'), { created_at: iso(DAY) });
+    const answer = { ...startAnswer({ brief: 'Ask @octocat, then @org/team.' }), retries: [{ issue: 13, again: true, note: 'Tell @hubot.' }] };
+    const p = using(t, { answer, board: { issues: [MARKED(1), ghIssue(12, { labels: [{ name: 'agent-ready' }] }),
+      ghIssue(13, { labels: [{ name: 'fleet' }], assignees: [{ login: 'fleet-bot' }], comments: 1 })], comments: { 13: [old] } } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    for (const said of ['Ask @\u200boctocat, then @\u200borg/team.', 'Tell @\u200bhubot.']) assert.ok(p.gh().includes(said), said);
+    assert.doesNotMatch(p.gh(), /@(octocat|org|hubot)/);
   });
 
   test('a failed deploy is tried once per commit and put in the status comment', async (t) => {

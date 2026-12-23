@@ -16,7 +16,8 @@ const SHA = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
 
 const settingsText = (extra = []) => ['fleet: on', 'working_branch: dev', 'release_branch: main',
-  'coordinator_agent: claude:model-a', 'agents: claude:model-a, codex:model-b', 'deploy_command: node deploy.js', ...extra].join('\n');
+  'coordinator_agent: claude:model-a', 'agents: claude:model-a, codex:model-b', 'deploy_command: node deploy.js',
+  'merge_working_branch_by: coordinator', ...extra].join('\n');
 const settings = (extra) => load('settings').parse(settingsText(extra));
 
 const tool = (name, model, account = 'A') => ({ tool: name, models: [model], account });
@@ -36,7 +37,7 @@ const review = (verdict, { commit = HEAD.slice(0, 7), at = NOW - HOUR, id = 1 } 
 
 // A build brief of story <issue>; its branch is feature/x-<issue>-thing-a<attempt>.
 const brief = (id, number, o = {}) => ({ id, issue: number, attempt: 1, kind: 'build', from: 'dev', tool: 'claude', model: 'model-a',
-  effort: 'high', runner: ['self-hosted', 'one'], counts: true, at: NOW - 3 * HOUR, text: `Build story ${number}.`,
+  effort: 'high', runner: ['fleet', 'server-one', 'agent-claude'], counts: true, at: NOW - 3 * HOUR, text: `Build story ${number}.`,
   ...o, branch: o.branch ?? `feature/x-${number}-thing-a${o.attempt ?? 1}` });
 const done = (briefId, outcome = 'done', o = {}) => ({ brief: briefId, outcome, account: null, resetAt: null, at: NOW - 2 * HOUR, on: null, ...o });
 
