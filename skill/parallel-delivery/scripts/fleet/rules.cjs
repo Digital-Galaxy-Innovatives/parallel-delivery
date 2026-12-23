@@ -184,9 +184,9 @@ function overAccounts(s) {
   return Object.fromEntries(Object.entries(over).filter(([, until]) => until > s.now));
 }
 
-// How far back the job runs are read. Never less than a job's time limit and an hour, which covers whatever can still
-// be going, with or without a brief or record that says so. Further only for the unanswered latest brief of a story the
-// pass still has work on.
+// How far back the job runs are read by time; what is still going is read by its status, whatever its age. Never less
+// than a job's time limit and an hour. Further only for the unanswered latest brief of a story the pass still has work
+// on, to tell a job that ended well from a lost one.
 function runsSince(s) {
   const times = [s.now - s.cfg.jobTimeout * MIN];
   for (const issue of s.issues) {

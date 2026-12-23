@@ -97,15 +97,18 @@ function connect(root) {
     issue: (n) => json(['api', `${REPO}/issues/${n}`]),
     openPrs: () => json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', PR_FIELDS]),
     mergedPrs: (base) => json(['pr', 'list', '--state', 'merged', '--base', base, '--limit', '100', '--json', 'number,headRefName,body,mergedAt']),
-    // Every workflow_dispatch run made since the given time, newest first. Not GitHub's own filter for the event:
-    // a filtered list stops at 1000 runs.
+    // Every workflow_dispatch run made since the given time, and every one still going however old, each once. Not
+    // GitHub's own filter for the event: a filtered list stops at 1000 runs. The lists by status are short.
     jobRuns: (since) => {
-      const runs = [];
+      const list = (query) => json(['api', `${REPO}/actions/runs?${query}`]).workflow_runs;
+      const runs = [...list('status=in_progress&per_page=100'), ...list('status=queued&per_page=100')];
       for (let page = 1; ; page++) {
-        const batch = json(['api', `${REPO}/actions/runs?per_page=100&page=${page}`]).workflow_runs;
-        runs.push(...batch.filter((r) => r.event === 'workflow_dispatch'));
-        if (batch.length < 100 || Date.parse(batch[batch.length - 1].created_at) < since) return runs;
+        const batch = list(`per_page=100&page=${page}`);
+        runs.push(...batch);
+        if (batch.length < 100 || Date.parse(batch[batch.length - 1].created_at) < since) break;
       }
+      // By id, the list by time last: it was read last, so it knows best how a run stands.
+      return [...new Map(runs.filter((r) => r.event === 'workflow_dispatch').map((r) => [r.id, r])).values()];
     },
     headRuns: (sha) => json(['api', `${REPO}/actions/runs?head_sha=${sha}&per_page=100`]).workflow_runs,
 

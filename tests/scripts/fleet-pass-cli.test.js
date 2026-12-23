@@ -4,6 +4,7 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const h = require('./fleet-pass-helpers');
 const { startHealthServer, fakeTool, makeProject } = require('./harness');
 
@@ -281,42 +282,63 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.equal(statusState(body).deployTriedSha ?? null, null);
   });
 
-  test('one pass at a time in a checkout: a living owner is left to it, a dead one is taken over', async (t) => {
+  test('one pass at a time in a checkout: a living other is left to it, a dead one is cleared away', async (t) => {
     const p = using(t, { board: {} });
-    const lock = path.join(p.root, '.git', 'parallel-delivery-fleet-pass.lock');
-    fs.writeFileSync(path.join(p.root, 'deploy.js'),
-      'require("fs").copyFileSync(".git/parallel-delivery-fleet-pass.lock", ' + JSON.stringify(path.join(p.outside, 'held')) + ');\n');
-    fs.writeFileSync(lock, process.pid + '\n');
+    const git = path.join(p.root, '.git');
+    const locks = () => fs.readdirSync(git).filter((f) => f.startsWith('parallel-delivery-fleet-pass.lock')).sort();
+    const theirs = 'parallel-delivery-fleet-pass.lock.' + process.pid;
+    // What the pass's own files are while it runs: deploy_command lists them.
+    fs.writeFileSync(path.join(p.root, 'deploy.js'), 'const fs = require("fs"); fs.writeFileSync(' + JSON.stringify(path.join(p.outside, 'held'))
+      + ', fs.readdirSync(".git").filter((f) => f.startsWith("parallel-delivery-fleet-pass.lock")).join());\n');
+    fs.writeFileSync(path.join(git, theirs), 'theirs');
     const held = await p.run();
     assert.equal(held.code, 0, held.all);
     assert.match(held.stdout, new RegExp('another fleet pass \\(process ' + process.pid + '\\) is running'));
     assert.equal(p.gh(), '');
-    assert.equal(fs.readFileSync(lock, 'utf8'), process.pid + '\n');
+    assert.deepEqual(locks(), [theirs]);
+    assert.equal(fs.readFileSync(path.join(git, theirs), 'utf8'), 'theirs');
     // --dry-run takes none, so it is not held up either.
     assert.equal((await p.run(['--dry-run'])).code, 0);
     assert.notEqual(p.gh(), '');
-    assert.ok(fs.existsSync(lock));
-    fs.writeFileSync(lock, '999999999\n');
+    assert.deepEqual(locks(), [theirs]);
+    fs.renameSync(path.join(git, theirs), path.join(git, 'parallel-delivery-fleet-pass.lock.999999999'));
     const r = await p.run();
     assert.equal(r.code, 0, r.all);
-    assert.match(p.read('held'), /^\d+\n$/);
-    assert.notEqual(p.read('held'), '999999999\n');
-    assert.ok(!fs.existsSync(lock));
-    // Also removed by a pass that could not work.
+    assert.match(p.read('held'), /^parallel-delivery-fleet-pass\.lock\.\d+$/);
+    assert.deepEqual(locks(), []);
+    // The own file goes after a pass that could not work, too.
     fs.writeFileSync(path.join(p.outside, 'gh-rules.json'), '[]');
     assert.equal((await p.run()).code, 1);
-    assert.ok(!fs.existsSync(lock));
+    assert.deepEqual(locks(), []);
   });
 
-  test('a lock that is no longer the pass\'s own is left when the pass ends', async (t) => {
-    const p = using(t, { board: {} });
-    const lock = path.join(p.root, '.git', 'parallel-delivery-fleet-pass.lock');
-    // While the pass runs, the lock comes to name a living process that is not the pass.
-    fs.writeFileSync(path.join(p.root, 'deploy.js'),
-      'require("fs").writeFileSync(".git/parallel-delivery-fleet-pass.lock", "' + process.pid + '\\n");\n');
-    const r = await p.run();
-    assert.equal(r.code, 0, r.all);
-    assert.equal(fs.readFileSync(lock, 'utf8'), process.pid + '\n');
+  test('two takers that both wrote their file before either looked do not both get the lock', async (t) => {
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lock-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    // Each waits for the other just before it looks, and again just after, then stays until both have answered.
+    const taker = `const fs = require('fs'); const path = require('path');
+      const [board, dir] = process.argv.slice(1);
+      const look = fs.readdirSync;
+      const both = (mark) => {
+        fs.writeFileSync(path.join(dir, mark + '-' + process.pid), '');
+        for (let i = 0; look(dir).filter((f) => f.startsWith(mark + '-')).length < 2; i++) {
+          if (i > 1500) process.exit(3);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+      };
+      fs.readdirSync = (...a) => { both('before'); const seen = look(...a); both('after'); return seen; };
+      const holder = require(board).takeLock(path.join(dir, 'pass.lock'));
+      process.stdout.write(holder === null ? 'got' : 'held');
+      both('answered');`;
+    const one = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', taker, path.join(h.scripts, 'fleet', 'board.cjs'), dir], { stdio: ['ignore', 'pipe', 'inherit'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.once('error', reject);
+      child.once('close', (code) => (code === 0 ? resolve(out) : reject(new Error('taker ended with ' + code))));
+    });
+    const answers = await Promise.all([one(), one()]);
+    assert.ok(answers.filter((a) => a === 'got').length < 2, answers.join());
   });
 
   const theirs = (id) => ghComment(id, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/fleet-12-story-12-a1', from: 'dev',
@@ -363,6 +385,32 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.equal(r.code, 0, r.all);
     assert.match(p.gh(), /actions\/runs\?per_page=100&page=2$/m);
     assert.doesNotMatch(p.gh(), /page=3|needs-attention/);
+  });
+
+  const overdue = (id, workflow, title) => ({ id, path: '.github/workflows/' + workflow + '.yml', display_title: title, created_at: iso(10 * HOUR) });
+  const cancels = (log, id) => log.split('\n').filter((l) => l === 'run cancel ' + id).length;
+
+  test('a review still going far past what is read by time is cancelled, and a run listed twice counts once', async (t) => {
+    const review = (id) => overdue(id, 'fleet-review', 'fleet-review pr=34 head=' + HEAD + ' round=1');
+    // 50 is found only by its status; 51 by its status and by time.
+    const p = using(t, { board: { prs: [ghPr(34, HEAD)], comments: passed, in_progress: [review(50), review(51)],
+      jobRuns: [{ ...review(51), status: 'in_progress' }] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.deepEqual([cancels(p.gh(), 50), cancels(p.gh(), 51)], [1, 1], p.gh());
+  });
+
+  test('a build of a finished pull request still going far past what is read by time is cancelled as timed out', async (t) => {
+    const brief = ghComment(101, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev', tool: 'codex',
+      model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true }, 'Build it.'), { created_at: iso(10 * HOUR) });
+    const p = using(t, { board: {
+      issues: [MARKED(1), ghIssue(12, { labels: [{ name: 'fleet' }], assignees: [{ login: 'fleet-bot' }], comments: 1 })],
+      comments: { 12: [brief], ...passed }, prs: [ghPr(34, HEAD, { headRefName: 'feature/x-12-a1' })],
+      queued: [overdue(60, 'fleet-build', 'fleet-build issue=12 brief=101'), { ...overdue(61, 'ci', 'a push'), event: 'push' }] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.equal(cancels(p.gh(), 60), 1, p.gh());
+    assert.doesNotMatch(p.gh(), /run cancel 61|workflow run|needs-attention/);
   });
 
   test('the coordinator gets no GitHub token, however its variable is written', async (t) => {

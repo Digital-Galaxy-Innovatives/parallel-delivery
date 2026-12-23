@@ -670,24 +670,43 @@ describe('what an independent review found', () => {
     assert.deepEqual(types(r), []);
   });
 
-  test('a dead owner\'s lock that another pass has just taken over stays with that pass', (t) => {
+  // A pass lock in a folder of its own, with the pass files named after it.
+  function passLock(t) {
     const fs = require('node:fs');
     const path = require('node:path');
     const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lock-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const file = path.join(dir, 'pass.lock');
-    fs.writeFileSync(file, '999999999\n');
-    const read = fs.readFileSync;
-    let taken = false;
-    // Between this pass reading the dead owner and acting on it, another one takes the lock over.
-    t.mock.method(fs, 'readFileSync', (name, ...rest) => {
-      const text = read(name, ...rest);
-      if (name === file && !taken) { taken = true; fs.writeFileSync(file, `${process.ppid}\n`); }
-      return text;
-    });
-    assert.equal(h.load('board').takeLock(file), `process ${process.ppid}`);
-    assert.equal(read(file, 'utf8'), `${process.ppid}\n`);
-    assert.deepEqual(fs.readdirSync(dir), ['pass.lock']);
+    return { fs, file: path.join(dir, 'pass.lock'), put: (name, text = '') => fs.writeFileSync(path.join(dir, name), text),
+      files: () => fs.readdirSync(dir).sort(), read: (name) => fs.readFileSync(path.join(dir, name), 'utf8') };
+  }
+
+  test('a living pass holds the lock, and its file is not touched', (t) => {
+    const p = passLock(t);
+    p.put(`pass.lock.${process.ppid}`, 'theirs');
+    assert.equal(h.load('board').takeLock(p.file), `process ${process.ppid}`);
+    assert.deepEqual(p.files(), [`pass.lock.${process.ppid}`]);
+    assert.equal(p.read(`pass.lock.${process.ppid}`), 'theirs');
+  });
+
+  test('a dead pass\'s file is removed and the lock taken, and giving it back leaves nothing', (t) => {
+    const p = passLock(t);
+    const { takeLock, dropLock } = h.load('board');
+    p.put('pass.lock.999999999');
+    assert.equal(takeLock(p.file), null);
+    assert.deepEqual(p.files(), [`pass.lock.${process.pid}`]);
+    dropLock(p.file);
+    assert.deepEqual(p.files(), []);
+    dropLock(p.file);
+  });
+
+  test('files that only start like the lock\'s name are left alone', (t) => {
+    const p = passLock(t);
+    const { takeLock, dropLock } = h.load('board');
+    const others = ['pass.lock', 'pass.lock.0', 'pass.lock.12x', 'pass.lock.bak', 'pass.lockfile'];
+    others.forEach((name) => p.put(name));
+    assert.equal(takeLock(p.file), null);
+    dropLock(p.file);
+    assert.deepEqual(p.files(), others);
   });
 
   const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', ...o });
@@ -713,29 +732,6 @@ describe('what an independent review found', () => {
     assert.deepEqual(jobs(r), []);
     assert.deepEqual(r.stories.done, [12]);
     assert.deepEqual(r.stories.ready, []);
-  });
-
-  test('a pass lock not yet written is held for ten seconds', () => {
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lock-'));
-    const file = path.join(dir, 'pass.lock');
-    const { takeLock } = h.load('board');
-    const aged = (text, seconds) => {
-      fs.writeFileSync(file, text);
-      const then = new Date(Date.now() - seconds * 1000);
-      fs.utimesSync(file, then, then);
-    };
-    for (const text of ['', 'not a number']) {
-      aged(text, 1);
-      assert.equal(takeLock(file), 'just starting', JSON.stringify(text));
-      assert.equal(fs.readFileSync(file, 'utf8'), text);
-      aged(text, 11);
-      assert.equal(takeLock(file), null, JSON.stringify(text));
-      assert.equal(fs.readFileSync(file, 'utf8'), `${process.pid}\n`);
-    }
-    assert.equal(takeLock(file), `process ${process.pid}`);
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   test('a marked comment of someone who may not write is dropped before it is read, without a note', () => {

@@ -1,6 +1,7 @@
 'use strict';
 // GitHub's raw answers, made into one plain snapshot. Nothing a comment or a title says is trusted beyond its shape.
 const fs = require('node:fs');
+const path = require('node:path');
 const { runsSince } = require('./rules.cjs');
 
 const STATUS_TITLE = 'Delivery status';
@@ -230,56 +231,28 @@ function alive(pid) {
   }
 }
 
-// Who holds a pass lock, or null when its owner has ended.
-function lockHolder(file) {
-  let pid = 0;
-  try {
-    pid = Number(fs.readFileSync(file, 'utf8').trim());
-  } catch {
-    // Unreadable, or gone: its age decides.
-  }
-  if (pid > 0) return alive(pid) ? `process ${pid}` : null;
-  // Its owner may be between creating the file and writing its id into it.
-  const made = fs.statSync(file, { throwIfNoEntry: false });
-  return made && Date.now() - made.mtimeMs < 10000 ? 'just starting' : null;
-}
-
-// One pass at a time in a checkout. Returns null when the lock is taken, else who holds it.
+// One pass at a time in a checkout. Every pass has a file of its own, <lock>.<process id>, and never touches a living
+// pass's. It writes its own before it looks for others, so of two at least one sees the other: both can never go on.
+// Both may stand back when they start in the same instant: that is accepted, the next pass does the work.
+// Returns null when the lock is taken, else who holds it.
 function takeLock(file) {
-  const aside = `${file}.${process.pid}`;
-  for (;;) {
-    try {
-      fs.writeFileSync(file, `${process.pid}\n`, { flag: 'wx' });
-      return null;
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
+  const dir = path.dirname(file);
+  const prefix = `${path.basename(file)}.`;
+  fs.writeFileSync(`${file}.${process.pid}`, '');
+  for (const name of fs.readdirSync(dir)) {
+    const pid = name.startsWith(prefix) && /^[1-9]\d*$/.test(name.slice(prefix.length)) ? Number(name.slice(prefix.length)) : null;
+    if (!pid || pid === process.pid) continue;
+    if (alive(pid)) {
+      dropLock(file);
+      return `process ${pid}`;
     }
-    const holder = lockHolder(file);
-    if (holder) return holder;
-    // Renaming the dead owner's file away is a step only one pass can take: the others find it gone.
-    try {
-      fs.renameSync(file, aside);
-    } catch (e) {
-      if (e.code === 'ENOENT') continue;
-      throw e;
-    }
-    // It may have become a living pass's lock since it was read: then it goes back, never over a newer one.
-    const kept = lockHolder(aside);
-    if (kept) {
-      try {
-        fs.linkSync(aside, file);
-      } catch (e) {
-        if (e.code !== 'EEXIST') throw e;
-      }
-    }
-    fs.rmSync(aside, { force: true });
-    if (kept) return kept;
+    fs.rmSync(path.join(dir, name), { force: true });
   }
+  return null;
 }
 
-// Only a lock that still names this process: another pass may hold it by now.
 function dropLock(file) {
-  if (fs.existsSync(file) && Number(fs.readFileSync(file, 'utf8')) === process.pid) fs.rmSync(file, { force: true });
+  fs.rmSync(`${file}.${process.pid}`, { force: true });
 }
 
 // "<pull request> <pid> <start>", as wait-and-merge writes it.
