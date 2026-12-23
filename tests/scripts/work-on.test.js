@@ -632,30 +632,38 @@ describe('work-on', () => {
       '+refs/*:refs/*',
       'refs/heads/*:refs/h*',
     ];
-    for (const rule of refusedRules) {
-      const p = makeProject({ deliveryExtra: baseDelivery() });
-      try {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const origRules = p.git('config', '--get-all', 'remote.origin.fetch').trim().split(/\r?\n/).filter(Boolean);
+      const branchesBefore = p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
+      const entriesBefore = fs.readdirSync(p.tmp).sort();
+      for (const rule of refusedRules) {
         p.git('config', '--add', 'remote.origin.fetch', rule);
-        const branchesBefore = p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
-        const entriesBefore = fs.readdirSync(p.tmp).sort();
-        const gitCalls = [];
-        const gh = makeFakeGh({ user: 'dev1' });
+        try {
+          const gitCalls = [];
+          const gh = makeFakeGh({ user: 'dev1' });
 
-        const r = runWorkOn(['26'], { cwd: p.root, gh, gitCalls });
-        assert.equal(r.code, 1, `expected refusal for rule ${rule}`);
-        assert.equal(r.stdout, '', `expected empty stdout for rule ${rule}`);
-        assert.match(r.stderr, /refs\/heads\//);
-        assert.match(r.stderr, /ordinary clone/i);
-        assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
-        assert.ok(!gitCalls.some((a) => a.includes('fetch')));
-        assert.equal(
-          p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
-          branchesBefore,
-        );
-        assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
-      } finally {
-        p.cleanup();
+          const r = runWorkOn(['26'], { cwd: p.root, gh, gitCalls });
+          assert.equal(r.code, 1, `expected refusal for rule ${rule}`);
+          assert.equal(r.stdout, '', `expected empty stdout for rule ${rule}`);
+          assert.match(r.stderr, /refs\/heads\//);
+          assert.match(r.stderr, /ordinary clone/i);
+          assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+          assert.ok(!gitCalls.some((a) => a.includes('fetch')));
+          assert.equal(
+            p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
+            branchesBefore,
+          );
+          assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
+        } finally {
+          p.git('config', '--unset-all', 'remote.origin.fetch');
+          for (const orig of origRules) {
+            p.git('config', '--add', 'remote.origin.fetch', orig);
+          }
+        }
       }
+    } finally {
+      p.cleanup();
     }
 
     const pAllowed = makeProject({ deliveryExtra: baseDelivery() });
@@ -1646,6 +1654,88 @@ describe('work-on', () => {
       assert.match(r.stderr, /already checked out at/i);
       assert.ok(r.stderr.includes('update-refs-wt'), `stderr should name rebase worktree: ${r.stderr}`);
       assert.equal(p.git('rev-parse', 'refs/heads/feature/zz-26-mid').trim(), midSha);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('failed_ff_merge_keeps_upstream_and_marker_and_return_warns', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const ranFile = path.join(p.outside, 'setup-ran');
+      const ranPathPosix = ranFile.replace(/\\/g, '/');
+      fs.appendFileSync(
+        path.join(p.root, 'delivery.yml'),
+        `setup_command: node -e "require('fs').writeFileSync('${ranPathPosix}', 'yes')"\n`,
+      );
+      p.git('add', 'delivery.yml');
+      p.git('commit', '-q', '-m', 'add setup_command');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const other = pushRemoteBranch(p, 'feature/zz-26-behind', 'file.txt', 'v1\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-behind:refs/heads/feature/zz-26-behind');
+      const behindSha = p.git('rev-parse', 'refs/heads/feature/zz-26-behind').trim();
+
+      fs.writeFileSync(path.join(other, 'file.txt'), 'v2\n');
+      git(other, 'add', 'file.txt');
+      git(other, 'commit', '-q', '-m', 'unsigned remote commit');
+      git(other, 'push', '-q', 'origin', 'feature/zz-26-behind');
+
+      p.git('config', 'merge.verifySignatures', 'true');
+
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(first.code, 1, first.stderr);
+      const wt = path.join(path.dirname(p.root), 'project-26');
+      assert.ok(fs.existsSync(wt), 'worktree must be kept');
+      assert.equal(git(wt, 'rev-parse', 'HEAD').trim(), behindSha);
+      assert.equal(git(wt, 'config', '--get', 'branch.feature/zz-26-behind.remote').trim(), 'origin');
+      assert.equal(git(wt, 'config', '--get', 'branch.feature/zz-26-behind.merge').trim(), 'refs/heads/feature/zz-26-behind');
+      const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+      const markerPath = path.join(wtGitDir, 'fleet-setup-incomplete');
+      assert.ok(fs.existsSync(markerPath), 'setup marker must be written before merge');
+      assert.ok(!fs.existsSync(ranFile), 'setup_command must not run when merge fails');
+      assert.match(first.stderr, /fast-forward/i);
+
+      const second = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(second.code, 0, second.stderr);
+      assert.equal(realPath(lastLine(second.stdout)), realPath(wt));
+      assert.equal(git(wt, 'rev-parse', 'HEAD').trim(), behindSha, 'HEAD must stay unchanged on return');
+      assert.match(second.stderr, /setup_command did not finish/i);
+      const behindLines = second.stderr.split(/\r?\n/).filter((l) => /behind origin/i.test(l));
+      assert.equal(behindLines.length, 1, `expected one behind-origin line: ${second.stderr}`);
+      assert.ok(
+        behindLines[0].includes('git merge --ff-only origin/feature/zz-26-behind'),
+        `missing ff-only command in note: ${behindLines[0]}`,
+      );
+      assert.ok(fs.existsSync(markerPath), 'setup marker must remain');
+      assert.ok(!fs.existsSync(ranFile), 'setup_command must not rerun on return');
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('returning_level_or_ahead_prints_no_behind_note', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      pushRemoteBranch(p, 'feature/zz-26-level', 'file.txt', 'v1\n');
+      const gh = makeFakeGh({ user: 'dev1' });
+
+      const first = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(first.code, 0, first.stderr);
+      const wt = lastLine(first.stdout);
+
+      const levelReturn = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(levelReturn.code, 0, levelReturn.stderr);
+      assert.doesNotMatch(levelReturn.stderr, /behind origin/i);
+
+      fs.writeFileSync(path.join(wt, 'ahead.txt'), 'local\n');
+      git(wt, 'add', 'ahead.txt');
+      git(wt, 'commit', '-q', '-m', 'local ahead commit');
+
+      const aheadReturn = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(aheadReturn.code, 0, aheadReturn.stderr);
+      assert.doesNotMatch(aheadReturn.stderr, /behind origin/i);
     } finally {
       p.cleanup();
     }

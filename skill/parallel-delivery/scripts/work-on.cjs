@@ -605,6 +605,7 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   let targetBranch = null;
   let isNewBranch = false;
   let isNewWorktree = false;
+  let wtGitDir = null;
 
   if (fs.existsSync(worktreePath)) {
     const stat = fs.statSync(worktreePath);
@@ -744,8 +745,8 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
       return 0;
     };
 
+    let needsFastForward = false;
     if (refExists(`refs/heads/${targetBranch}`)) {
-      let needsFastForward = false;
       if (!isNewBranch) {
         if (ensureRemoteTrackingRef(targetBranch) !== 0) return 1;
         const localShaRes = git(repoDir, ['rev-parse', `refs/heads/${targetBranch}`]);
@@ -779,12 +780,6 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
       if (addRes.error || addRes.status !== 0) {
         return failAfterClaim(`Could not create worktree at ${worktreePath}: ${gitErr(addRes)}`);
       }
-      if (needsFastForward) {
-        const mergeRes = git(worktreePath, ['merge', '--ff-only', `refs/remotes/origin/${targetBranch}`]);
-        if (mergeRes.error || mergeRes.status !== 0) {
-          return failAfterClaim(`Could not fast-forward ${targetBranch} to origin/${targetBranch}: ${gitErr(mergeRes)}. The worktree was kept at ${worktreePath}.`);
-        }
-      }
     } else {
       const baseBranch = isNewBranch ? config.workingBranch : targetBranch;
       if (ensureRemoteTrackingRef(baseBranch) !== 0) return 1;
@@ -801,16 +796,34 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
     if (setRemote.status !== 0 || setMerge.status !== 0) {
       return failAfterClaim(`Could not configure upstream tracking for ${targetBranch}.`);
     }
+
+    const newWtGitDirRes = git(worktreePath, ['rev-parse', '--git-dir']);
+    if (newWtGitDirRes.error || newWtGitDirRes.status !== 0) {
+      return failAfterClaim(`Could not locate git directory for ${worktreePath}.`);
+    }
+    wtGitDir = path.resolve(worktreePath, newWtGitDirRes.stdout.trim());
+    if (config.setupCommand) {
+      fs.writeFileSync(path.join(wtGitDir, SETUP_MARKER_FILE), `${config.setupCommand}\n`, 'utf8');
+    }
+
+    if (needsFastForward) {
+      const mergeRes = git(worktreePath, ['merge', '--ff-only', `refs/remotes/origin/${targetBranch}`]);
+      if (mergeRes.error || mergeRes.status !== 0) {
+        return failAfterClaim(`Could not fast-forward ${targetBranch} to origin/${targetBranch}: ${gitErr(mergeRes)}. The worktree was kept at ${worktreePath}.`);
+      }
+    }
   }
 
   err('Push after every commit: git push');
 
   // 7. Write fleet-env inside the worktree's own git directory
-  const wtGitDirRes = git(worktreePath, ['rev-parse', '--git-dir']);
-  if (wtGitDirRes.error || wtGitDirRes.status !== 0) {
-    return failAfterClaim(`Could not locate git directory for ${worktreePath}.`);
+  if (!wtGitDir) {
+    const wtGitDirRes = git(worktreePath, ['rev-parse', '--git-dir']);
+    if (wtGitDirRes.error || wtGitDirRes.status !== 0) {
+      return failAfterClaim(`Could not locate git directory for ${worktreePath}.`);
+    }
+    wtGitDir = path.resolve(worktreePath, wtGitDirRes.stdout.trim());
   }
-  const wtGitDir = path.resolve(worktreePath, wtGitDirRes.stdout.trim());
   const fleetEnvPath = path.join(wtGitDir, 'fleet-env');
   const fleetEnvBody = Object.entries(slot.env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
   if (isNewWorktree || !fs.existsSync(fleetEnvPath)) {
@@ -826,8 +839,22 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
     err(`Then remove ${setupMarkerPath}.`);
   }
 
+  if (!isNewWorktree) {
+    const localShaRes = git(repoDir, ['rev-parse', '--verify', `refs/heads/${targetBranch}`]);
+    const originShaRes = git(repoDir, ['rev-parse', '--verify', `refs/remotes/origin/${targetBranch}`]);
+    if (!localShaRes.error && localShaRes.status === 0 && !originShaRes.error && originShaRes.status === 0) {
+      const localSha = localShaRes.stdout.trim();
+      const originSha = originShaRes.stdout.trim();
+      if (localSha && originSha && localSha !== originSha) {
+        const behindRes = git(repoDir, ['merge-base', '--is-ancestor', localSha, originSha]);
+        if (!behindRes.error && behindRes.status === 0) {
+          err(`Note: ${targetBranch} is behind origin/${targetBranch}. Run in ${worktreePath}: git merge --ff-only origin/${targetBranch}`);
+        }
+      }
+    }
+  }
+
   if (isNewWorktree && config.setupCommand) {
-    fs.writeFileSync(setupMarkerPath, `${config.setupCommand}\n`, 'utf8');
     const setupRes = runShell(config.setupCommand, {
       cwd: worktreePath,
       env: { ...env, ...slot.env },
