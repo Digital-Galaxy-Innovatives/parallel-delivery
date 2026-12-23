@@ -5,3 +5,4 @@ node_modules/
 agent-monitor.config.json
 hub.config.json
 hub-devices.json
+hub-state.json

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Hub:** save device sessions and project progress atomically (mode `0600`, throttled every 5 seconds and flushed on
+  clean stop) to `stateFile` (`--state-file`, default `hub-state.json` beside the config, ignored by git). Restored
+  devices stay offline until heard from; revoked or expired devices are dropped; corrupt or unsupported state files are
+  kept as `hub-state.json.bad` and the hub starts empty.
+- **Hub:** new `add-progress <project>` command creates a progress-only bearer token (`list-devices` shows it,
+  `revoke-device <project>` removes it). `POST /api/progress` accepts exact story counts, `workingBranchGreen`,
+  `lastMergeAt` and `lastDeployAt` (401/403 token isolation, 400 strict validation, 413 over 4096 bytes), sends progress
+  in `/api/sessions` and the event stream, and shows a progress row above each project (including projects with no
+  sessions).
+- **Hub:** add `hub/deploy/agent-hub.service` and `hub/deploy/Caddyfile.example`, and expand `hub/README.md` with
+  "Run it on a server" and the recommendation to set `historyHours` to `168` for a fleet project.
+
 ## 0.9.1 (22 December 2026)
 
 - **Scripts:** new `release-check` (`.sh` and `.ps1`) lists pull requests and direct pushes on `working_branch` since
