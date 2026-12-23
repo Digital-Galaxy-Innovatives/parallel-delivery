@@ -1,0 +1,11 @@
+# Replace hub.example.com with your hub's domain name.
+# Caddy obtains and renews a TLS certificate automatically.
+
+hub.example.com {
+	# Pass Server-Sent Events straight through without buffering.
+	reverse_proxy /api/events 127.0.0.1:4318 {
+		flush_interval -1
+	}
+
+	reverse_proxy 127.0.0.1:4318
+}

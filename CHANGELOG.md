@@ -14,6 +14,30 @@
 - **Scripts:** new `fleet-server.cjs` checks a Linux work server (`check`, optional `--json`; warns on `tmux` older
   than 3.2) and prints administrator commands for `user` and `runner`. It only prints commands, changes nothing
   itself, and never asks for a token. There is no `monitor` command yet.
+- **Hub:** save device sessions and project progress atomically (mode `0600`, throttled every 5 seconds on a monotonic
+  clock, retried every 5 seconds while unsaved with one warning until a save succeeds, and flushed on clean stop) to
+  `stateFile` (`--state-file`, default `hub-state.json` beside the config). `.gitignore` ignores `hub-state.json`,
+  `hub-devices.json`, and their `.bad` and `.tmp` files; failed writes remove leftover `.tmp` files. Restored devices
+  stay offline until heard from; revoked or expired devices, progress for projects without a token, and invalid saved
+  entries are dropped and removed from the state file right away. Corrupt or unsupported state files are kept as
+  `hub-state.json.bad` and the hub starts empty.
+- **Hub:** new `add-progress <project>` command creates a progress-only bearer token (`list-devices` shows it,
+  `revoke-device <project>` removes it). Project names for progress tokens are stored in lower case and matched
+  case-insensitively by `add-progress` and `revoke-device` (device names keep matching exactly). Duplicate checks
+  between a device name and a progress project name ignore case so one `revoke-device` can never remove both kinds.
+  When run as root on Unix, registry writes use a random temporary file opened with `wx` and mode `0600`, read the
+  owner and group with `lstatSync` (failing if an existing registry file is not a regular file), and apply them with
+  `fchownSync` on the open descriptor before closing and renaming; any failure closes the descriptor and removes the
+  temporary file.
+  Registry files with valid JSON of the wrong shape fail at start with a clear message and are ignored (keeping the old
+  registry and state, logging one line) during reload. Revoking a project's token drops its progress row when the
+  registry is re-read (emitting `progress-remove` to open viewers) and removes it from the saved state file; unreadable
+  registries drop nothing. `POST /api/progress` accepts exact story counts, `workingBranchGreen`, `lastMergeAt` and
+  `lastDeployAt` (401/403 token isolation, 400 strict validation, 413 over 4096 bytes), sends progress in `/api/sessions`
+  and the event stream, and shows a progress row above each project (including projects with no sessions).
+- **Hub:** add `hub/deploy/agent-hub.service` and `hub/deploy/Caddyfile.example`, and expand `hub/README.md` with
+  ordered server setup steps under "Run it on a server" (system user, paths, commands run as `agent-hub`) and the
+  recommendation to set `historyHours` to `168` for a fleet project.
 
 ## 0.9.1 (22 December 2026)
 
