@@ -176,6 +176,7 @@ fi
 # Built-in commands for the known tools: version, sign-in status, how to sign in, the unattended run.
 builtin_run() {
   case "$1" in
+    agy) echo 'agy --mode auto --model {model} -p' ;;
     claude) echo 'claude -p --permission-mode auto --model {model}' ;;
     codex) echo 'codex exec --sandbox workspace-write -m {model}' ;;
     gemini) echo 'gemini --approval-mode auto_edit -m {model} -p' ;;
@@ -184,6 +185,7 @@ builtin_run() {
 }
 signin_fix() {
   case "$1" in
+    agy) echo 'agy login' ;;
     claude) echo 'claude auth login' ;; codex) echo 'codex login' ;;
     gemini) echo 'gemini (sign in when it asks)' ;; opencode) echo 'opencode auth login' ;;
   esac
@@ -214,6 +216,7 @@ bounded() { # seconds command...
 signed_in() {
   local out rc
   case "$1" in
+    agy) out=$(bounded "$quick_s" agy login --status); rc=$? ;;
     claude) out=$(bounded "$quick_s" claude auth status); rc=$? ;;
     codex) out=$(bounded "$quick_s" codex login status); rc=$? ;;
     opencode) out=$(bounded "$quick_s" opencode providers list); rc=$? ;;
@@ -471,6 +474,15 @@ for raw in "${items[@]+"${items[@]}"}"; do
     say FAIL "$area" "not signed in$note" "$(signin_fix "$tool") (for you to run)"; continue
   fi
   signed="signed in"; [ "$s" = 2 ] && signed="sign-in is checked by the probe"
+  if [ "$tool" = agy ] && [ -n "$model" ]; then
+    models_out=$(bounded "$quick_s" agy models); mrc=$?
+    if [ "$mrc" = 0 ]; then
+      model_list=$(printf '%s\n' "$models_out" | tr -d '\r' | awk 'NF { print $1 }')
+      if [ -n "$model_list" ] && ! printf '%s\n' "$model_list" | grep -qxF -- "$model"; then
+        say FAIL "$area" "model refused$note" "choose a model listed by agy models"; continue
+      fi
+    fi
+  fi
   if [ "$quick" = 1 ]; then
     say OK "$area" "installed ($version), $signed; probe skipped$note"; passed+=("$item"); continue
   fi

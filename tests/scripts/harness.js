@@ -133,6 +133,16 @@ if (args[0] === '--version') {
   if (beh === 'versionhang') { setInterval(() => {}, 1000); return; }
   console.log(tool + ' 9.9.9'); process.exit(0);
 }
+if (tool === 'agy' && args[0] === 'login' && args[1] === '--status') {
+  if (beh === 'signedout') { console.log('Not logged in'); process.exit(1); }
+  console.log('Logged in'); process.exit(0);
+}
+if (tool === 'agy' && args[0] === 'models') {
+  if (beh === 'modelsfail') { console.error('could not read models'); process.exit(1); }
+  if (beh === 'modelsempty') { process.exit(0); }
+  console.log('agy-test\tTest model\nagy-other\tOther model');
+  process.exit(0);
+}
 if (/^(auth status|login status|providers list)/.test(line)) {
   if (beh === 'signedout') { console.log('Not logged in'); process.exit(1); }
   console.log(tool === 'claude' ? JSON.stringify({ loggedIn: true }, null, 2) : 'Logged in'); process.exit(0);
@@ -142,6 +152,8 @@ fs.writeFileSync(o + '/' + tool + '-pid', String(process.pid));
 const prompt = args[args.length - 1] || '';
 const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { encoding: 'utf8' });
 switch (beh) {
+  case 'modelsfail':
+  case 'modelsempty':
   case 'ok': {
     const branch = /HEAD:refs\/heads\/([^\x60\s]+)/.exec(prompt)[1];
     git('status', '--short');

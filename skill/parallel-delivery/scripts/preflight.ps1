@@ -154,12 +154,13 @@ else { Write-Line WARN monitor 'the agent monitor is not installed' 'run install
 
 # ---- agents ----
 $BuiltinRun = @{
+  agy = 'agy --mode auto --model {model} -p'
   claude = 'claude -p --permission-mode auto --model {model}'
   codex = 'codex exec --sandbox workspace-write -m {model}'
   gemini = 'gemini --approval-mode auto_edit -m {model} -p'
   opencode = 'opencode run -m {model}'
 }
-$SigninFix = @{ claude = 'claude auth login'; codex = 'codex login'; gemini = 'gemini (sign in when it asks)'; opencode = 'opencode auth login' }
+$SigninFix = @{ agy = 'agy login'; claude = 'claude auth login'; codex = 'codex login'; gemini = 'gemini (sign in when it asks)'; opencode = 'opencode auth login' }
 # Runs a program with no input and a time limit, stopping it and everything it started when the time runs out.
 # Returns @{ Code; Text; TimedOut }. A .ps1 (as npm installs next to the .cmd) runs in a fresh pwsh, so it can be timed
 # and stopped like a program.
@@ -195,6 +196,7 @@ function Invoke-Bounded([string[]]$Words, [int]$Seconds, [string]$Dir = '') {
 # 0 signed in, 1 not, 2 the tool cannot say without a run, 3 it did not answer in time.
 function Test-SignedIn([string]$Tool) {
   $words = switch ($Tool) {
+    'agy' { 'agy', 'login', '--status' }
     'claude' { 'claude', 'auth', 'status' }
     'codex' { 'codex', 'login', 'status' }
     'opencode' { 'opencode', 'providers', 'list' }
@@ -395,6 +397,15 @@ foreach ($raw in ($agents -split ',')) {
   if ($s -eq 3) { Write-Line FAIL $area "its sign-in status gave no answer within $quickS s$note" "run the tool yourself and see what it waits for"; continue }
   if ($s -eq 1) { Write-Line FAIL $area "not signed in$note" "$($SigninFix[$tool]) (for you to run)"; continue }
   $signed = if ($s -eq 2) { 'sign-in is checked by the probe' } else { 'signed in' }
+  if ($tool -eq 'agy' -and $model) {
+    $m = Invoke-Bounded @('agy', 'models') $quickS
+    if (-not $m.TimedOut -and $m.Code -eq 0) {
+      $modelList = @($m.Text -split "`n" | ForEach-Object { ($_.Trim() -split '\s+')[0] } | Where-Object { $_ })
+      if ($modelList.Count -gt 0 -and $modelList -cnotcontains $model) {
+        Write-Line FAIL $area "model refused$note" 'choose a model listed by agy models'; continue
+      }
+    }
+  }
   if ($Quick) { Write-Line OK $area "installed ($version), $signed; probe skipped$note"; $script:passed.Add($item); continue }
   $r = Invoke-Probe $item $tool (Get-CommandWords $template $model)
   if ($r.Ok) { Write-Line OK $area "installed ($version), signed in, probe passed$note"; $script:passed.Add($item) }

@@ -294,6 +294,21 @@ for (const kind of ['sh', 'ps1']) {
       }
     });
 
+    test('agy_usage_is_unknown', () => {
+      const project = makeProject({ deliveryExtra: 'agents: agy, agy:agy-test' });
+      try {
+        const r = fixture(project, kind).run();
+        assert.equal(r.code, 0, r.all);
+        assert.equal(r.stderr, '');
+        assert.deepEqual(r.stdout.trim().split(/\r?\n/), [
+          'agy unknown',
+          'agy:agy-test unknown',
+        ]);
+      } finally {
+        project.cleanup();
+      }
+    });
+
     test('returns 1 when delivery.yml is missing', () => {
       const project = makeProject();
       try {

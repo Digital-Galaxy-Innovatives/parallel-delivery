@@ -390,6 +390,67 @@ for (const kind of ['sh', 'ps1']) {
       p.untouched();
     });
 
+    // ---- agy ----
+    scenario('agy_not_installed', { ...agentsOpts('agy', {}), minimal: true }, (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent agy: not installed/m);
+    });
+
+    scenario('agy_not_signed_in', agentsOpts('agy', { agy: 'signedout' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent agy: not signed in/m);
+      assert.match(r.stdout, /^\s+fix: agy login/m);
+      assert.equal(calls(p, 'agy').length, 0);
+    });
+
+    scenario('agy_model_not_listed_is_refused_without_a_probe', agentsOpts('agy:no-such-model', { agy: 'ok' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stdout, /^FAIL agent agy:no-such-model: model refused/m);
+      assert.match(r.stdout, /^\s+fix: .*agy models/m);
+      assert.equal(calls(p, 'agy').length, 0);
+      const rq = p.run(quick(kind));
+      assert.equal(rq.code, 1, rq.all);
+      assert.match(rq.stdout, /^FAIL agent agy:no-such-model: model refused/m);
+      assert.match(rq.stdout, /^\s+fix: .*agy models/m);
+      assert.equal(calls(p, 'agy').length, 0);
+    });
+
+    scenario('agy_model_list_unreadable_still_probes', agentsOpts('agy:unlisted-model', { agy: 'modelsfail' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent agy:unlisted-model'));
+      const c = calls(p, 'agy');
+      assert.equal(c.length, 1, r.all);
+      assert.deepEqual(c[0].slice(0, -1), ['--mode', 'auto', '--model', 'unlisted-model', '-p']);
+      p.untouched();
+    });
+
+    scenario('agy_passes', agentsOpts('agy:agy-test', { agy: 'ok' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent agy:agy-test'));
+      const c = calls(p, 'agy');
+      assert.equal(c.length, 1, r.all);
+      assert.deepEqual(c[0].slice(0, -1), ['--mode', 'auto', '--model', 'agy-test', '-p']);
+      assert.match(c[0][c[0].length - 1], /^In this folder: run `git status --short`/);
+      assert.match(r.stdout, /^Ready\. Agents that passed: agy:agy-test\.$/m);
+      assert.doesNotMatch(r.all, /--dangerously-skip-permissions/);
+      p.untouched();
+    });
+
+    scenario('agy_without_model', agentsOpts('agy', { agy: 'ok' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent agy'));
+      const c = calls(p, 'agy');
+      assert.equal(c.length, 1, r.all);
+      assert.deepEqual(c[0].slice(0, -1), ['--mode', 'auto', '-p']);
+      p.untouched();
+    });
+
     // ---- --run-check ----
     const runCheck = () => [quick(kind), opt(kind, 'run-check')];
 
