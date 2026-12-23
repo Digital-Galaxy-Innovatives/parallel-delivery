@@ -630,7 +630,8 @@ describe('work-on', () => {
           env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH },
         });
         assert.equal(r.status, 0, r.stderr);
-        assert.equal(lastLine(r.stdout), path.join(path.dirname(p.root), 'project-26'));
+        // A process of its own sees the resolved folder: macOS's temporary folder is reached through a link.
+        assert.equal(lastLine(r.stdout), path.join(fs.realpathSync.native(path.dirname(p.root)), 'project-26'));
       } else {
         const { workOn } = require(path.join(localScripts, 'work-on.cjs'));
         const stdout = makeBuffer();
