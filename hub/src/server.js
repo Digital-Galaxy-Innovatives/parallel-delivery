@@ -7,6 +7,8 @@ const { isLoopback } = require('./config');
 const { DeviceRegistry } = require('./devices');
 const { HubState } = require('./state');
 const { checkPassword, ViewerSessions } = require('./auth');
+const { loadState, StateSaver } = require('./persist');
+const { validateProgress, MAX_PROGRESS_BODY } = require('./progress');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -72,9 +74,11 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
   const onSession = fanout('session');
   const onRemove = fanout('remove');
   const onDevice = fanout('device');
+  const onProgress = fanout('progress');
   state.on('session', onSession);
   state.on('remove', onRemove);
   state.on('device', onDevice);
+  state.on('progress', onProgress);
   const beat = setInterval(() => clients.forEach((c) => c.write(': ping\n\n')), 15000);
   beat.unref?.();
 
@@ -98,6 +102,10 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
         req.resume();
         return send(res, 401, { error: 'unknown or revoked device token' });
       }
+      if (dev.kind === 'progress') {
+        req.resume();
+        return send(res, 403, { error: 'device token required' });
+      }
       if (p === '/api/device' && m === 'GET') return send(res, 200, { deviceId: dev.id });
       if (p === '/api/ingest' && m === 'POST') {
         const raw = await readBody(req, MAX_BODY);
@@ -113,6 +121,32 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
         return send(res, 200, { ok: true, deviceId: dev.id });
       }
       return send(res, 405, { error: 'method not allowed' });
+    }
+
+    // ---- project progress ----
+    if (p === '/api/progress') {
+      const tok = registry.verify(bearerOf(req));
+      if (!tok) {
+        req.resume();
+        return send(res, 401, { error: 'unknown or revoked token' });
+      }
+      if (tok.kind !== 'progress') {
+        req.resume();
+        return send(res, 403, { error: 'progress token required' });
+      }
+      if (m !== 'POST') return send(res, 405, { error: 'method not allowed' });
+      const raw = await readBody(req, MAX_PROGRESS_BODY);
+      if (raw == null) return send(res, 413, { error: 'body too large' }, undefined, { Connection: 'close' });
+      let body;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return send(res, 400, { error: 'bad JSON' });
+      }
+      const checked = validateProgress(body);
+      if (!checked.ok) return send(res, 400, { error: checked.error });
+      const entry = state.setProgress(tok.project, checked.value);
+      return send(res, 200, { ok: true, project: entry.project, receivedAt: entry.receivedAt });
     }
 
     // ---- viewers ----
@@ -135,12 +169,12 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
 
     if (p.startsWith('/api/')) {
       if (!signedIn) return send(res, 401, { error: 'sign in first' });
-      if (p === '/api/sessions') return send(res, 200, { sessions: state.list(), devices: state.devices() });
+      if (p === '/api/sessions') return send(res, 200, { sessions: state.list(), devices: state.devices(), progress: state.progress() });
       if (p === '/api/events') {
         if (clients.size >= MAX_SSE_CLIENTS) return send(res, 503, { error: 'too many listeners' });
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...SECURITY_HEADERS });
         res.write('retry: 2000\n\n');
-        sse(res, 'snapshot', { sessions: state.list(), devices: state.devices() });
+        sse(res, 'snapshot', { sessions: state.list(), devices: state.devices(), progress: state.progress() });
         clients.add(res);
         req.on('close', () => clients.delete(res));
         return;
@@ -162,6 +196,7 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
     state.off('session', onSession);
     state.off('remove', onRemove);
     state.off('device', onDevice);
+    state.off('progress', onProgress);
     for (const c of clients) c.end();
     clients.clear();
     server.closeAllConnections?.();
@@ -174,10 +209,15 @@ function serve(cfg) {
   if (!cfg.passwordHash) console.warn('No passwordHash in the config: nobody can sign in to view. Run `hash-password` and add it.');
   const registry = new DeviceRegistry(cfg.devicesFile);
   const state = new HubState({ historyMs: cfg.historyMs });
+  const allowedDeviceIds = new Set(registry.list().filter((r) => r.kind !== 'progress').map((r) => r.id));
+  const saved = loadState(cfg.stateFile);
+  if (saved) state.restore(saved, { allowedDeviceIds });
+  const saver = new StateSaver({ file: cfg.stateFile, state });
+  saver.start();
   const server = createHubServer({ cfg, registry, state, viewers: new ViewerSessions() });
   const sweep = setInterval(() => state.sweep(), 15000);
   sweep.unref?.();
-  // Re-read the registry so add-device / revoke-device take effect without a restart.
+  // Re-read the registry so add-device / add-progress / revoke-device take effect without a restart.
   const reload = setInterval(() => {
     try {
       registry.records = new DeviceRegistry(cfg.devicesFile).records;
@@ -192,17 +232,27 @@ function serve(cfg) {
   });
   server.listen(cfg.port, cfg.host, () => {
     const scheme = cfg.tls ? 'https' : 'http';
-    console.log(`Agent hub (view-only) on ${scheme}://${cfg.host}:${server.address().port} · ${registry.list().length} device(s) · devices file ${cfg.devicesFile}`);
+    console.log(`Agent hub (view-only) on ${scheme}://${cfg.host}:${server.address().port} · ${registry.list().length} entry(ies) · devices file ${cfg.devicesFile} · state file ${cfg.stateFile}`);
   });
-  const bye = () => {
+  let closing = false;
+  const shutdown = () => new Promise((resolve) => {
+    if (closing) return resolve();
+    closing = true;
+    process.off('SIGINT', bye);
+    process.off('SIGTERM', bye);
     clearInterval(sweep);
     clearInterval(reload);
+    saver.stop();
     server.closeAll();
-    server.close(() => process.exit(0));
+    server.close(() => resolve());
+  });
+  const bye = () => {
+    shutdown().then(() => process.exit(0));
     setTimeout(() => process.exit(0), 500).unref();
   };
   process.on('SIGINT', bye);
   process.on('SIGTERM', bye);
+  server.shutdown = shutdown;
   return server;
 }
 

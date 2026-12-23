@@ -54,6 +54,10 @@ test('hub config: defaults, file, flags', () => {
   assert.equal(c.host, '0.0.0.0');
   assert.deepEqual(c.tls, { cert: 'c.pem', key: 'k.pem' });
   assert.equal(c.devicesFile, path.join(path.dirname(f), 'hub-devices.json'));
+  assert.equal(c.stateFile, path.join(path.dirname(f), 'hub-state.json'));
+  const customState = path.join(path.dirname(f), 'custom-state.json');
+  const c2 = loadHubConfig({ argv: ['--config', f, '--state-file', customState], env: {} });
+  assert.equal(c2.stateFile, customState);
 });
 
 test('CLI: add-device prints a token once; revoke-device removes it', () => {
