@@ -19,8 +19,16 @@ run from the project root, does the safe sequence:
    the script says so (see below);
 6. names the open pull requests into the working branch that change a file this one changed: only those need
    bringing up to date;
-7. pulls the working branch in the main checkout and runs `check_command` on it, one run at a time (below);
+7. pulls the working branch in the main checkout and runs `check_command` on it, one run at a time (below), unless
+   `--no-check` (`-NoCheck`) is passed;
 8. with `--deploy`, runs the deploy command and checks the health address, only if that check passed.
+
+For a project whose working-branch check runs elsewhere, pass `--no-check` (`-NoCheck`). It runs everything up to the
+merge and the list of overlapping pull requests, then skips taking the lock, pulling, making a database and running
+`check_command`, prints `Did not check <working branch> here (--no-check): the check that runs for the merge commit
+decides.`, and exits `0` regardless of which branch the checkout is on. Nothing else merges or deploys until that
+check is green. With `--deploy` (`-Deploy`), it is refused at once with exit `1`, before `gh` is called: a branch
+that was not checked is not deployed.
 
 The review record check is a tripwire, not a lock: sessions usually run `gh` as the same account as the person in
 charge, so the script cannot tell who wrote the line. It catches a forgotten review, not a faked one. Merging with

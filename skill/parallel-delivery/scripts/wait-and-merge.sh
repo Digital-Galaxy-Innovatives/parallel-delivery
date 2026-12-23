@@ -6,13 +6,14 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: wait-and-merge.sh <pr-number> [--deploy] [--no-wait]
+Usage: wait-and-merge.sh <pr-number> [--deploy] [--no-wait] [--no-check]
 
   --deploy   after the merge, run deploy_command from delivery.yml and check health_url
   --no-wait  do not wait: merge only if every check has already passed
+  --no-check skip the local working-branch check (for a project whose working-branch check runs elsewhere); nothing else merges or deploys until that check is green. Refused with --deploy
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
-then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+then runs check_command on the working branch in this checkout, unless --no-check is given; it deploys only when that check passed.
 One check runs at a time: a second run waits for the first (a lock file in the git directory). With
 check_database_prefix set, each check gets a database of its own, dropped when it ends.
 Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks, and as long for another run's check.
@@ -24,17 +25,19 @@ Merge only after the pull request has been reviewed (expects a "Review: pass at 
 EOF
 }
 die() { echo "$*" >&2; exit 1; }
-pr=""; deploy=0; wait=1
+pr=""; deploy=0; wait=1; nocheck=0
 for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     --deploy) deploy=1 ;;
     --no-wait) wait=0 ;;
+    --no-check) nocheck=1 ;;
     *) pr="$arg" ;;
   esac
 done
 [ -n "$pr" ] || { usage; exit 1; }
 case "$pr" in *[!0-9]*) die "The pull request number is '$pr': give a number." ;; esac
+[ "$deploy$nocheck" != "11" ] || die "Cannot use --no-check with --deploy: a branch that was not checked is not deployed."
 
 root=$(git rev-parse --show-toplevel)
 cfg="$root/delivery.yml"
@@ -176,6 +179,11 @@ if open=$(gh pr list --base "$working" --state open --limit 100 --json number,fi
   fi
 else
   echo "Could not list the open pull requests into $working: check by hand which ones change the files #$pr changed." >&2
+fi
+
+if [ "$nocheck" = 1 ]; then
+  echo "Did not check $working here (--no-check): the check that runs for the merge commit decides."
+  exit 0
 fi
 
 # Check the working branch itself: what two stories break only together shows here, before the test server runs it.
