@@ -54,7 +54,8 @@ $working = Get-Setting 'working_branch'; $release = Get-Setting 'release_branch'
 $method = Get-Setting 'merge_method'; if (-not $method) { $method = 'squash' }
 if ($method -notin 'squash', 'merge', 'rebase') { Stop-With "merge_method in delivery.yml is '$method': use squash, merge or rebase." }
 $reviewRecord = Get-Setting 'review_record'; if (-not $reviewRecord) { $reviewRecord = 'required' }
-if ($reviewRecord -notin 'required', 'off') { Stop-With "review_record in delivery.yml is '$reviewRecord': use required or off." }
+# Case-sensitive, as in the bash twin: OFF is not a way to skip the review.
+if ($reviewRecord -cnotin 'required', 'off') { Stop-With "review_record in delivery.yml is '$reviewRecord': use required or off." }
 $timeoutMin = 60; $t = Get-Setting 'checks_timeout_minutes'; if ($t -match '^\d+$') { $timeoutMin = [int]$t }
 
 $view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid' | ConvertFrom-Json

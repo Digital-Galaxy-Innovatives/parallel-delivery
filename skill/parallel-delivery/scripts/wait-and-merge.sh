@@ -26,7 +26,7 @@ a member, a collaborator or the account this runs as, unless review_record is of
 EOF
 }
 die() { echo "$*" >&2; exit 1; }
-pr=""; deploy=0; wait=1; nocheck=0
+pr=""; words=0; deploy=0; wait=1; nocheck=0
 for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
@@ -34,7 +34,8 @@ for arg in "$@"; do
     --no-wait) wait=0 ;;
     --no-check) nocheck=1 ;;
     -*) die "Unknown option '$arg': --help lists the options." ;;
-    *) [ -z "$pr" ] || die "Give one pull request number: got '$pr' and '$arg'."; pr="$arg" ;;
+    # Counted, not [ -z "$pr" ]: an empty word, as an unset variable in quotes gives, is a word too.
+    *) [ "$words" = 0 ] || die "Give one pull request number: got '$pr' and '$arg'."; pr="$arg"; words=1 ;;
   esac
 done
 [ -n "$pr" ] || { usage; exit 1; }

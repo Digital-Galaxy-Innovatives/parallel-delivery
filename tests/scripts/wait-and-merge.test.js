@@ -349,6 +349,22 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(!merged(p));
     }, { deliveryExtra: 'review_record: maybe' });
 
+    // Any other spelling than off must not skip the review.
+    for (const value of ['OFF', 'Off', 'Required']) {
+      scenario(`review_record_${value}_refused`, { comments: [] }, (p) => {
+        const r = p.run('7', opt(kind, 'no-check'));
+        assert.equal(r.code, 1, r.all);
+        assert.ok(r.stderr.includes(`review_record in delivery.yml is '${value}': use required or off.`), r.all);
+        assert.ok(!merged(p));
+      }, { deliveryExtra: `review_record: ${value}` });
+    }
+
+    scenario('review_record_required_merges_with_a_record', {}, (p) => {
+      const r = p.run('7', opt(kind, 'no-check'));
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    }, { deliveryExtra: 'review_record: required' });
+
     // --no-check / -NoCheck
     const noCheck = opt(kind, 'no-check');
     const lockFile = (p) => path.join(path.resolve(p.root, p.git('rev-parse', '--git-common-dir').trim()), 'parallel-delivery-check.lock');
@@ -489,6 +505,22 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(r.stderr.includes("Give one pull request number: got '7' and ''."), r.all);
       assert.equal(p.read('gh-log'), '');
     });
+
+    scenario('empty_first_word_refused', {}, (p) => {
+      const r = p.run('', '7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /Give one pull request number: got '0?' and '7'\./);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    for (const [name, args] of Object.entries({ only_an_empty_word: [''], no_word: [] })) {
+      scenario(`${name}_shows_the_usage`, {}, (p) => {
+        const r = p.run(...args);
+        assert.equal(r.code, 1, r.all);
+        assert.match(r.stdout, /^Usage: wait-and-merge/);
+        assert.equal(p.read('gh-log'), '');
+      });
+    }
 
     scenario('number_after_a_zero_is_not_called_an_option', {}, (p) => {
       const r = p.run('0', '7');

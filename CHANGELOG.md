@@ -5,7 +5,8 @@
 - **Scripts:** `wait-and-merge` counts a `Review: pass at <commit>` comment only when its author is the repository's
   owner, a member or a collaborator, or the account the script runs as, and says so when only other accounts wrote one.
   Both versions refuse an unknown option, or a second pull request number, before `gh` is called; the bash version used
-  to drop an option it did not know when the number came after it.
+  to drop an option it did not know when the number came after it. The PowerShell version reads `review_record` with its
+  letter case, as the bash version does: `OFF` is refused as an unknown value and no longer skips the review.
 - **Scripts:** new `fleet-pass.cjs` reads the project's board on GitHub, decides by fixed rules what happens next
   (claim and build a ready story, review, fix, retry, watch two branches that change one file, merge, deploy), asks
   `coordinator_agent` only for judgement, records it all on the board and the `Delivery status` issue, and ends. It
