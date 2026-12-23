@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Scripts:** new `fleet-slot.cjs` maps a positive issue number to an isolated slot (`issue % 600`), 20-port range
+  (`20000 + slot * 20`, below 32000), and database suffix (`_s<slot>`), printing `FLEET_SLOT`, `FLEET_PORT_BASE` and
+  `FLEET_DB_SUFFIX`.
+- **Scripts:** new `work-on.cjs` claims an open story issue (checking `work_modes`, `needs-decision`, `fleet`,
+  assignees, and claim races), fetches and continues matching pushed branches (including `-a<n>` attempts) or creates
+  one, sets up `<repo>-<issue>` beside the main or `--common` repository without resetting existing work, sets upstream
+  for plain `git push` without pushing, writes `fleet-env` inside the worktree's git directory, runs `setup_command`
+  with the slot environment, prints the worktree path alone on stdout, and optionally attaches a `tmux` session.
+- **Scripts:** new `fleet-server.cjs` checks Linux work server prerequisites (`check [--json]`, including a suggested
+  build-runner count and linger status) and prints read-only administrator commands for `user`, `runner`, and `common`
+  with strict name validation and placeholder tokens only. There is no `monitor` command yet.
+
 ## 0.9.1 (22 December 2026)
 
 - **Scripts:** new `release-check` (`.sh` and `.ps1`) lists pull requests and direct pushes on `working_branch` since
