@@ -364,6 +364,31 @@ describe('work-on', () => {
     }
   });
 
+  test('repository_reached_through_a_link', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workon-link-'));
+    const link = path.join(linkDir, 'parent-link');
+    try {
+      const gh = makeFakeGh({ user: 'dev1' });
+      fs.symlinkSync(path.dirname(p.root), link, 'junction');
+      const linkedRoot = path.join(link, path.basename(p.root));
+
+      const first = runWorkOn(['26'], { cwd: linkedRoot, gh });
+      assert.equal(first.code, 0, first.stderr);
+      const wt = lastLine(first.stdout);
+      const marker = path.join(wt, 'wip.txt');
+      fs.writeFileSync(marker, 'keep me\n');
+
+      const second = runWorkOn(['26'], { cwd: linkedRoot, gh });
+      assert.equal(second.code, 0, second.stderr);
+      assert.equal(lastLine(second.stdout), wt);
+      assert.equal(fs.readFileSync(marker, 'utf8'), 'keep me\n');
+    } finally {
+      fs.rmSync(linkDir, { recursive: true, force: true, maxRetries: 5 });
+      p.cleanup();
+    }
+  });
+
   test('foreign_folder_refused', () => {
     const p = makeProject({ deliveryExtra: baseDelivery() });
     try {

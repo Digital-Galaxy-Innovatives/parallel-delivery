@@ -206,7 +206,7 @@ function initialsFromName(name) {
 }
 
 function normalizePathForCompare(p) {
-  const resolved = path.resolve(p);
+  const resolved = fs.existsSync(p) ? fs.realpathSync.native(p) : path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
