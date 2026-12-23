@@ -15,7 +15,7 @@ push. They are in this skill's `scripts/` folder; run one with the project root 
 
 | bash | PowerShell | What it does |
 |---|---|---|
-| `--quick` | `-Quick` | skips the probe runs: only installed and signed-in checks for each agent, no allowance spent |
+| `--quick` | `-Quick` | skips the probe runs: only installed and signed-in checks for each agent (for agy with a model it also reads the model list), no allowance spent |
 | `--agent X` | `-Agent X` | checks only this agent (`tool` or `tool:model`), listed in `agents:` or not |
 | `--run-check` | `-RunCheck` | also runs `setup_command` then `check_command` in a fresh worktree of the working branch |
 | `--help` | `-Help` | the usage |
@@ -137,6 +137,7 @@ Built-in commands for the known tools (no bypass option in any of them):
 
 | Tool | Unattended run | Signed-in check | Sign-in |
 |---|---|---|---|
+| agy | `agy --mode auto --model {model} -p` | `agy login --status` | `agy login` |
 | claude | `claude -p --permission-mode auto --model {model}` | `claude auth status` | `claude auth login` |
 | codex | `codex exec --sandbox workspace-write -m {model}` | `codex login status` | `codex login` |
 | gemini | `gemini --approval-mode auto_edit -m {model} -p` | (the probe) | run `gemini` and sign in |
@@ -165,6 +166,7 @@ afterwards and the project was unchanged.
 
 | Tool and version | Result | Notes |
 |---|---|---|
+| agy 1.6.3 | passed (23 December 2026, Windows 11; the built-in command was run by hand, not through the two scripts) | `-p` must come last; with `-p` first it reads `--mode` as the prompt. When the item names a model, `agy models` is checked before probing |
 | claude 2.1.327 | passed (bash and PowerShell, about 45 to 70 s) | in `acceptEdits` mode it stopped at the first shell command ("This command requires approval"), so the built-in command uses `auto`; where auto mode is not offered, the probe fails with the tool's own message |
 | codex-cli 0.174.0 | FAIL, a real limit of its `workspace-write` sandbox on Windows | runs differed: Windows refused to start PowerShell inside the sandbox (`CreateProcessAsUserW failed: 5`), or commands ran but `git add` could not write the worktree's `index.lock` in the main repository's `.git`, the network went through a blocking proxy, and `gh` could not read its stored sign-in. Settings the user may choose, not run here: `--add-dir <repo>/.git` and `-c sandbox_workspace_write.network_access=true` in `agent_command_codex` |
 | gemini 0.59.0 | FAIL, a real account limit; its built-in command is **unverified** (the run never reached the shell steps, so it is not known whether `--approval-mode auto_edit` lets it run them) | Google answered that this client is no longer supported for the free "Gemini Code Assist for individuals" tier. Headless runs also need the folder trusted (`--skip-trust` or `GEMINI_CLI_TRUST_WORKSPACE=true`): the user's choice, not in the built-in command |

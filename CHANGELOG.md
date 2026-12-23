@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Scripts:** pre-flight supports Antigravity (`agy`) with the built-in command `agy --mode auto --model {model} -p`,
+  sign-in check `agy login --status` (fix: `agy login`), and model check via `agy models` before probing (also with
+  `--quick`; if the list cannot be read or is empty, the probe decides). `usage` reports `unknown` for `agy` and
+  `agy:<model>`.
+- **Scripts:** `wait-and-merge` accepts `--no-check` (`-NoCheck`) for a project whose working-branch check runs
+  elsewhere: it runs everything through the merge and overlap list, skips the lock, pull, database and `check_command`,
+  works whatever branch the checkout is on, and exits `0`; nothing else merges or deploys until that check is green.
+  It is refused with `--deploy` (`-Deploy`) before `gh` is called.
 - **Hub:** save device sessions and project progress atomically (mode `0600`, throttled every 5 seconds on a monotonic
   clock, retried every 5 seconds while unsaved with one warning until a save succeeds, and flushed on clean stop) to
   `stateFile` (`--state-file`, default `hub-state.json` beside the config). `.gitignore` ignores `hub-state.json`,

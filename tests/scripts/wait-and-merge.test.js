@@ -348,6 +348,66 @@ for (const kind of ['sh', 'ps1']) {
       assert.match(r.stderr, /review_record in delivery\.yml is 'maybe'/);
       assert.ok(!merged(p));
     }, { deliveryExtra: 'review_record: maybe' });
+
+    // --no-check / -NoCheck
+    const noCheck = opt(kind, 'no-check');
+    const lockFile = (p) => path.join(path.resolve(p.root, p.git('rev-parse', '--git-common-dir').trim()), 'parallel-delivery-check.lock');
+
+    scenario('no_check_merges_without_checking', {
+      open: [{ number: 8, files: ['README.md'] }],
+    }, (p) => {
+      p.advanceRemote('merged.txt');
+      const headBefore = p.git('rev-parse', 'HEAD').trim();
+      const lock = lockFile(p);
+      const held = `99 ${process.pid} ${Math.floor(Date.now() / 1000)}\n`;
+      fs.writeFileSync(lock, held);
+      const r = runScript(kind, ['7', noCheck], { root: p.root, bin: p.bin, timeout: 30000 });
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p), 'merge logged');
+      assert.match(r.stdout, /^ {2}#8 README\.md\r?$/m);
+      assert.ok(r.stdout.includes('Did not check dev here (--no-check): the check that runs for the merge commit decides.'), r.all);
+      assert.equal(p.read('check-log'), '');
+      assert.equal(fs.readFileSync(lock, 'utf8'), held, 'lock file left unchanged');
+      assert.doesNotMatch(r.all, /Waiting for the dev check/);
+      assert.doesNotMatch(r.all, /database of its own|Could not give the check its own database/);
+      assert.equal(p.git('rev-parse', 'HEAD').trim(), headBefore, 'local HEAD did not move');
+    }, { deliveryExtra: 'checks_timeout_minutes: 0\ncheck_database_prefix: my_test_merge' });
+
+    scenario('no_check_off_the_working_branch', {}, (p) => {
+      p.git('switch', '-q', '-c', 'other');
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p), 'merge logged');
+      assert.ok(r.stdout.includes('Did not check dev here (--no-check): the check that runs for the merge commit decides.'), r.all);
+      assert.equal(p.read('check-log'), '');
+      assert.equal(fs.existsSync(lockFile(p)), false, 'no lock file');
+    });
+
+    scenario('no_check_still_refuses_red_checks', { checks: 'red' }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /Not merging #7: lint: fail/);
+      assert.ok(!merged(p));
+    });
+
+    scenario('no_check_still_needs_the_review_record', {
+      head: '1a2b3c4d5e6f7890abcdef1234567890abcdef12',
+      comments: [],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('Not merging #7: no "Review: pass at 1a2b3c4" comment'), r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('no_check_with_deploy_refused', {}, (p) => {
+      const r = p.run('7', noCheck, deploy);
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /not deployed/i);
+      assert.ok(!merged(p));
+      assert.equal(p.read('gh-log'), '');
+      assert.equal(p.read('deploy-log'), '');
+    });
   });
 }
 

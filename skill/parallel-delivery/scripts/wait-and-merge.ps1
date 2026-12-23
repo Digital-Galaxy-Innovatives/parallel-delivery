@@ -2,17 +2,18 @@
 # server. Refuses the release branch, a failing or missing check, a conflict, a missing review record, and a commit pushed while waiting.
 # Reads delivery.yml. Needs git, gh and PowerShell 7.
 #Requires -Version 7
-param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [switch]$Help)
+param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [switch]$NoCheck, [switch]$Help)
 $ErrorActionPreference = 'Stop'
 if ($Help -or -not $Pr) {
   @'
-Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait]
+Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait] [-NoCheck]
 
   -Deploy   after the merge, run deploy_command from delivery.yml and check health_url
   -NoWait   do not wait: merge only if every check has already passed
+  -NoCheck  skip the local working-branch check (for a project whose working-branch check runs elsewhere); nothing else merges or deploys until that check is green. Refused with -Deploy
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
-then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+then runs check_command on the working branch in this checkout, unless -NoCheck is given; it deploys only when that check passed.
 One check runs at a time: a second run waits for the first (a lock file in the git directory). With
 check_database_prefix set, each check gets a database of its own, dropped when it ends.
 Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks, and as long for another run's check.
@@ -25,6 +26,7 @@ Merge only after the pull request has been reviewed (expects a "Review: pass at 
   if ($Help) { exit 0 } else { exit 1 }
 }
 function Stop-With([string]$Message, [int]$Code = 1) { [Console]::Error.WriteLine($Message); exit $Code }
+if ($Deploy -and $NoCheck) { Stop-With 'Cannot use -NoCheck with -Deploy: a branch that was not checked is not deployed.' }
 # PowerShell does not stop when an external command fails: every gh call below checks $LASTEXITCODE or a tagged answer.
 function Invoke-Gh {
   $out = & gh @args 2>$null
@@ -154,6 +156,11 @@ if ($LASTEXITCODE -ne 0) {
   } else {
     "No open pull request into $working changes the files #$Pr changed: the others merge as they are."
   }
+}
+
+if ($NoCheck) {
+  "Did not check $working here (--no-check): the check that runs for the merge commit decides."
+  exit 0
 }
 
 # Check the working branch itself: what two stories break only together shows here, before the test server runs it.
