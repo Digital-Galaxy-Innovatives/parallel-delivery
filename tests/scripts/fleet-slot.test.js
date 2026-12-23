@@ -1,0 +1,92 @@
+'use strict';
+const { describe, test } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+
+const scriptPath = path.resolve(__dirname, '../../skill/parallel-delivery/scripts/fleet-slot.cjs');
+
+function runCli(...args) {
+  return spawnSync(process.execPath, [scriptPath, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 15000,
+  });
+}
+
+describe('fleet-slot', () => {
+  test('slotFor computes slot, portBase, dbSuffix, and string env values', () => {
+    const { slotFor } = require(scriptPath);
+    const result = slotFor(26);
+    assert.deepEqual(result, {
+      slot: 26,
+      portBase: 20520,
+      dbSuffix: '_s26',
+      env: {
+        FLEET_SLOT: '26',
+        FLEET_PORT_BASE: '20520',
+        FLEET_DB_SUFFIX: '_s26',
+      },
+    });
+  });
+
+  test('slotFor wraps modulo 600 and accepts numeric strings', () => {
+    const { slotFor } = require(scriptPath);
+    assert.deepEqual(slotFor(600), {
+      slot: 0,
+      portBase: 20000,
+      dbSuffix: '_s0',
+      env: {
+        FLEET_SLOT: '0',
+        FLEET_PORT_BASE: '20000',
+        FLEET_DB_SUFFIX: '_s0',
+      },
+    });
+    assert.deepEqual(slotFor('626'), slotFor(26));
+  });
+
+  test('slots are 20 ports apart and highest port is below 32000', () => {
+    const { slotFor } = require(scriptPath);
+    for (let issue = 1; issue <= 600; issue += 1) {
+      const a = slotFor(issue);
+      const b = slotFor(issue + 1);
+      assert.ok(a.slot >= 0 && a.slot < 600);
+      assert.ok(a.portBase >= 20000);
+      assert.ok(a.portBase + 19 < 32000, `issue ${issue} port ${a.portBase + 19} must be < 32000`);
+      if (a.slot < 599) {
+        assert.equal(b.portBase - a.portBase, 20);
+      }
+    }
+    const max = slotFor(599);
+    assert.equal(max.slot, 599);
+    assert.equal(max.portBase, 31980);
+    assert.equal(max.portBase + 19, 31999);
+  });
+
+  test('slotFor refuses non-positive or non-whole inputs', () => {
+    const { slotFor } = require(scriptPath);
+    const bad = [0, -1, -600, 1.5, NaN, Infinity, -Infinity, '', ' ', '0', '-5', '1.5', '1e3', '#26', '26a', '+26', null, undefined, true, {}, []];
+    for (const value of bad) {
+      assert.throws(() => slotFor(value), `should refuse ${String(value)}`);
+    }
+  });
+
+  test('CLI prints three KEY=value lines for a valid issue', () => {
+    const r = runCli('42');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split(/\r?\n/), [
+      'FLEET_SLOT=42',
+      'FLEET_PORT_BASE=20840',
+      'FLEET_DB_SUFFIX=_s42',
+    ]);
+  });
+
+  test('CLI refuses missing, extra, or invalid arguments', () => {
+    for (const args of [[], ['0'], ['-3'], ['abc'], ['1.2'], ['1', '2']]) {
+      const r = runCli(...args);
+      assert.notEqual(r.status, 0, `expected failure for args ${JSON.stringify(args)}`);
+      assert.equal(r.stdout, '');
+      assert.ok(r.stderr.trim().length > 0);
+    }
+  });
+});
