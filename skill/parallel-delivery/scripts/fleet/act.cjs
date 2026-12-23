@@ -34,10 +34,52 @@ async function deploy(cfg, root) {
   }
 }
 
-// An agent's words must not notify anyone.
-const quiet = (text) => text.replace(/@(?=\w)/g, '@\u200b');
+// An agent's words must not notify anyone. GitHub notifies nobody from code, so closed spans and fenced blocks stay as
+// written; wherever it is not certain to be code, the mention is broken.
+const breakMentions = (text) => text.replace(/@(?=\w)/g, '@\u200b');
 
-const list = (numbers) =>numbers.map((n) => `#${n}`).join(', ');
+// Spans are closed on their own line: a span cannot cross into another paragraph or list item.
+function quietLine(line) {
+  const runs = [...line.matchAll(/`+/g)];
+  let out = '';
+  let from = 0;
+  runs.forEach((run, i) => {
+    if (run.index < from) return;
+    const escaped = /\\*$/.exec(line.slice(0, run.index))[0].length % 2;
+    const length = run[0].length - escaped;
+    const close = length && runs.slice(i + 1).find((r) => r[0].length === length);
+    if (!close) return;
+    out += breakMentions(line.slice(from, run.index + escaped)) + line.slice(run.index + escaped, close.index + length);
+    from = close.index + length;
+  });
+  return out + breakMentions(line.slice(from));
+}
+
+// The line that closes the fence opened at lines[at], or -1.
+function fenceEnd(lines, at, indent, mark) {
+  for (let i = at + 1; i < lines.length; i++) {
+    const m = /^([ \t]*)(`{3,}|~{3,})[ \t]*$/.exec(lines[i]);
+    if (m && m[2][0] === mark[0] && m[2].length >= mark.length && m[1].length >= indent.length && m[1].length <= indent.length + 3) return i;
+    if (lines[i].trim() && !lines[i].startsWith(indent)) return -1;
+  }
+  return -1;
+}
+
+function quiet(text) {
+  const lines = text.split('\n');
+  // After a fence that cannot be followed for certain, no later one is trusted: the pairs could be off by one.
+  let fences = true;
+  for (let i = 0; i < lines.length; i++) {
+    const open = fences && /^([ \t]*)(`{3,}(?=[^`]*$)|~{3,})/.exec(lines[i]);
+    const end = open ? fenceEnd(lines, i, open[1], open[2]) : -1;
+    if (end > i) { i = end; continue; }
+    if (open || /^[ \t]*(?:(?:[-+*>]|\d+[.)])[ \t]*)+(?:`{3}|~{3})/.test(lines[i])) fences = false;
+    lines[i] = quietLine(lines[i]);
+  }
+  return lines.join('\n');
+}
+
+const list = (numbers) => numbers.map((n) => `#${n}`).join(', ');
 
 function waitLines(waits, now) {
   const lines = [];
@@ -254,4 +296,4 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
   return { state, stories };
 }
 
-module.exports = { perform, render };
+module.exports = { perform, render, quiet };

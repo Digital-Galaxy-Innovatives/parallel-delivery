@@ -594,3 +594,16 @@ describe('the overlap watch', () => {
     assert.deepEqual(h.load('overlap').overlaps([b(1, ['x']), { ...b(1, ['x']), branch: 'b1-a2' }], []), []);
   });
 });
+
+test('a mention is broken everywhere but in code spans and fenced blocks', () => {
+  const { quiet } = h.load('act');
+  const Z = String.fromCharCode(0x200b);
+  // Code is left as written.
+  for (const kept of ['Use `@types/node` here.', '``a ` @x``', '```sh\nnpm i @types/node\n```', '~~~\n@x\n~~~',
+    '1. Run:\n\n   ```\n   npm i @types/node\n   ```']) assert.equal(quiet(kept), kept);
+  // "|" marks where a mention must be broken: plain text, and whatever GitHub may not read as code.
+  for (const marked of ['Ask @|octocat, then `@types/node`, then @|org/team.', 'an unclosed `@|octocat', '``@|x`', '\\`@|x`',
+    '```\n@|x', '`a\n@|x`', '```\nok\n```\nthen @|x', '- ```\n  a\n  ```\n@|x\n```', '  ```\na\n  ```\n@|x\n```']) {
+    assert.equal(quiet(marked.replaceAll('|', '')), marked.replaceAll('|', Z), JSON.stringify(marked));
+  }
+});
