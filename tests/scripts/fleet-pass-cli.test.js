@@ -400,6 +400,23 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.deepEqual([cancels(p.gh(), 50), cancels(p.gh(), 51)], [1, 1], p.gh());
   });
 
+  test('a review held before it runs, in waiting, pending or requested, is cancelled when overdue', async (t) => {
+    const review = (id) => overdue(id, 'fleet-review', 'fleet-review pr=34 head=' + HEAD + ' round=1');
+    const p = using(t, { board: { prs: [ghPr(34, HEAD)], comments: passed, waiting: [review(52)], pending: [review(53)], requested: [review(54)] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.deepEqual([52, 53, 54].map((id) => cancels(p.gh(), id)), [1, 1, 1], p.gh());
+  });
+
+  test('a run listed as in_progress by status and as completed by time is not cancelled', async (t) => {
+    const review = overdue(55, 'fleet-review', 'fleet-review pr=34 head=' + HEAD + ' round=1');
+    const p = using(t, { board: { prs: [ghPr(34, HEAD)], comments: passed, in_progress: [review],
+      jobRuns: [{ ...review, status: 'completed', conclusion: 'success' }] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.equal(cancels(p.gh(), 55), 0, p.gh());
+  });
+
   test('a build of a finished pull request still going far past what is read by time is cancelled as timed out', async (t) => {
     const brief = ghComment(101, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev', tool: 'codex',
       model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true }, 'Build it.'), { created_at: iso(10 * HOUR) });

@@ -101,7 +101,8 @@ function connect(root) {
     // GitHub's own filter for the event: a filtered list stops at 1000 runs. The lists by status are short.
     jobRuns: (since) => {
       const list = (query) => json(['api', `${REPO}/actions/runs?${query}`]).workflow_runs;
-      const runs = [...list('status=in_progress&per_page=100'), ...list('status=queued&per_page=100')];
+      // In the order a run moves through them, so one that moves on between two calls is still seen.
+      const runs = ['requested', 'waiting', 'pending', 'queued', 'in_progress'].flatMap((status) => list(`status=${status}&per_page=100`));
       for (let page = 1; ; page++) {
         const batch = list(`per_page=100&page=${page}`);
         runs.push(...batch);

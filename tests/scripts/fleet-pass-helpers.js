@@ -92,7 +92,7 @@ else {
 `;
 
 // board: { issues, comments: { n: [] }, prs, merged, jobRuns, laterRuns, headRuns, reread: { n: issue } }. The status issue is #1.
-// jobRuns is the first page of the run list, laterRuns the second; in_progress and queued are the lists by status.
+// jobRuns is the first page of the run list, laterRuns the second; requested, waiting, pending, queued and in_progress are the lists by status.
 function ghRules(sha, board) {
   const repo = String.raw`repos/\{owner\}/\{repo\}`;
   const listed = (re, value) => ({ match: new RegExp(re), out: JSON.stringify([value]) });
@@ -113,7 +113,7 @@ function ghRules(sha, board) {
     { match: /^pr list .*--state merged/, out: JSON.stringify(board.merged ?? []) },
     ...[board.jobRuns ?? [], board.laterRuns ?? []].map((runs, i) => ({ match: new RegExp(`actions/runs\\?per_page=100&page=${i + 1}$`),
       out: JSON.stringify({ workflow_runs: runs.map((r) => ({ event: 'workflow_dispatch', ...r })) }) })),
-    ...['in_progress', 'queued'].map((status) => ({ match: new RegExp(`actions/runs\\?status=${status}&per_page=100$`),
+    ...['requested', 'waiting', 'pending', 'queued', 'in_progress'].map((status) => ({ match: new RegExp(`actions/runs\\?status=${status}&per_page=100$`),
       out: JSON.stringify({ workflow_runs: (board[status] ?? []).map((r) => ({ event: 'workflow_dispatch', status, ...r })) }) })),
     { match: /actions\/runs\?head_sha=/, out: JSON.stringify({ workflow_runs: board.headRuns ?? [ciRun(sha)] }) },
   ];

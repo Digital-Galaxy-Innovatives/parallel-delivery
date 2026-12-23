@@ -218,8 +218,7 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
     merge: (a) => {
       if (dryRun) { say(`merge #${a.pr}`); return; }
       const r = merge(scripts, root, a.pr);
-      // 4: merged, and the working branch was not checked here.
-      if (r.code === 0 || r.code === 4) {
+      if (r.code === 0) {
         state.lastMergeAt = Date.now();
         const story = s.prs.find((x) => x.number === a.pr)?.story;
         if (stories.inReview.includes(story)) {
