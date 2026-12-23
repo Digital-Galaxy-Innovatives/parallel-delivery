@@ -172,3 +172,11 @@ body.login { display: grid; place-items: center; min-height: 100vh; }
 .login-box { max-width: 360px; padding: 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .login-box form { display: grid; gap: 8px; margin-top: 12px; }
 .login-box input, .login-box button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); }
+.progress-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin: 0 0 12px; padding: 9px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.progress-counts, .progress-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.progress-meta .note { white-space: nowrap; }
+.prog-none { margin: 0 0 8px; }
+@media (max-width: 640px) {
+  .progress-row { align-items: flex-start; }
+  .progress-counts, .progress-meta { gap: 5px 6px; }
+}
