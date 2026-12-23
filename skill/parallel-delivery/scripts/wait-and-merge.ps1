@@ -2,8 +2,14 @@
 # server. Refuses the release branch, a failing or missing check, a conflict, a missing review record, and a commit pushed while waiting.
 # Reads delivery.yml. Needs git, gh and PowerShell 7.
 #Requires -Version 7
-param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [switch]$NoCheck, [switch]$Help)
+param([Parameter(Position = 0)][int]$Pr, [switch]$Deploy, [switch]$NoWait, [switch]$NoCheck, [switch]$Help,
+  [Parameter(ValueFromRemainingArguments)][string[]]$Extra)
 $ErrorActionPreference = 'Stop'
+function Stop-With([string]$Message, [int]$Code = 1) { [Console]::Error.WriteLine($Message); exit $Code }
+if ($Extra -and -not $Help) {
+  if (-not $Pr -or $Extra[0].StartsWith('-')) { Stop-With "Unknown option '$($Extra[0])': -Help lists the options." }
+  Stop-With "Give one pull request number: got '$Pr' and '$($Extra[0])'."
+}
 if ($Help -or -not $Pr) {
   @'
 Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait] [-NoCheck]
@@ -21,11 +27,11 @@ Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the
 4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
 (for example spawn UNKNOWN on a busy machine), with or without -Deploy.
 
-Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment unless review_record is off). Never use this for the release branch.
+Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment by the repository's owner,
+a member, a collaborator or the account this runs as, unless review_record is off). Never use this for the release branch.
 '@
   if ($Help) { exit 0 } else { exit 1 }
 }
-function Stop-With([string]$Message, [int]$Code = 1) { [Console]::Error.WriteLine($Message); exit $Code }
 if ($Deploy -and $NoCheck) { Stop-With 'Cannot use -NoCheck with -Deploy: a branch that was not checked is not deployed.' }
 # PowerShell does not stop when an external command fails: every gh call below checks $LASTEXITCODE or a tagged answer.
 function Invoke-Gh {
@@ -106,16 +112,21 @@ if ($reviewRecord -eq 'off') {
 } else {
   $comments = @((Invoke-Gh pr view $Pr --json comments | ConvertFrom-Json).comments)
   $headLc = $head.ToLowerInvariant()
-  $reviewOk = $false
+  $reviewOk = $false; $untrusted = $false
   foreach ($comment in $comments) {
     $first = (("$($comment.body)" -split "`r?`n")[0]).TrimEnd()
     if ($first -cmatch '^Review: pass at +([0-9a-fA-F]{7,})(?:\s|$)') {
       $c = $Matches[1].ToLowerInvariant()
-      if ($headLc.StartsWith($c)) { $reviewOk = $true; break }
+      if ($headLc.StartsWith($c)) {
+        # Anyone can comment on a public repository: GitHub says who wrote it.
+        if ($comment.authorAssociation -cin 'OWNER', 'MEMBER', 'COLLABORATOR' -or $comment.viewerDidAuthor -eq $true) { $reviewOk = $true; break }
+        $untrusted = $true
+      }
     }
   }
   if (-not $reviewOk) {
     $shortHead = if ($head.Length -gt 7) { $head.Substring(0, 7) } else { $head }
+    if ($untrusted) { Stop-With "Not merging #${Pr}: every `"Review: pass at $shortHead`" comment is by an account that does not count. Only the repository's owner, a member, a collaborator or the account this runs as counts. Review it, post the result as one of them, then run this again." }
     Stop-With "Not merging #${Pr}: no `"Review: pass at $shortHead`" comment for its head commit $shortHead. Review it, post the result, then run this again."
   }
 }

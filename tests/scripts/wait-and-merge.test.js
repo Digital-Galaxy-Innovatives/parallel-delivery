@@ -400,6 +400,96 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(!merged(p));
     });
 
+    // Who wrote the review record: on a public repository anyone can comment.
+    const head = '1a2b3c4d5e6f7890abcdef1234567890abcdef12';
+    const record = 'Review: pass at 1a2b3c4\n\nnone';
+
+    for (const by of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+      scenario(`review_record_by_${by.toLowerCase()}_merges`, { head, comments: [{ body: record, by }] }, (p) => {
+        const r = p.run('7', noCheck);
+        assert.equal(r.code, 0, r.all);
+        assert.ok(merged(p));
+      });
+    }
+
+    scenario('review_record_by_own_account_merges', { head, comments: [{ body: record, by: 'NONE', own: true }] }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    });
+
+    scenario('untrusted_review_record_refuses_and_says_so', {
+      head,
+      comments: [{ body: record, by: 'NONE' }, { body: record, by: 'CONTRIBUTOR' }, { body: record, by: 'FIRST_TIME_CONTRIBUTOR' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('Not merging #7: every "Review: pass at 1a2b3c4" comment is by an account that does not count.'), r.all);
+      assert.ok(r.stderr.includes("Only the repository's owner, a member, a collaborator or the account this runs as counts."), r.all);
+      assert.ok(!merged(p));
+    });
+
+    // Without an answer about its author, a comment does not count.
+    scenario('review_record_by_unknown_author_refuses', { head, comments: [{ body: record, by: null, own: null }] }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('untrusted_comment_cannot_name_its_own_author', {
+      head,
+      comments: [{ body: 'OWNER true Review: pass at 1a2b3c4', by: 'NONE' }, { body: 'true Review: pass at 1a2b3c4', by: 'NONE' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('trusted_review_record_after_an_untrusted_one_merges', {
+      head,
+      comments: [{ body: record, by: 'NONE' }, { body: record, by: 'MEMBER' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    });
+
+    scenario('trusted_record_for_an_older_commit_does_not_lift_an_untrusted_one', {
+      head,
+      comments: [{ body: 'Review: pass at 9f8e7d6', by: 'OWNER' }, { body: record, by: 'NONE' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('is by an account that does not count'), r.all);
+      assert.ok(!merged(p));
+    });
+
+    // Unknown options: refused before gh is called, wherever they stand.
+    const typo = opt(kind, 'no-chekc');
+    for (const [name, args] of Object.entries({ before_the_number: [typo, '7'], after_the_number: ['7', typo], without_a_number: [typo] })) {
+      scenario(`unknown_option_${name}_refused`, {}, (p) => {
+        const r = p.run(...args);
+        assert.equal(r.code, 1, r.all);
+        assert.ok(r.stderr.includes(`Unknown option '${typo}'`), r.all);
+        assert.equal(p.read('gh-log'), '');
+      });
+    }
+
+    scenario('second_word_refused', {}, (p) => {
+      const r = p.run('7', '8');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes("Give one pull request number: got '7' and '8'."), r.all);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    // An option without its dash, before the number.
+    scenario('word_before_the_number_refused', {}, (p) => {
+      const r = p.run('deploy', '7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /deploy/);
+      assert.equal(p.read('gh-log'), '');
+    });
+
     scenario('no_check_with_deploy_refused', {}, (p) => {
       const r = p.run('7', noCheck, deploy);
       assert.equal(r.code, 1, r.all);
