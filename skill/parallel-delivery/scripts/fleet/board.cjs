@@ -230,8 +230,23 @@ function alive(pid) {
   }
 }
 
+// Who holds a pass lock, or null when its owner has ended.
+function lockHolder(file) {
+  let pid = 0;
+  try {
+    pid = Number(fs.readFileSync(file, 'utf8').trim());
+  } catch {
+    // Unreadable, or gone: its age decides.
+  }
+  if (pid > 0) return alive(pid) ? `process ${pid}` : null;
+  // Its owner may be between creating the file and writing its id into it.
+  const made = fs.statSync(file, { throwIfNoEntry: false });
+  return made && Date.now() - made.mtimeMs < 10000 ? 'just starting' : null;
+}
+
 // One pass at a time in a checkout. Returns null when the lock is taken, else who holds it.
 function takeLock(file) {
+  const aside = `${file}.${process.pid}`;
   for (;;) {
     try {
       fs.writeFileSync(file, `${process.pid}\n`, { flag: 'wx' });
@@ -239,22 +254,32 @@ function takeLock(file) {
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
     }
-    let pid = 0;
+    const holder = lockHolder(file);
+    if (holder) return holder;
+    // Renaming the dead owner's file away is a step only one pass can take: the others find it gone.
     try {
-      pid = Number(fs.readFileSync(file, 'utf8').trim());
-    } catch {
-      // Unreadable, or gone: its age decides below.
+      fs.renameSync(file, aside);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw e;
     }
-    if (pid > 0) {
-      if (alive(pid)) return `process ${pid}`;
-    } else {
-      // Its owner may be between creating the file and writing its id into it.
-      const made = fs.statSync(file, { throwIfNoEntry: false });
-      if (!made) continue;
-      if (Date.now() - made.mtimeMs < 10000) return 'just starting';
+    // It may have become a living pass's lock since it was read: then it goes back, never over a newer one.
+    const kept = lockHolder(aside);
+    if (kept) {
+      try {
+        fs.linkSync(aside, file);
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
     }
-    fs.rmSync(file, { force: true });
+    fs.rmSync(aside, { force: true });
+    if (kept) return kept;
   }
+}
+
+// Only a lock that still names this process: another pass may hold it by now.
+function dropLock(file) {
+  if (fs.existsSync(file) && Number(fs.readFileSync(file, 'utf8')) === process.pid) fs.rmSync(file, { force: true });
 }
 
 // "<pull request> <pid> <start>", as wait-and-merge writes it.
@@ -294,4 +319,4 @@ function read(gh, cfg, now) {
   return s;
 }
 
-module.exports = { read, snapshot, storyBranches, ownBriefs, takeLock, readLock, STATUS_TITLE };
+module.exports = { read, snapshot, storyBranches, ownBriefs, takeLock, dropLock, readLock, STATUS_TITLE };

@@ -308,6 +308,17 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.ok(!fs.existsSync(lock));
   });
 
+  test('a lock that is no longer the pass\'s own is left when the pass ends', async (t) => {
+    const p = using(t, { board: {} });
+    const lock = path.join(p.root, '.git', 'parallel-delivery-fleet-pass.lock');
+    // While the pass runs, the lock comes to name a living process that is not the pass.
+    fs.writeFileSync(path.join(p.root, 'deploy.js'),
+      'require("fs").writeFileSync(".git/parallel-delivery-fleet-pass.lock", "' + process.pid + '\\n");\n');
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.equal(fs.readFileSync(lock, 'utf8'), process.pid + '\n');
+  });
+
   const theirs = (id) => ghComment(id, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/fleet-12-story-12-a1', from: 'dev',
     tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true }, 'Theirs.'));
 
@@ -462,7 +473,7 @@ test('removing a label forgives only "not found"', (t) => {
   const bin = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'gh-'));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
   fakeTool(bin, 'gh', 'const gone = process.argv.join(" ").includes("/labels/gone");\n'
-    + 'process.stderr.write(gone ? "gh: Label does not exist (HTTP 404)" : "gh: Resource not accessible by integration (HTTP 403)"); process.exit(1);\n');
+    + 'process.stderr.write(gone ? "gh: a warning first\\ngh: Label does not exist (HTTP 404)" : "gh: Resource not accessible by integration (HTTP 403)"); process.exit(1);\n');
   onPath(t, bin);
   const gh = h.load('github').connect(bin);
   gh.removeLabel(1, 'gone');

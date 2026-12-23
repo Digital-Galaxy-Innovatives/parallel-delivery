@@ -511,9 +511,9 @@ describe('what an independent review found', () => {
   });
 
   test('a review over its time is cancelled, counted as a try and gives up its slot', () => {
-    const run = { workflow: 'fleet-review', id: 9, status: 'in_progress', conclusion: null, pr: 34, head: HEAD, createdAt: NOW - 3 * HOUR };
-    const at = (ago, tries) => snapshot({ cards: [card('one', { jobs: 1 })], issues: [ready(12)], prs: [pr(34)], runs: [run],
-      status: reviewed(record({ at: NOW - ago, tries })) });
+    const run = { workflow: 'fleet-review', id: 9, status: 'in_progress', conclusion: null, pr: 34, head: HEAD };
+    const at = (ago, tries) => snapshot({ cards: [card('one', { jobs: 1 })], issues: [ready(12)], prs: [pr(34)],
+      runs: [{ ...run, createdAt: NOW - ago }], status: reviewed(record({ at: NOW - ago, tries })) });
     const again = pass(at(3 * HOUR, 1), { start: [start(12)] });
     assert.deepEqual(again.of('cancel-run').map((a) => [a.id, a.pr]), [[9, 34]]);
     assert.deepEqual(again.of('review').map((a) => a.tries), [2]);
@@ -562,16 +562,22 @@ describe('what an independent review found', () => {
     const since = (parts) => h.load('rules').runsSince(snapshot(parts));
     const old = brief(101, 12, { at: NOW - 3 * DAY });
     const issues = [fleetIssue(12)];
-    assert.equal(since({}), NOW - HOUR);
+    const least = NOW - 3 * HOUR;
+    assert.equal(since({}), least);
     assert.equal(since({ issues, briefs: [old] }), NOW - 3 * DAY - HOUR);
     // Answered, stopped, merged or superseded: its run changes nothing any more.
-    assert.equal(since({ issues, briefs: [old], results: [done(101)] }), NOW - HOUR);
-    assert.equal(since({ issues: [fleetIssue(12, { labels: ['fleet', 'needs-attention'] })], briefs: [old] }), NOW - HOUR);
-    assert.equal(since({ issues, briefs: [old], merged: [{ number: 3, branch: old.branch, story: 12, mergedAt: NOW }] }), NOW - HOUR);
-    assert.equal(since({ issues, briefs: [old, brief(102, 12, { attempt: 2, at: NOW - 30 * MIN })] }), NOW - 90 * MIN);
+    assert.equal(since({ issues, briefs: [old], results: [done(101)] }), least);
+    assert.equal(since({ issues: [fleetIssue(12, { labels: ['fleet', 'needs-attention'] })], briefs: [old] }), least);
+    assert.equal(since({ issues, briefs: [old], merged: [{ number: 3, branch: old.branch, story: 12, mergedAt: NOW }] }), least);
+    assert.equal(since({ issues, briefs: [old, brief(102, 12, { attempt: 2, at: NOW - 30 * MIN })] }), least);
+    // Taken over by a person, or done but for the merge.
+    assert.equal(since({ issues: [fleetIssue(12, { assignees: ['someone'] })], briefs: [old] }), least);
+    assert.equal(since({ issues, briefs: [old], prs: [pr(34, { story: 12, branch: old.branch, reviews: [review('pass')] })] }), least);
     const waited = record({ at: NOW - 2 * DAY });
-    assert.equal(since({ prs: [pr(34)], status: reviewed(waited) }), NOW - 2 * DAY - HOUR);
-    assert.equal(since({ prs: [pr(34, { reviews: [review('pass')] })], status: reviewed(waited) }), NOW - HOUR);
+    // A review's run counts from its own start: a record, however old, needs nothing further back.
+    assert.equal(since({ prs: [pr(34)], status: reviewed(waited) }), least);
+    assert.equal(since({ prs: [pr(34, { reviews: [review('pass')] })], status: reviewed(waited) }), least);
+    for (const at of [undefined, null, 'soon']) assert.equal(since({ prs: [pr(34)], status: reviewed(record({ at })) }), least, String(at));
   });
 
   test('the check lock is removed only when it still names the same dead process', async () => {
@@ -585,6 +591,103 @@ describe('what an independent review found', () => {
       assert.equal(fs.existsSync(file), kept, now);
     }
     fs.rmSync(require('node:path').dirname(file), { recursive: true, force: true });
+  });
+
+  // act.perform against a gh that only records what it is asked.
+  async function perform(s, p, over = {}) {
+    const calls = [];
+    const said = [];
+    const noted = (name, result) => (...args) => { calls.push([name, ...args]); return result; };
+    const gh = { addLabels: noted('addLabels'), removeLabel: noted('removeLabel'), assign: noted('assign'), unassign: noted('unassign'),
+      issue: () => ({ assignees: [{ login: 'fleet-bot' }] }), comment: noted('comment', 900), editComment: noted('editComment'),
+      comments: () => [], startWorkflow: noted('startWorkflow'), ...over };
+    await h.load('act').perform(s, p, { gh, say: (line) => said.push(line), refused: [], paragraph: '' });
+    return { calls, said, names: calls.map((c) => c[0]) };
+  }
+  const theirs = (id, o) => ({ id, user: { login: 'fleet-bot' }, body: `<!-- fleet:brief ${JSON.stringify({ issue: 12, attempt: 1, kind: 'build',
+    branch: 'feature/x-12-a1', from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'],
+    counts: true, ...o })} -->\nTheirs.` });
+
+  test('any brief of another pass with a lower id stops the job, whatever its attempt and kind', async () => {
+    const s = snapshot({ issues: [ready(12)] });
+    const p = pass(s, { start: [start(12)] });
+    for (const other of [{}, { kind: 'fix' }, { kind: 'update' }, { attempt: 2 }]) {
+      const { names } = await perform(s, p, { comments: () => [theirs(800, other)] });
+      assert.ok(!names.includes('startWorkflow'), JSON.stringify(other));
+    }
+    assert.ok((await perform(s, p, { comments: () => [theirs(950, {})] })).names.includes('startWorkflow'));
+  });
+
+  test('a claim is given back step by step, and a step that fails is reported after the rest', async () => {
+    const s = snapshot({ issues: [ready(12)] });
+    const { calls, said } = await perform(s, pass(s, { start: [start(12)] }), {
+      issue: () => ({ assignees: [{ login: 'someone' }] }),
+      unassign: () => { throw new Error('gh: no'); },
+    });
+    assert.deepEqual(calls.filter((c) => c[0] === 'removeLabel').map((c) => c[2]), ['fleet', 'in-progress']);
+    assert.ok(said.includes('job #12: failed'), said.join());
+  });
+
+  test('a review\'s time runs from the start of its run, not from the last try', () => {
+    const run = (status, ago) => ({ workflow: 'fleet-review', id: 9, status, conclusion: null, pr: 34, head: HEAD, createdAt: NOW - ago });
+    // The first run is still going past its time; the second try, dispatched since, never started.
+    const hung = pass(snapshot({ prs: [pr(34)], runs: [run('in_progress', 3 * HOUR)], status: reviewed(record({ at: NOW - 30 * MIN, tries: 2 })) }));
+    assert.deepEqual(hung.of('cancel-run').map((a) => a.id), [9]);
+    assert.match(hung.notes.join(' '), /#34 did not finish after 2/);
+    // A try dispatched a moment ago has no run yet: the run of the try before it is not taken for it.
+    for (const old of [run('completed', 3 * HOUR), run('in_progress', 3 * HOUR)]) {
+      const r = pass(snapshot({ prs: [pr(34)], runs: [old], status: reviewed(record({ at: NOW - MIN })) }));
+      assert.equal(r.of('review').length, 0, old.status);
+    }
+    // Its own run ended: the next try need not wait out the ten minutes.
+    const ended = pass(snapshot({ prs: [pr(34)], runs: [run('completed', MIN)], status: reviewed(record({ at: NOW - 2 * MIN })) }));
+    assert.equal(ended.of('review').length, 1);
+  });
+
+  test('a build over its time is cancelled even when its pull request is done, and the pull request is left alone', () => {
+    const base = { issues: [fleetIssue(12)], briefs: [brief(101, 12)],
+      runs: [{ workflow: 'fleet-build', id: 7, status: 'in_progress', conclusion: null, brief: 101, issue: 12 }],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', reviews: [review('pass')] })] };
+    assert.deepEqual(types(pass(snapshot(base))), ['merge', 'cancel-run']);
+    assert.deepEqual(types(pass(snapshot({ ...base, cfg: { ...h.settings(), merge_working_branch_by: 'people' } }))), ['cancel-run']);
+  });
+
+  test('a reviewed, green draft is never merged, and waits for the owner as a draft', () => {
+    const s = snapshot({ issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: [done(101, 'failed')],
+      prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', draft: true, reviews: [review('pass')] })] });
+    for (const by of ['coordinator', 'people']) {
+      const at = { ...s, cfg: { ...s.cfg, merge_working_branch_by: by } };
+      const r = pass(at, { retries: [{ issue: 12, again: true, note: 'x' }] });
+      assert.deepEqual(types(r), [], by);
+      assert.deepEqual(r.readyToMerge, [], by);
+      const text = h.load('act').render(at, r, { state: r.state, stories: r.stories, refused: [] });
+      assert.match(text, /### Waits for the owner\n- #34: reviewed and green, still a draft\n/, by);
+    }
+  });
+
+  test('a fork\'s pull request gets no comment about a conflict', () => {
+    const r = pass(snapshot({ prs: [pr(34, { fork: true, mergeable: 'CONFLICTING' })] }));
+    assert.deepEqual(types(r), []);
+  });
+
+  test('a dead owner\'s lock that another pass has just taken over stays with that pass', (t) => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lock-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'pass.lock');
+    fs.writeFileSync(file, '999999999\n');
+    const read = fs.readFileSync;
+    let taken = false;
+    // Between this pass reading the dead owner and acting on it, another one takes the lock over.
+    t.mock.method(fs, 'readFileSync', (name, ...rest) => {
+      const text = read(name, ...rest);
+      if (name === file && !taken) { taken = true; fs.writeFileSync(file, `${process.ppid}\n`); }
+      return text;
+    });
+    assert.equal(h.load('board').takeLock(file), `process ${process.ppid}`);
+    assert.equal(read(file, 'utf8'), `${process.ppid}\n`);
+    assert.deepEqual(fs.readdirSync(dir), ['pass.lock']);
   });
 
   const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', ...o });

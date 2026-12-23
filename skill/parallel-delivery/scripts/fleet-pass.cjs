@@ -47,7 +47,7 @@ async function main(args) {
   try {
     return await pass(cfg, root, gh, { dryRun, token });
   } finally {
-    fs.rmSync(lock, { force: true });
+    board.dropLock(lock);
   }
 }
 

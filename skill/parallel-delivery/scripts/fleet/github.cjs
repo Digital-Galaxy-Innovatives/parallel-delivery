@@ -74,7 +74,10 @@ function runLong(argv, { cwd, env = process.env, timeoutMs }) {
 function connect(root) {
   function call(name, args, input) {
     const r = run(name, args, { cwd: root, input });
-    if (r.code !== 0) throw new Error(`${name} ${args.slice(0, 2).join(' ')} failed: ${(r.stderr.trim().split('\n')[0] || 'no answer').slice(0, 200)}`);
+    if (r.code !== 0) {
+      const error = new Error(`${name} ${args.slice(0, 2).join(' ')} failed: ${(r.stderr.trim().split('\n')[0] || 'no answer').slice(0, 200)}`);
+      throw Object.assign(error, { stderr: r.stderr });
+    }
     return r.stdout;
   }
   const json = (args) => JSON.parse(call('gh', args) || 'null');
@@ -130,7 +133,7 @@ function connect(root) {
       try {
         send('DELETE', `${REPO}/issues/${n}/labels/${label}`);
       } catch (e) {
-        if (!e.message.includes('HTTP 404')) throw e;
+        if (!e.stderr?.includes('HTTP 404')) throw e;
       }
     },
     assign: (n, login) => send('POST', `${REPO}/issues/${n}/assignees`, [['assignees[]', login]]),

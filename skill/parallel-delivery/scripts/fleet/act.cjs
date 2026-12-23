@@ -105,6 +105,7 @@ function render(s, p, { state, stories, refused, paragraph, down, deploying }) {
     lines.push(`- ${label}: ${st[key].length ? list(st[key]) : 'none'}`);
   }
   const owner = [...st.needsDecision.map((n) => `- #${n}: needs a decision`), ...st.humanOnly.map((n) => `- #${n}: for a person (human-only)`),
+    ...p.drafts.map((n) => `- #${n}: reviewed and green, still a draft`),
     ...p.readyToMerge.map((n) => `- #${n}: reviewed and green, ready to merge${p.blocked ? ' once the working branch is green' : ''}`),
     ...s.prs.filter((x) => x.fork).map((x) => `- #${x.number}: a pull request from a fork, neither reviewed nor merged by the pass`)];
   lines.push('', '### Waits for the owner', ...(owner.length ? owner : ['Nothing.']));
@@ -148,11 +149,17 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
     return true;
   }
 
-  // Unassigned first: should a label then not come off, the story can still be taken.
+  // Every step is tried, so that one failure does not leave the rest of a claim behind.
   function unclaim(n) {
-    gh.unassign(n, s.me);
-    gh.removeLabel(n, 'fleet');
-    gh.removeLabel(n, 'in-progress');
+    const failed = [];
+    for (const step of [() => gh.unassign(n, s.me), () => gh.removeLabel(n, 'fleet'), () => gh.removeLabel(n, 'in-progress')]) {
+      try {
+        step();
+      } catch (e) {
+        failed.push(e.message);
+      }
+    }
+    if (failed.length) throw new Error(failed.join('; '));
   }
 
   const does = {
@@ -263,10 +270,10 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
         move(a.issue, 'inProgress');
       }
       const id = gh.comment(a.issue, `<!-- fleet:brief ${JSON.stringify(b).replace(/>/g, '\\u003e')} -->\n${quiet(a.text)}`);
-      // A pass on another machine may have briefed this job since the board was read; the lower comment id wins.
-      // Briefs that were read then are earlier rounds, not another pass.
+      // A brief of this issue that was not there when the board was read, and is older than this one, is another pass
+      // at work, on another machine: it goes first.
       const known = new Set(s.briefs.map((x) => x.id));
-      if (ownBriefs(gh.comments(a.issue), a.issue, s.me).some((x) => x.id < id && !known.has(x.id) && x.attempt === b.attempt && x.kind === b.kind)) {
+      if (ownBriefs(gh.comments(a.issue), a.issue, s.me).some((x) => x.id < id && !known.has(x.id))) {
         gh.editComment(id, 'Not used: another pass briefed this job first.');
         say(`#${a.issue}: another pass briefed this job first, nothing started`);
         return;

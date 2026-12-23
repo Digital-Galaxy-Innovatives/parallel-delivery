@@ -55,11 +55,13 @@ function jobState(s, b) {
 }
 
 const reviewRun = (s, number, head) => newest(s.runs.filter((r) => r.workflow === 'fleet-review' && r.pr === number && r.head === head));
-// A review has the time a build has: after that it holds no slot and was a try like any other.
+// A review has the time a build has, from the start of its run: after that it holds no slot and was a try like any
+// other. The try last recorded may be too new for its run to be listed, and counts until that run shows.
 const overTime = (s, since) => s.now - since > s.cfg.jobTimeout * MIN;
-function reviewRunning(s, number, record) {
-  const run = reviewRun(s, number, record.head);
-  return run ? run.status !== 'completed' && !overTime(s, record.at) : s.now - record.at < GRACE;
+function reviewRunning(s, number, head, record) {
+  const run = reviewRun(s, number, head);
+  if (run && run.status !== 'completed' && !overTime(s, run.createdAt)) return true;
+  return !!record && s.now - record.at < GRACE && !(run?.createdAt >= record.at);
 }
 // A result that names a brief is a build's, wherever it was posted.
 const resultOfReview = (s, number, record) => newest(s.results.filter((r) => r.on === number && !r.brief && r.at >= record.at));
@@ -68,6 +70,8 @@ const headReview = (pr) => pr.reviews.filter((r) => pr.head.toLowerCase().starts
 const verdict = (pr) => headReview(pr)?.verdict ?? null;
 const checksGreen = (pr) => pr.checks.length > 0 && pr.checks.every((c) => c.state === 'pass');
 const checksDone = (pr) => pr.checks.length > 0 && pr.checks.every((c) => c.state !== 'pending');
+// Reviewed, green and mergeable: nothing is left for a job to do.
+const finished = (pr) => !!pr && verdict(pr) === 'pass' && checksGreen(pr) && pr.mergeable === 'MERGEABLE';
 
 // What the pass knows of one story's own jobs; null for a story it never briefed.
 function fleetStory(s, issue) {
@@ -180,21 +184,16 @@ function overAccounts(s) {
   return Object.fromEntries(Object.entries(over).filter(([, until]) => until > s.now));
 }
 
-// How far back the job runs are read: to the oldest brief or review whose run can still change what is done. An old
-// brief matters while it is the latest of a story the pass still drives and has no result.
+// How far back the job runs are read. Never less than a job's time limit and an hour, which covers whatever can still
+// be going, with or without a brief or record that says so. Further only for the unanswered latest brief of a story the
+// pass still has work on.
 function runsSince(s) {
-  const times = [s.now];
-  const answered = new Set(s.results.map((r) => r.brief));
-  for (const b of s.briefs.filter((x) => !answered.has(x.id))) {
-    const latest = !s.briefs.some((x) => x.issue === b.issue && x.id > b.id);
-    const driven = !stopped(s.cfg, s.issues.find((i) => i.number === b.issue)) && !s.merged.some((m) => m.branch === b.branch);
-    if (!overTime(s, b.at) || (latest && driven)) times.push(b.at);
+  const times = [s.now - s.cfg.jobTimeout * MIN];
+  for (const issue of s.issues) {
+    const story = fleetStory(s, issue);
+    if (!story?.driven || stopped(s.cfg, issue) || story.merged || finished(story.pr)) continue;
+    if (!s.results.some((r) => r.brief === story.latest.id)) times.push(story.latest.at);
   }
-  for (const p of s.prs) {
-    const record = s.status.state.waits?.reviews?.[p.number];
-    if (record && (!overTime(s, record.at) || (record.head === p.head && !verdict(p)))) times.push(record.at);
-  }
-  // An hour's margin: a review record carries this machine's clock, a run GitHub's.
   return Math.min(...times) - 60 * MIN;
 }
 
@@ -220,7 +219,7 @@ function plan(s, answer) {
   const busy = (server) => { load[server] = (load[server] || 0) + 1; };
   for (const b of s.briefs) if (jobState(s, b) === 'running') busy(serverOf(b.runner));
   const reviews = s.status.state.waits?.reviews || {};
-  for (const [number, record] of Object.entries(reviews)) if (reviewRunning(s, Number(number), record)) busy(record.server);
+  for (const [number, record] of Object.entries(reviews)) if (reviewRunning(s, Number(number), record.head, record)) busy(record.server);
 
   const usable = (o) => !isOver(o) && (load[o.server] || 0) < o.jobs;
   // The best free place: the wanted tool on another server than avoid, then the wanted tool, then the rest in order.
@@ -263,14 +262,16 @@ function plan(s, answer) {
   if (!blocked && s.cfg.deploy_command && state.deployedSha !== s.working.sha && state.deployTriedSha !== s.working.sha) {
     actions.push({ type: 'deploy', sha: s.working.sha });
   }
-  const reviewedGreen = s.prs.filter((p) => p.base === s.cfg.working_branch && !p.fork && !p.draft && !closing.has(p.number)
-    && p.mergeable === 'MERGEABLE' && checksGreen(p) && verdict(p) === 'pass'
+  const reviewedGreen = s.prs.filter((p) => p.base === s.cfg.working_branch && !p.fork && !closing.has(p.number) && finished(p)
     && !stopped(s.cfg, issueOf(p.story)) && storyOf(p.story)?.state !== 'running')
     .sort((a, b) => a.createdAt - b.createdAt);
+  // A draft is never merged: it is its author's to finish.
+  const drafts = reviewedGreen.filter((p) => p.draft).map((p) => p.number);
+  const complete = reviewedGreen.filter((p) => !p.draft);
   // Only "coordinator" lets an agent merge; otherwise people do, and are told what is ready.
   const mayMerge = s.cfg.merge_working_branch_by === 'coordinator';
-  const readyToMerge = mayMerge ? [] : reviewedGreen.map((p) => p.number);
-  const merging = (mayMerge && !blocked && s.cfg.working_branch !== s.cfg.release_branch && reviewedGreen[0]) || null;
+  const readyToMerge = mayMerge ? [] : complete.map((p) => p.number);
+  const merging = (mayMerge && !blocked && s.cfg.working_branch !== s.cfg.release_branch && complete[0]) || null;
   if (merging) actions.push({ type: 'merge', pr: merging.number });
 
   // The overlap watch.
@@ -295,7 +296,7 @@ function plan(s, answer) {
   // A person's conflicting branch: said once per head commit.
   for (const p of s.prs) {
     const story = p.story === null ? null : storyOf(p.story);
-    if (p.mergeable !== 'CONFLICTING' || p.base !== s.cfg.working_branch || closing.has(p.number) || (story?.driven && story.branch === p.branch)) continue;
+    if (p.mergeable !== 'CONFLICTING' || p.fork || p.base !== s.cfg.working_branch || closing.has(p.number) || (story?.driven && story.branch === p.branch)) continue;
     const body = `This branch conflicts with ${code(s.cfg.working_branch)} at ${short(p.head)}: merge ${code(s.cfg.working_branch)} into it and resolve the conflict.`;
     if (!p.own.includes(body)) actions.push({ type: 'comment', issue: p.number, body, why: 'conflict' });
   }
@@ -328,8 +329,12 @@ function plan(s, answer) {
     const last = story.latest;
     const previous = { tool: last.tool, model: last.model };
     const pr = story.pr && story.pr.base === s.cfg.working_branch ? story.pr : null;
-    // Nothing is left to do for a pull request that is reviewed, green and mergeable, whatever became of its job.
-    if (pr && verdict(pr) === 'pass' && checksGreen(pr) && pr.mergeable === 'MERGEABLE') continue;
+    if (story.state === 'timedout') {
+      const run = newest(s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === last.id));
+      actions.push({ type: 'cancel-run', id: run.id, issue: n });
+    }
+    // A finished pull request is left alone, whatever became of its job.
+    if (finished(pr)) continue;
 
     if (story.state === 'over') {
       if (allOver) continue;
@@ -340,10 +345,6 @@ function plan(s, answer) {
       continue;
     }
     if (['failed', 'lost', 'timedout'].includes(story.state)) {
-      if (story.state === 'timedout') {
-        const run = newest(s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === last.id));
-        actions.push({ type: 'cancel-run', id: run.id, issue: n });
-      }
       if (story.used >= s.cfg.maxAttempts) { attention(n, `The job failed, timed out or was lost after ${story.used} attempt(s).`); continue; }
       if (allOver) continue;
       asked.retries.push({ issue: n, attempt: story.current, outcome: story.state, brief: story.briefs[0].text });
@@ -385,10 +386,9 @@ function plan(s, answer) {
     job(n, sameAttempt(story, why === 'conflict' ? 'update' : 'fix', why === 'check', entry?.effort ?? last.effort), text, place);
   }
 
-  // Reviews. One over its time is cancelled; the loop below already treats it as ended.
+  // Reviews. A run over its time is cancelled, again for as long as it goes on.
   for (const run of s.runs.filter((r) => r.workflow === 'fleet-review' && r.status !== 'completed')) {
-    const record = reviews[run.pr]?.head === run.head ? reviews[run.pr] : null;
-    if (overTime(s, record?.at ?? run.createdAt)) actions.push({ type: 'cancel-run', id: run.id, pr: run.pr });
+    if (overTime(s, run.createdAt)) actions.push({ type: 'cancel-run', id: run.id, pr: run.pr });
   }
   const records = {};
   for (const p of s.prs) if (reviews[p.number]) records[p.number] = reviews[p.number];
@@ -400,8 +400,7 @@ function plan(s, answer) {
     const built = story && series(story.branch) === series(p.branch) ? story : null;
     if (stopped(s.cfg, issue) || started.has(p.story) || (built?.driven && built.state === 'running')) continue;
     const record = reviews[p.number]?.head === p.head ? reviews[p.number] : null;
-    const run = reviewRun(s, p.number, p.head);
-    if (record ? reviewRunning(s, p.number, record) : run && run.status !== 'completed' && !overTime(s, run.createdAt)) continue;
+    if (reviewRunning(s, p.number, p.head, record)) continue;
     const tries = record ? record.tries - (resultOfReview(s, p.number, record)?.outcome === 'over' ? 1 : 0) : 0;
     if (tries >= s.cfg.maxAttempts) {
       if (built?.driven) attention(p.story, `The review of #${p.number} did not finish after ${tries} try(s).`);
@@ -461,7 +460,7 @@ function plan(s, answer) {
   if (allOver) notes.push(`Every account is over: nothing new starts. The earliest reset is ${new Date(earliestReset).toISOString()}.`);
   else if (ready.length && !hasRoom) notes.push('New stories wait: no current server has room for them.');
 
-  return { actions, asked, refused, notes, waiting, earliestReset, readyToMerge, blocked, stories: classify(s, [...overlapping].sort((a, b) => a - b)),
+  return { actions, asked, refused, notes, waiting, earliestReset, readyToMerge, drafts, blocked, stories: classify(s, [...overlapping].sort((a, b) => a - b)),
     state: { ...state, waits: { ...waits(s), over, reviews: records } } };
 }
 
