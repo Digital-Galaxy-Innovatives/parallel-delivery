@@ -216,19 +216,21 @@ const allowedProjectsOf = (registry) =>
  */
 function reloadRegistry({ registry, state, devicesFile, saver, onError = (e) => console.error(e.message) }) {
   let next;
+  let allowedProjects;
   try {
     next = new DeviceRegistry(devicesFile);
+    allowedProjects = allowedProjectsOf(next);
   } catch (e) {
     onError(e);
     return false;
   }
   registry.records = next.records;
-  const dropped = state.pruneProgress(allowedProjectsOf(registry));
+  const dropped = state.pruneProgress(allowedProjects);
   if (dropped > 0 && saver) saver.markDirty();
   return true;
 }
 
-function serve(cfg) {
+function serve(cfg, { reloadIntervalMs = 5000, proc = process } = {}) {
   checkListen(cfg);
   if (!cfg.passwordHash) console.warn('No passwordHash in the config: nobody can sign in to view. Run `hash-password` and add it.');
   const registry = new DeviceRegistry(cfg.devicesFile);
@@ -236,21 +238,21 @@ function serve(cfg) {
   const allowedDeviceIds = new Set(registry.list().filter((r) => r.kind !== 'progress').map((r) => r.id));
   const allowedProjects = allowedProjectsOf(registry);
   const saved = loadState(cfg.stateFile);
-  if (saved) state.restore(saved, { allowedDeviceIds, allowedProjects });
+  const dropped = saved ? state.restore(saved, { allowedDeviceIds, allowedProjects }) : 0;
   const saver = new StateSaver({ file: cfg.stateFile, state });
   saver.start();
-  if (saved && saved.progress.length !== state.progress().length) saver.markDirty();
+  if (dropped > 0) saver.markDirty();
   const server = createHubServer({ cfg, registry, state, viewers: new ViewerSessions() });
   const sweep = setInterval(() => state.sweep(), 15000);
   sweep.unref?.();
   // Re-read the registry so add-device / add-progress / revoke-device take effect without a restart.
   const reload = setInterval(() => {
     reloadRegistry({ registry, state, devicesFile: cfg.devicesFile, saver });
-  }, 5000);
+  }, reloadIntervalMs);
   reload.unref?.();
   server.on('error', (e) => {
     console.error(e.code === 'EADDRINUSE' ? `Port ${cfg.port} is in use. Try --port <n>.` : e.message);
-    process.exit(1);
+    proc.exit(1);
   });
   server.listen(cfg.port, cfg.host, () => {
     const scheme = cfg.tls ? 'https' : 'http';
@@ -260,8 +262,8 @@ function serve(cfg) {
   const shutdown = () => new Promise((resolve) => {
     if (closing) return resolve();
     closing = true;
-    process.off('SIGINT', bye);
-    process.off('SIGTERM', bye);
+    proc.off('SIGINT', bye);
+    proc.off('SIGTERM', bye);
     clearInterval(sweep);
     clearInterval(reload);
     saver.stop();
@@ -269,11 +271,15 @@ function serve(cfg) {
     server.close(() => resolve());
   });
   const bye = () => {
-    shutdown().then(() => process.exit(0));
-    setTimeout(() => process.exit(0), 500).unref();
+    const force = setTimeout(() => proc.exit(0), 500);
+    force.unref?.();
+    shutdown().then(() => {
+      clearTimeout(force);
+      proc.exit(0);
+    });
   };
-  process.on('SIGINT', bye);
-  process.on('SIGTERM', bye);
+  proc.on('SIGINT', bye);
+  proc.on('SIGTERM', bye);
   server.shutdown = shutdown;
   return server;
 }

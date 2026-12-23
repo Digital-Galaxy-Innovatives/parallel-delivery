@@ -106,17 +106,21 @@ class HubState extends EventEmitter {
   }
 
   restore(data, { allowedDeviceIds, allowedProjects } = {}) {
-    if (!data || typeof data !== 'object' || data.version !== STATE_VERSION) return;
+    if (!data || typeof data !== 'object' || data.version !== STATE_VERSION) return 0;
     const now = this.now();
+    let dropped = 0;
     if (Array.isArray(data.devices)) {
       for (const rec of data.devices) {
-        if (!rec || typeof rec.id !== 'string' || !rec.id) continue;
-        if (allowedDeviceIds && !allowedDeviceIds.has(rec.id)) continue;
-        if (typeof rec.lastSeenAt !== 'number' || !Number.isFinite(rec.lastSeenAt)) continue;
-        if (now - rec.lastSeenAt > this.historyMs) continue;
+        if (!rec || typeof rec.id !== 'string' || !rec.id) { dropped++; continue; }
+        if (allowedDeviceIds && !allowedDeviceIds.has(rec.id)) { dropped++; continue; }
+        if (typeof rec.lastSeenAt !== 'number' || !Number.isFinite(rec.lastSeenAt)) { dropped++; continue; }
+        if (now - rec.lastSeenAt > this.historyMs) { dropped++; continue; }
         const sessions = new Map();
         if (Array.isArray(rec.sessions)) {
-          for (const s of rec.sessions) if (s && typeof s.key === 'string') sessions.set(s.key, s);
+          for (const s of rec.sessions) {
+            if (s && typeof s.key === 'string') sessions.set(s.key, s);
+            else dropped++;
+          }
         }
         this.devicesById.set(rec.id, {
           id: rec.id,
@@ -131,15 +135,16 @@ class HubState extends EventEmitter {
     }
     if (Array.isArray(data.progress)) {
       for (const p of data.progress) {
-        if (!p || typeof p.project !== 'string' || !p.project) continue;
-        if (allowedProjects && !allowedProjects.has(p.project)) continue;
-        if (typeof p.receivedAt !== 'number' || !Number.isFinite(p.receivedAt)) continue;
+        if (!p || typeof p.project !== 'string' || !p.project) { dropped++; continue; }
+        if (allowedProjects && !allowedProjects.has(p.project)) { dropped++; continue; }
+        if (typeof p.receivedAt !== 'number' || !Number.isFinite(p.receivedAt)) { dropped++; continue; }
         const { project, receivedAt, ...rest } = p;
         const checked = validateProgress(rest);
-        if (!checked.ok) continue;
+        if (!checked.ok) { dropped++; continue; }
         this.progressByProject.set(project, { project, ...checked.value, receivedAt });
       }
     }
+    return dropped;
   }
 
   list() {

@@ -70,7 +70,7 @@ function loadState(file, { warn = (msg) => console.error(msg) } = {}) {
  * A failed write is reported once on stderr and the hub carries on.
  */
 class StateSaver {
-  constructor({ file, state, intervalMs = SAVE_INTERVAL_MS, now = Date.now, warn = (msg) => console.error(msg), write = writeStateAtomic }) {
+  constructor({ file, state, intervalMs = SAVE_INTERVAL_MS, now = () => performance.now(), warn = (msg) => console.error(msg), write = writeStateAtomic }) {
     this.file = file;
     this.state = state;
     this.intervalMs = intervalMs;
@@ -82,11 +82,13 @@ class StateSaver {
     this.timer = null;
     this.warned = false;
     this.listening = false;
+    this.stopped = false;
     this._onChange = () => this.markDirty();
   }
 
   start() {
     if (this.listening) return;
+    this.stopped = false;
     this.listening = true;
     for (const ev of ['session', 'remove', 'device', 'progress']) this.state.on(ev, this._onChange);
   }
@@ -99,34 +101,42 @@ class StateSaver {
       this._write();
       return;
     }
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      if (this.dirty) this._write();
-    }, Math.max(0, this.intervalMs - elapsed));
-    this.timer.unref?.();
+    this._schedule(this.intervalMs - elapsed);
   }
 
-  flush({ force = false } = {}) {
+  flush({ force = false, retry = true } = {}) {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
     if (!this.dirty && !force) return false;
-    return this._write();
+    return this._write({ retry });
   }
 
   stop() {
+    this.stopped = true;
     if (this.listening) {
       this.listening = false;
       for (const ev of ['session', 'remove', 'device', 'progress']) this.state.off(ev, this._onChange);
     }
-    this.flush({ force: true });
+    this.flush({ force: true, retry: false });
   }
 
-  _write() {
+  _schedule(delay) {
+    if (this.timer || !this.dirty || this.stopped) return;
+    const ms = Math.min(this.intervalMs, Math.max(0, delay));
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.dirty) this._write();
+    }, ms);
+    this.timer.unref?.();
+  }
+
+  _write({ retry = true } = {}) {
     try {
       this.write(this.file, this.state.snapshot());
       this.dirty = false;
+      this.warned = false;
       this.lastWriteAt = this.now();
       return true;
     } catch (e) {
@@ -135,6 +145,7 @@ class StateSaver {
         this.warned = true;
         this.warn(`Cannot write state file ${this.file}: ${e.message}`);
       }
+      if (retry && !this.stopped) this._schedule(this.intervalMs);
       return false;
     }
   }

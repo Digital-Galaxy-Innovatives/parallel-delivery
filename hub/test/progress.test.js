@@ -188,11 +188,20 @@ test('extra_missing_or_mistyped_field_refused', async () => {
       assert.equal(h.state.progress().length, 0);
     }
 
-    // Body over 4096 bytes -> 413
-    const huge = JSON.stringify(validBody({ extra: 'x'.repeat(4097) }));
-    const r413 = await postProgress(h.base, h.progToken, huge).catch(() => ({ status: 413 }));
+    // Body exactly 4096 bytes -> 200; 4097 bytes -> 413
+    const baseJson = JSON.stringify(validBody());
+    const atLimit = baseJson + ' '.repeat(4096 - Buffer.byteLength(baseJson, 'utf8'));
+    assert.equal(Buffer.byteLength(atLimit, 'utf8'), 4096);
+    const r4096 = await postProgress(h.base, h.progToken, atLimit);
+    assert.equal(r4096.status, 200);
+    assert.equal(h.state.progress().length, 1);
+
+    const overJson = JSON.stringify(validBody({ done: 99 }));
+    const overLimit = overJson + ' '.repeat(4097 - Buffer.byteLength(overJson, 'utf8'));
+    assert.equal(Buffer.byteLength(overLimit, 'utf8'), 4097);
+    const r413 = await postProgress(h.base, h.progToken, overLimit).catch(() => ({ status: 413 }));
     assert.equal(r413.status, 413);
-    assert.equal(h.state.progress().length, 0);
+    assert.equal(h.state.progress()[0].done, 12);
   } finally {
     h.close();
   }
@@ -401,6 +410,27 @@ test('reloadRegistry drops nothing when the registry file cannot be read', () =>
   assert.equal(errors.length, 1);
   assert.deepEqual(state.progress().map((p) => p.project), ['github.com/example/shop']);
   assert.deepEqual(removed, []);
+});
+
+test('reloadRegistry drops nothing when the registry file has valid JSON of the wrong shape', () => {
+  for (const bad of ['{"devices":[null]}', '{"devices":{}}']) {
+    const hDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-prog-badshape-'));
+    const devicesFile = path.join(hDir, 'hub-devices.json');
+    const registry = new DeviceRegistry(devicesFile);
+    const tok = registry.addProgress('github.com/example/shop');
+    const state = new HubState({ historyMs: 3600000 });
+    state.setProgress('github.com/example/shop', validBody({ done: 3 }));
+    const removed = [];
+    state.on('progress-remove', (e) => removed.push(e));
+
+    fs.writeFileSync(devicesFile, bad);
+    const errors = [];
+    assert.equal(reloadRegistry({ registry, state, devicesFile, onError: (e) => errors.push(e) }), false);
+    assert.equal(errors.length, 1);
+    assert.equal(registry.verify(tok).project, 'github.com/example/shop');
+    assert.deepEqual(state.progress().map((p) => p.project), ['github.com/example/shop']);
+    assert.deepEqual(removed, []);
+  }
 });
 
 test('revoked project progress is not restored after restart and is removed from the state file', async () => {
