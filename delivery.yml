@@ -1,0 +1,59 @@
+# Project settings for the parallel-delivery skill, for this repository itself. CONTRIBUTING.md holds the full rules.
+# Keep the "key: value" lines on one line each: the scripts read them with a plain text search.
+# Never put a secret, password or token in this file.
+# The skill is read from its source, skill/parallel-delivery/: do not run the installers against this repository.
+
+project: parallel-delivery
+product_owner: srikanth
+
+# Branches
+working_branch: dev
+release_branch: main
+branch_pattern: <type>/<initials>-<issue>-<slug>   # type: feature, fix or docs
+
+# Checks: all three suites. tests/scripts needs bash and PowerShell 7 and takes about fifteen minutes on Windows.
+check_command: npm --prefix monitor test && npm --prefix hub test && npm --prefix tests/scripts test
+
+setup_command:                      # none: the suites have no dependencies to install
+
+# Agent tools taking part. One that fails pre-flight gets no jobs until it passes.
+agents: claude, codex
+usage_limit: 90
+preflight_timeout_seconds: 180
+
+# Merging into the working branch (scripts/wait-and-merge)
+merge_method: squash
+checks_timeout_minutes: 60
+check_database_prefix:              # no database
+
+# Who merges
+merge_working_branch_by: people     # a maintainer, after review and green checks
+release_branch_by: product owner
+
+# Labels on the work board
+labels:
+  agent_ready: agent-ready
+  human_only: human-only
+  needs_decision: needs-decision
+
+# Files several stories touch: claim them on the issue before changing them
+shared_files:
+  - README.md
+  - CHANGELOG.md
+  - skill/parallel-delivery/SKILL.md
+  - skill/parallel-delivery/delivery.example.yml
+
+# Reviews the product owner does themselves (areas, not files)
+owner_reviews:
+  - security and permissions, including hub tokens and what a monitor sends
+  - releases
+
+# Data
+real_data_allowed_in: nowhere
+data_rules: No real client data, secrets or session transcripts in the repository, tests, fixtures, logs, issues, pull requests, commits or chat.
+
+# No test server, deploy or defect form for this repository
+test_server_url:
+deploy_command:
+health_url:
+defect_form:
