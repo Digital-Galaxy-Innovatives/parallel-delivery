@@ -13,7 +13,7 @@ Usage: wait-and-merge.ps1 <pr-number> [-Deploy] [-NoWait] [-NoCheck]
   -NoCheck  skip the local working-branch check (for a project whose working-branch check runs elsewhere); nothing else merges or deploys until that check is green. Refused with -Deploy
 
 After every merge it names the open pull requests that change the same files (only those need bringing up to date),
-then runs check_command on the working branch in this checkout; it deploys only when that check passed.
+then runs check_command on the working branch in this checkout, unless -NoCheck is given; it deploys only when that check passed.
 One check runs at a time: a second run waits for the first (a lock file in the git directory). With
 check_database_prefix set, each check gets a database of its own, dropped when it ends.
 Waits at most checks_timeout_minutes (delivery.yml, default 60) for the checks, and as long for another run's check.

@@ -9,7 +9,7 @@ if ($Help) {
   @'
 Usage: preflight.ps1 [-Quick] [-Agent <tool or tool:model>] [-RunCheck]
 
-  -Quick      skip the probe runs (no allowance used): only installed and signed-in checks for each agent
+  -Quick      skip the probe runs (no allowance used): only installed and signed-in checks for each agent (for agy with a model it also reads the model list)
   -Agent X    check only this agent (it need not be listed in agents: in delivery.yml)
   -RunCheck   also run setup_command and check_command in a fresh worktree of the working branch
 
@@ -164,7 +164,7 @@ $SigninFix = @{ agy = 'agy login'; claude = 'claude auth login'; codex = 'codex 
 # Runs a program with no input and a time limit, stopping it and everything it started when the time runs out.
 # Returns @{ Code; Text; TimedOut }. A .ps1 (as npm installs next to the .cmd) runs in a fresh pwsh, so it can be timed
 # and stopped like a program.
-function Invoke-Bounded([string[]]$Words, [int]$Seconds, [string]$Dir = '') {
+function Invoke-Bounded([string[]]$Words, [int]$Seconds, [string]$Dir = '', [switch]$StdoutOnly) {
   $cmd = Get-Command $Words[0] -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $cmd) { return @{ Code = 127; Text = "$($Words[0]): not found"; TimedOut = $false } }
   $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -190,8 +190,9 @@ function Invoke-Bounded([string[]]$Words, [int]$Seconds, [string]$Dir = '') {
   [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($so, $se), 5000)
   $outText = if ($so.IsCompleted) { $so.Result } else { '' }
   $errText = if ($se.IsCompleted) { $se.Result } else { '' }
+  $text = if ($StdoutOnly) { $outText -replace "`r", '' } else { ($outText + "`n" + $errText) -replace "`r", '' }
   $code = if ($timed) { -1 } else { $p.ExitCode }
-  return @{ Code = $code; Text = ($outText + "`n" + $errText) -replace "`r", ''; TimedOut = $timed }
+  return @{ Code = $code; Text = $text; TimedOut = $timed }
 }
 # 0 signed in, 1 not, 2 the tool cannot say without a run, 3 it did not answer in time.
 function Test-SignedIn([string]$Tool) {
@@ -398,7 +399,7 @@ foreach ($raw in ($agents -split ',')) {
   if ($s -eq 1) { Write-Line FAIL $area "not signed in$note" "$($SigninFix[$tool]) (for you to run)"; continue }
   $signed = if ($s -eq 2) { 'sign-in is checked by the probe' } else { 'signed in' }
   if ($tool -eq 'agy' -and $model) {
-    $m = Invoke-Bounded @('agy', 'models') $quickS
+    $m = Invoke-Bounded @('agy', 'models') $quickS -StdoutOnly
     if (-not $m.TimedOut -and $m.Code -eq 0) {
       $modelList = @($m.Text -split "`n" | ForEach-Object { ($_.Trim() -split '\s+')[0] } | Where-Object { $_ })
       if ($modelList.Count -gt 0 -and $modelList -cnotcontains $model) {

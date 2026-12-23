@@ -140,6 +140,8 @@ if (tool === 'agy' && args[0] === 'login' && args[1] === '--status') {
 if (tool === 'agy' && args[0] === 'models') {
   if (beh === 'modelsfail') { console.error('could not read models'); process.exit(1); }
   if (beh === 'modelsempty') { process.exit(0); }
+  if (beh === 'modelswarn') { console.error('warning: something on stderr'); process.exit(0); }
+  if (beh === 'modelsokwarn') { console.error('warning: something on stderr'); }
   console.log('agy-test\tTest model\nagy-other\tOther model');
   process.exit(0);
 }
@@ -154,6 +156,8 @@ const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.e
 switch (beh) {
   case 'modelsfail':
   case 'modelsempty':
+  case 'modelswarn':
+  case 'modelsokwarn':
   case 'ok': {
     const branch = /HEAD:refs\/heads\/([^\x60\s]+)/.exec(prompt)[1];
     git('status', '--short');
@@ -257,7 +261,8 @@ function scriptCommand(kind, args, { root, bin, script = 'wait-and-merge', env =
 }
 
 function runScript(kind, args, opts) {
-  const r = run(...scriptCommand(kind, args, opts));
+  const [cmd, a, o] = scriptCommand(kind, args, opts);
+  const r = run(cmd, a, opts.timeout ? { ...o, timeout: opts.timeout } : o);
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr };
 }
 

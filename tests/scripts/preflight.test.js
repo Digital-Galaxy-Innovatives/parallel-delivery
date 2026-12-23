@@ -438,6 +438,26 @@ for (const kind of ['sh', 'ps1']) {
       p.untouched();
     });
 
+    scenario('agy_model_list_warning_still_probes', agentsOpts('agy:unlisted-model', { agy: 'modelswarn' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent agy:unlisted-model'));
+      const c = calls(p, 'agy');
+      assert.equal(c.length, 1, r.all);
+      assert.deepEqual(c[0].slice(0, -1), ['--mode', 'auto', '--model', 'unlisted-model', '-p']);
+      p.untouched();
+    });
+
+    scenario('agy_model_listed_with_warning', agentsOpts('agy:agy-test', { agy: 'modelsokwarn' }), (p) => {
+      const r = p.run();
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.stdout, line('OK', 'agent agy:agy-test'));
+      const c = calls(p, 'agy');
+      assert.equal(c.length, 1, r.all);
+      assert.deepEqual(c[0].slice(0, -1), ['--mode', 'auto', '--model', 'agy-test', '-p']);
+      p.untouched();
+    });
+
     scenario('agy_passes', agentsOpts('agy:agy-test', { agy: 'ok' }), (p) => {
       const r = p.run();
       assert.equal(r.code, 0, r.all);
