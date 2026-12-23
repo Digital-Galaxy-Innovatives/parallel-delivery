@@ -40,6 +40,18 @@ async function main(args) {
   if (!cfg.working_branch) { process.stderr.write('No working_branch in delivery.yml.\n'); return 1; }
 
   const gh = connect(root);
+  if (dryRun) return pass(cfg, root, gh, { dryRun, token });
+  const lock = gh.passLockFile();
+  const holder = board.takeLock(lock);
+  if (holder) { say(`another fleet pass (process ${holder}) is running in this checkout: nothing done.`); return 0; }
+  try {
+    return await pass(cfg, root, gh, { dryRun, token });
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+async function pass(cfg, root, gh, { dryRun, token }) {
   let s;
   try {
     s = board.read(gh, cfg, Date.now());
@@ -59,7 +71,8 @@ async function main(args) {
     if (!why) {
       const made = coordinator.prompt(s, asked);
       const env = { ...process.env };
-      for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key];
+      // Whatever the case of the name: Windows reads them all the same, and a copied environment does not.
+      for (const key of Object.keys(env).filter((k) => /^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i.test(k))) delete env[key];
       reply = await coordinator.ask(cfg.coordinator, made.text, { cwd: root, env });
       if (!reply.error) ({ answer, refused } = coordinator.check(reply.text, made.asked, s));
     }

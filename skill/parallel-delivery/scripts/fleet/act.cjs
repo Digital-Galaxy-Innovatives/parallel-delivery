@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { command, run, runLong } = require('./github.cjs');
 const { RED } = require('./rules.cjs');
-const { STATUS_TITLE } = require('./board.cjs');
+const { STATUS_TITLE, ownBriefs, readLock } = require('./board.cjs');
 
 const DEPLOY_MINUTES = 30;
 const iso = (at) => new Date(at).toISOString();
@@ -34,47 +34,42 @@ async function deploy(cfg, root) {
   }
 }
 
-// An agent's words must not notify anyone. GitHub notifies nobody from code, so closed spans and fenced blocks stay as
-// written; wherever it is not certain to be code, the mention is broken.
+// An agent's words must not notify anyone. GitHub notifies nobody from code, so a fenced block and a closed code span
+// stay as written. From the first thing that could be read two ways, every mention is broken.
 const breakMentions = (text) => text.replace(/@(?=\w)/g, '@\u200b');
+const SPAN = /(?<![\\`])(`+)(?!`).*?(?<!`)\1(?!`)/g;
 
-// Spans are closed on their own line: a span cannot cross into another paragraph or list item.
-function quietLine(line) {
-  const runs = [...line.matchAll(/`+/g)];
-  let out = '';
-  let from = 0;
-  runs.forEach((run, i) => {
-    if (run.index < from) return;
-    const escaped = /\\*$/.exec(line.slice(0, run.index))[0].length % 2;
-    const length = run[0].length - escaped;
-    const close = length && runs.slice(i + 1).find((r) => r[0].length === length);
-    if (!close) return;
-    out += breakMentions(line.slice(from, run.index + escaped)) + line.slice(run.index + escaped, close.index + length);
-    from = close.index + length;
-  });
-  return out + breakMentions(line.slice(from));
-}
-
-// The line that closes the fence opened at lines[at], or -1.
-function fenceEnd(lines, at, indent, mark) {
+// The closing line of a fenced block opened at lines[at], or -1. Both stand at most three spaces in, and no line
+// between them stands further out than the opening one.
+function fenceEnd(lines, at) {
+  const [, indent, mark] = /^( {0,3})(`{3,}(?![^\n]*`)|~{3,})/.exec(lines[at]) || [];
+  if (!mark) return -1;
+  const close = new RegExp(`^ {0,3}${mark[0]}{${mark.length},}[ \t\r]*$`);
   for (let i = at + 1; i < lines.length; i++) {
-    const m = /^([ \t]*)(`{3,}|~{3,})[ \t]*$/.exec(lines[i]);
-    if (m && m[2][0] === mark[0] && m[2].length >= mark.length && m[1].length >= indent.length && m[1].length <= indent.length + 3) return i;
     if (lines[i].trim() && !lines[i].startsWith(indent)) return -1;
+    if (close.test(lines[i])) return i;
   }
   return -1;
 }
 
 function quiet(text) {
   const lines = text.split('\n');
-  // After a fence that cannot be followed for certain, no later one is trusted: the pairs could be off by one.
-  let fences = true;
+  let sure = true;
   for (let i = 0; i < lines.length; i++) {
-    const open = fences && /^([ \t]*)(`{3,}(?=[^`]*$)|~{3,})/.exec(lines[i]);
-    const end = open ? fenceEnd(lines, i, open[1], open[2]) : -1;
-    if (end > i) { i = end; continue; }
-    if (open || /^[ \t]*(?:(?:[-+*>]|\d+[.)])[ \t]*)+(?:`{3}|~{3})/.test(lines[i])) fences = false;
-    lines[i] = quietLine(lines[i]);
+    const end = sure ? fenceEnd(lines, i) : -1;
+    if (end > 0) { i = end; continue; }
+    let out = '';
+    let from = 0;
+    for (const span of lines[i].matchAll(SPAN)) {
+      // A tag before it may swallow its backtick, and a pipe in it may cut it in a table.
+      if (!sure || /`|<[A-Za-z!?/]/.test(lines[i].slice(from, span.index)) || span[0].includes('|')) break;
+      out += breakMentions(lines[i].slice(from, span.index)) + span[0];
+      from = span.index + span[0].length;
+    }
+    const rest = lines[i].slice(from);
+    // A backtick left open may close on a later line.
+    if (/`|~~~|<[A-Za-z!?/]/.test(rest)) sure = false;
+    lines[i] = out + breakMentions(rest);
   }
   return lines.join('\n');
 }
@@ -153,6 +148,13 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
     return true;
   }
 
+  // Unassigned first: should a label then not come off, the story can still be taken.
+  function unclaim(n) {
+    gh.unassign(n, s.me);
+    gh.removeLabel(n, 'fleet');
+    gh.removeLabel(n, 'in-progress');
+  }
+
   const does = {
     'create-status': () => {
       say('create the status issue');
@@ -161,9 +163,7 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
     release: (a) => {
       say(`release #${a.issue}: claimed and never briefed`);
       if (dryRun) return;
-      gh.removeLabel(a.issue, 'fleet');
-      gh.removeLabel(a.issue, 'in-progress');
-      gh.unassign(a.issue, s.me);
+      unclaim(a.issue);
     },
     'close-pr': (a) => {
       say(`close #${a.pr}: an older attempt of #${a.issue}`);
@@ -186,14 +186,18 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
     'remove-lock': (a) => {
       say(`remove the stale check lock (process ${a.pid} has ended)`);
       if (dryRun) return;
+      // Read again: the lock may have been removed and taken by a check that started since the board was read.
+      const now = readLock(gh.lockFile());
+      if (now?.pid !== a.pid || now.alive) { say('the check lock has changed: left alone'); return; }
       fs.rmSync(gh.lockFile(), { force: true });
       waits.lock = { pr: a.pr, pid: a.pid, at: s.now };
     },
     deploy: async (a) => {
       if (dryRun) { say(`deploy ${short(a.sha)}`); return; }
-      if (!gh.catchUp(s.cfg.working_branch)) {
+      const elsewhere = gh.catchUp(s.cfg.working_branch, a.sha);
+      if (elsewhere) {
         say(`deploy ${short(a.sha)}: not started`);
-        refused.push(`deploy of ${short(a.sha)}: this checkout of ${s.cfg.working_branch} cannot be brought up to it.`);
+        refused.push(`deploy of ${short(a.sha)}: ${elsewhere}.`);
         return;
       }
       // Recorded before the command runs, so a pass that dies here does not deploy the commit twice.
@@ -239,7 +243,7 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
       gh.comment(a.issue, `Needs attention: ${quiet(a.reason)}`);
     },
     'cancel-run': (a) => {
-      say(`cancel the run of #${a.issue}: over its time`);
+      say(`cancel the run of #${a.issue ?? a.pr}: over its time`);
       if (!dryRun) gh.cancelRun(a.id);
     },
     job: (a) => {
@@ -253,14 +257,20 @@ async function perform(s, p, { gh, root, scripts, dryRun, say, refused: already,
         const now = gh.issue(a.issue).assignees.map((x) => x.login);
         if (now.length !== 1 || now[0] !== s.me) {
           say(`#${a.issue}: someone else claimed it, nothing started`);
-          gh.removeLabel(a.issue, 'fleet');
-          gh.removeLabel(a.issue, 'in-progress');
-          gh.unassign(a.issue, s.me);
+          unclaim(a.issue);
           return;
         }
         move(a.issue, 'inProgress');
       }
       const id = gh.comment(a.issue, `<!-- fleet:brief ${JSON.stringify(b).replace(/>/g, '\\u003e')} -->\n${quiet(a.text)}`);
+      // A pass on another machine may have briefed this job since the board was read; the lower comment id wins.
+      // Briefs that were read then are earlier rounds, not another pass.
+      const known = new Set(s.briefs.map((x) => x.id));
+      if (ownBriefs(gh.comments(a.issue), a.issue, s.me).some((x) => x.id < id && !known.has(x.id) && x.attempt === b.attempt && x.kind === b.kind)) {
+        gh.editComment(id, 'Not used: another pass briefed this job first.');
+        say(`#${a.issue}: another pass briefed this job first, nothing started`);
+        return;
+      }
       gh.startWorkflow('fleet-build.yml', { issue: b.issue, attempt: b.attempt, kind: b.kind, tool: b.tool, model: b.model, effort: b.effort,
         runner: JSON.stringify(b.runner), brief: id, branch: b.branch, from: b.from });
       say(line);

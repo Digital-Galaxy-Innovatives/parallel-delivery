@@ -42,11 +42,11 @@ function offered(s) {
 const runnerOf = (server, tool) => ['fleet', `server-${server}`, `agent-${tool}`];
 const serverOf = (runner) => runner.find((l) => l.startsWith('server-'))?.slice('server-'.length);
 
-// GitHub lists runs newest first, and one job may have several.
-const newest = (runs) => runs.reduce((a, r) => (a && a.id > r.id ? a : r), undefined);
+// By id: GitHub lists runs newest first, and results come from the issue and from the pull request.
+const newest = (list) => list.reduce((a, r) => (a && a.id > r.id ? a : r), undefined);
 
 function jobState(s, b) {
-  const result = s.results.filter((r) => r.brief === b.id).pop();
+  const result = newest(s.results.filter((r) => r.brief === b.id));
   if (result) return result.outcome;
   const run = newest(s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === b.id));
   if (!run) return s.now - b.at < GRACE ? 'running' : 'lost';
@@ -55,11 +55,14 @@ function jobState(s, b) {
 }
 
 const reviewRun = (s, number, head) => newest(s.runs.filter((r) => r.workflow === 'fleet-review' && r.pr === number && r.head === head));
+// A review has the time a build has: after that it holds no slot and was a try like any other.
+const overTime = (s, since) => s.now - since > s.cfg.jobTimeout * MIN;
 function reviewRunning(s, number, record) {
   const run = reviewRun(s, number, record.head);
-  return run ? run.status !== 'completed' : s.now - record.at < GRACE;
+  return run ? run.status !== 'completed' && !overTime(s, record.at) : s.now - record.at < GRACE;
 }
-const resultOfReview = (s, number, record) => s.results.filter((r) => r.on === number && r.at >= record.at).pop();
+// A result that names a brief is a build's, wherever it was posted.
+const resultOfReview = (s, number, record) => newest(s.results.filter((r) => r.on === number && !r.brief && r.at >= record.at));
 
 const headReview = (pr) => pr.reviews.filter((r) => pr.head.toLowerCase().startsWith(r.commit.toLowerCase())).sort((a, b) => a.id - b.id).pop();
 const verdict = (pr) => headReview(pr)?.verdict ?? null;
@@ -161,22 +164,38 @@ function waits(s) {
 // Tools that have no allowance left, "tool account" -> when it comes back.
 function overAccounts(s) {
   const over = { ...(s.status.state.waits?.over || {}) };
-  const cards = currentCards(s);
   const note = (toolName, account, r) => {
     if (!toolName || !account) return;
     const until = r.resetAt ?? r.at + 60 * MIN;
     over[overKey(toolName, account)] = Math.max(until, over[overKey(toolName, account)] || 0);
   };
-  const cardAccount = (server, toolName) => cards.find((c) => c.server === server)?.tools.find((t) => t.tool === toolName)?.account;
   for (const r of s.results.filter((x) => x.outcome === 'over')) {
     const b = s.briefs.find((x) => x.id === r.brief);
-    if (b) note(b.tool, r.account || cardAccount(serverOf(b.runner), b.tool), r);
+    if (b) note(b.tool, r.account || b.account, r);
   }
   for (const [number, record] of Object.entries(s.status.state.waits?.reviews || {})) {
     const r = resultOfReview(s, Number(number), record);
     if (r?.outcome === 'over') note(record.tool, r.account || record.account, r);
   }
   return Object.fromEntries(Object.entries(over).filter(([, until]) => until > s.now));
+}
+
+// How far back the job runs are read: to the oldest brief or review whose run can still change what is done. An old
+// brief matters while it is the latest of a story the pass still drives and has no result.
+function runsSince(s) {
+  const times = [s.now];
+  const answered = new Set(s.results.map((r) => r.brief));
+  for (const b of s.briefs.filter((x) => !answered.has(x.id))) {
+    const latest = !s.briefs.some((x) => x.issue === b.issue && x.id > b.id);
+    const driven = !stopped(s.cfg, s.issues.find((i) => i.number === b.issue)) && !s.merged.some((m) => m.branch === b.branch);
+    if (!overTime(s, b.at) || (latest && driven)) times.push(b.at);
+  }
+  for (const p of s.prs) {
+    const record = s.status.state.waits?.reviews?.[p.number];
+    if (record && (!overTime(s, record.at) || (record.head === p.head && !verdict(p)))) times.push(record.at);
+  }
+  // An hour's margin: a review record carries this machine's clock, a run GitHub's.
+  return Math.min(...times) - 60 * MIN;
 }
 
 function plan(s, answer) {
@@ -292,7 +311,7 @@ function plan(s, answer) {
     busy(place.server);
     started.add(story);
     actions.push({ type: 'job', claim: false, issue: story, server: place.server, text,
-      brief: { ...brief, tool: place.tool, model: place.model, runner: runnerOf(place.server, place.tool) } });
+      brief: { ...brief, tool: place.tool, model: place.model, runner: runnerOf(place.server, place.tool), account: place.account } });
   }
   function nextAttempt(story, { counts, text, effort }, place) {
     const attempt = story.current + 1;
@@ -309,7 +328,8 @@ function plan(s, answer) {
     const last = story.latest;
     const previous = { tool: last.tool, model: last.model };
     const pr = story.pr && story.pr.base === s.cfg.working_branch ? story.pr : null;
-    if (pr && merging?.number === pr.number) continue;
+    // Nothing is left to do for a pull request that is reviewed, green and mergeable, whatever became of its job.
+    if (pr && verdict(pr) === 'pass' && checksGreen(pr) && pr.mergeable === 'MERGEABLE') continue;
 
     if (story.state === 'over') {
       if (allOver) continue;
@@ -320,7 +340,6 @@ function plan(s, answer) {
       continue;
     }
     if (['failed', 'lost', 'timedout'].includes(story.state)) {
-      if (pr && verdict(pr) === 'pass' && checksGreen(pr) && pr.mergeable === 'MERGEABLE') continue;
       if (story.state === 'timedout') {
         const run = newest(s.runs.filter((r) => r.workflow === 'fleet-build' && r.brief === last.id));
         actions.push({ type: 'cancel-run', id: run.id, issue: n });
@@ -366,7 +385,11 @@ function plan(s, answer) {
     job(n, sameAttempt(story, why === 'conflict' ? 'update' : 'fix', why === 'check', entry?.effort ?? last.effort), text, place);
   }
 
-  // Reviews.
+  // Reviews. One over its time is cancelled; the loop below already treats it as ended.
+  for (const run of s.runs.filter((r) => r.workflow === 'fleet-review' && r.status !== 'completed')) {
+    const record = reviews[run.pr]?.head === run.head ? reviews[run.pr] : null;
+    if (overTime(s, record?.at ?? run.createdAt)) actions.push({ type: 'cancel-run', id: run.id, pr: run.pr });
+  }
   const records = {};
   for (const p of s.prs) if (reviews[p.number]) records[p.number] = reviews[p.number];
   const tools = [...new Set(all.map((o) => o.tool))];
@@ -378,7 +401,7 @@ function plan(s, answer) {
     if (stopped(s.cfg, issue) || started.has(p.story) || (built?.driven && built.state === 'running')) continue;
     const record = reviews[p.number]?.head === p.head ? reviews[p.number] : null;
     const run = reviewRun(s, p.number, p.head);
-    if ((run && run.status !== 'completed') || (record && reviewRunning(s, p.number, record))) continue;
+    if (record ? reviewRunning(s, p.number, record) : run && run.status !== 'completed' && !overTime(s, run.createdAt)) continue;
     const tries = record ? record.tries - (resultOfReview(s, p.number, record)?.outcome === 'over' ? 1 : 0) : 0;
     if (tries >= s.cfg.maxAttempts) {
       if (built?.driven) attention(p.story, `The review of #${p.number} did not finish after ${tries} try(s).`);
@@ -442,4 +465,4 @@ function plan(s, answer) {
     state: { ...state, waits: { ...waits(s), over, reviews: records } } };
 }
 
-module.exports = { plan, offered, currentCards, jobState, verdict, storyBranch, RED };
+module.exports = { plan, offered, currentCards, jobState, verdict, storyBranch, runsSince, RED };

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const h = require('./fleet-pass-helpers');
-const { startHealthServer, fakeTool } = require('./harness');
+const { startHealthServer, fakeTool, makeProject } = require('./harness');
 
 const { project, statusBody, marker, ghComment, ghIssue, ghPr, ciRun, cardComment, iso, HOUR, DAY } = h;
 const MARKED = (n) => ghIssue(1, { title: 'Delivery status', comments: n });
@@ -61,7 +61,7 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     const p = using(t, { board: { issues: [] } });
     const r = await p.run();
     assert.equal(r.code, 0, r.all);
-    assert.match(p.gh(), /api -X POST repos\/\{owner\}\/\{repo\}\/issues -f title=Delivery status/);
+    assert.match(p.gh(), /api -X POST repos\/\{owner\}\/\{repo\}\/issues --input - title=Delivery status/);
   });
 
   test('--dry-run writes nothing', async (t) => {
@@ -93,7 +93,7 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.ok(log.indexOf('issues/12/labels -f') < log.indexOf('issues/12/assignees -f'), log);
     assert.match(log,/api -X POST repos\/\{owner\}\/\{repo\}\/issues\/12\/assignees -f assignees\[\]=fleet-bot/);
     assert.match(log, /issues\/12\/labels -f labels\[\]=fleet -f labels\[\]=in-progress/);
-    assert.match(log, /issues\/12\/comments -f body=<!-- fleet:brief \{"issue":12,"attempt":1,"kind":"build"/);
+    assert.match(log, /issues\/12\/comments --input - body=<!-- fleet:brief \{"issue":12,"attempt":1,"kind":"build"/);
     assert.match(log, /workflow run fleet-build\.yml -f issue=12 -f attempt=1 -f kind=build -f tool=codex -f model=model-b -f effort=high -f runner=\["fleet","server-one","agent-codex"\] -f brief=900 -f branch=feature\/fleet-12-story-12-a1 -f from=dev/);
     assert.match(log, new RegExp(`workflow run fleet-review\\.yml -f pr=35 -f issue= -f tool=claude -f model=model-a -f effort=medium -f runner=\\["fleet","server-one","agent-claude"\\] -f head=${'c'.repeat(40)} -f round=1`));
     assert.equal(p.read('merge-log').trim().replace(/\s+/g, ' '), '34 --no-wait --no-check');
@@ -196,7 +196,7 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.match(p.gh(), /api -X DELETE repos\/\{owner\}\/\{repo\}\/git\/refs\/heads\/feature\/x-12-a1/);
     // Two counted attempts have been used.
     assert.match(p.gh(), /issues\/12\/labels -f labels\[\]=needs-attention/);
-    assert.match(p.gh(), /comments -f body=Needs attention: The job failed/);
+    assert.match(p.gh(), /comments --input - body=Needs attention: The job failed/);
     assert.doesNotMatch(p.gh(), /workflow run/);
   });
 
@@ -214,8 +214,8 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     p.setBoard({ issues: [MARKED(1), taken(12), taken(14)] });
     const r = await p.run();
     assert.equal(r.code, 0, r.all);
-    assert.match(p.gh(), /issues\/12\/comments -f body=Overlap with #14: both change `shared\.js`/);
-    assert.match(p.gh(), /issues\/14\/comments -f body=Overlap with #12: both change `shared\.js`/);
+    assert.match(p.gh(), /issues\/12\/comments --input - body=Overlap with #14: both change `shared\.js`/);
+    assert.match(p.gh(), /issues\/14\/comments --input - body=Overlap with #12: both change `shared\.js`/);
     assert.match(p.gh(), /issues\/14\/labels -f labels\[\]=overlap/);
   });
 
@@ -265,6 +265,100 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.equal(r.code, 0, r.all);
     for (const said of ['Ask @\u200boctocat, then @\u200borg/team.', 'Tell @\u200bhubot.']) assert.ok(p.gh().includes(said), said);
     assert.doesNotMatch(p.gh(), /@(octocat|org|hubot)/);
+  });
+
+  test('a checkout that is not at the commit deploys nothing and says why', async (t) => {
+    const p = using(t, { board: {} });
+    p.advanceRemote('later.txt');
+    const head = p.git('ls-remote', 'origin', 'refs/heads/dev').slice(0, 40);
+    p.git('checkout', '-q', '--detach', 'HEAD');
+    p.setBoard({ headRuns: [ciRun(head)] });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.equal(p.read('deploy-log'), '');
+    const body = statusBody(p.gh());
+    assert.match(body, /### Refused this pass\n- deploy of [0-9a-f]{7}: the checkout is detached at [0-9a-f]{7}, not at [0-9a-f]{7}\./);
+    assert.equal(statusState(body).deployTriedSha ?? null, null);
+  });
+
+  test('one pass at a time in a checkout: a living owner is left to it, a dead one is taken over', async (t) => {
+    const p = using(t, { board: {} });
+    const lock = path.join(p.root, '.git', 'parallel-delivery-fleet-pass.lock');
+    fs.writeFileSync(path.join(p.root, 'deploy.js'),
+      'require("fs").copyFileSync(".git/parallel-delivery-fleet-pass.lock", ' + JSON.stringify(path.join(p.outside, 'held')) + ');\n');
+    fs.writeFileSync(lock, process.pid + '\n');
+    const held = await p.run();
+    assert.equal(held.code, 0, held.all);
+    assert.match(held.stdout, new RegExp('another fleet pass \\(process ' + process.pid + '\\) is running'));
+    assert.equal(p.gh(), '');
+    assert.equal(fs.readFileSync(lock, 'utf8'), process.pid + '\n');
+    // --dry-run takes none, so it is not held up either.
+    assert.equal((await p.run(['--dry-run'])).code, 0);
+    assert.notEqual(p.gh(), '');
+    assert.ok(fs.existsSync(lock));
+    fs.writeFileSync(lock, '999999999\n');
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.read('held'), /^\d+\n$/);
+    assert.notEqual(p.read('held'), '999999999\n');
+    assert.ok(!fs.existsSync(lock));
+    // Also removed by a pass that could not work.
+    fs.writeFileSync(path.join(p.outside, 'gh-rules.json'), '[]');
+    assert.equal((await p.run()).code, 1);
+    assert.ok(!fs.existsSync(lock));
+  });
+
+  const theirs = (id) => ghComment(id, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/fleet-12-story-12-a1', from: 'dev',
+    tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true }, 'Theirs.'));
+
+  test('a job another pass briefed first is not started a second time', async (t) => {
+    // The story had no comment when the board was read: the brief appears while this pass is deciding.
+    const p = using(t, { answer: startAnswer(), board: { ...readyBoard(), comments: { 12: [theirs(800)] } } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.doesNotMatch(p.gh(), /workflow run/);
+    assert.match(p.gh(), /api -X PATCH repos\/\{owner\}\/\{repo\}\/issues\/comments\/900 --input - body=Not used: another pass/);
+    assert.match(r.stdout, /#12: another pass briefed this job first, nothing started/);
+    p.setBoard({ ...readyBoard(), comments: { 12: [theirs(950)] } });
+    await p.run();
+    assert.match(p.gh(), /workflow run fleet-build\.yml -f issue=12 /);
+  });
+
+  test('a second round of fixes is not mistaken for the brief of another pass', async (t) => {
+    const brief = (id, o) => ghComment(id, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev',
+      tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true, ...o }, 'Build it.'));
+    const ended = (id, of) => ghComment(id, marker('result', { brief: of, outcome: 'done' }));
+    const list = [brief(100), ended(101, 100), brief(102, { kind: 'fix', counts: false }), ended(103, 102)];
+    const p = using(t, { answer: { fixes: [{ issue: 12, brief: 'Again.', tool: 'codex', model: 'model-b', effort: 'high' }] }, board: {
+      issues: [MARKED(1), ghIssue(12, { labels: [{ name: 'fleet' }], assignees: [{ login: 'fleet-bot' }], comments: 4 })],
+      comments: { 12: list, 34: [ghComment(20, 'Review: findings at ' + HEAD.slice(0, 7) + '\n\nOne thing.')] },
+      prs: [ghPr(34, HEAD, { headRefName: 'feature/x-12-a1' })] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.gh(), /workflow run fleet-build\.yml -f issue=12 -f attempt=1 -f kind=fix /);
+  });
+
+  test('a running job past the first hundred runs is still found', async (t) => {
+    const brief = (id, attempt) => ghComment(id, marker('brief', { issue: 12, attempt, kind: 'build', branch: 'feature/x-12-a' + attempt,
+      from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true }, 'Build it.'));
+    const others = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, path: '.github/workflows/other.yml', display_title: 'other',
+      status: 'completed', conclusion: 'success', created_at: iso(60000) }));
+    const p = using(t, { board: {
+      issues: [MARKED(1), ghIssue(12, { labels: [{ name: 'fleet' }], assignees: [{ login: 'fleet-bot' }], comments: 2 })],
+      comments: { 12: [brief(100, 1), brief(101, 2)] }, jobRuns: others,
+      laterRuns: [{ id: 5, path: '.github/workflows/fleet-build.yml', display_title: 'fleet-build issue=12 brief=101', status: 'in_progress',
+        conclusion: null, created_at: iso(HOUR) }] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.gh(), /actions\/runs\?per_page=100&page=2$/m);
+    assert.doesNotMatch(p.gh(), /page=3|needs-attention/);
+  });
+
+  test('the coordinator gets no GitHub token, however its variable is written', async (t) => {
+    const p = using(t, { board: readyBoard(), answer: startAnswer() });
+    const r = await p.run(['--dry-run'], { gh_token: 'a', Github_Token: 'b', gh_Enterprise_token: 'c' });
+    assert.equal(r.code, 0, r.all);
+    assert.deepEqual(JSON.parse(p.read('claude-env')).filter((n) => /^(gh|github)(_enterprise)?_token$/i.test(n)), []);
   });
 
   test('a failed deploy is tried once per commit and put in the status comment', async (t) => {
@@ -317,6 +411,62 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.match(plain.stdout, /^progress: not sent, team_hub must be an https address$/m);
     assert.ok(!plain.all.includes(token));
   });
+});
+
+test('deploy_command is given the commit only when the checkout stands at it', (t) => {
+  const p = makeProject();
+  t.after(() => p.cleanup());
+  const gh = h.load('github').connect(p.root);
+  const old = p.git('rev-parse', 'HEAD').trim();
+  p.advanceRemote('later.txt');
+  p.git('fetch', '-q');
+  const head = p.git('rev-parse', 'origin/dev').trim();
+  const at = () => p.git('rev-parse', 'HEAD').trim();
+  p.git('checkout', '-q', '--detach', old);
+  assert.match(gh.catchUp('dev', head), /^the checkout is detached at /);
+  p.git('checkout', '-q', '-b', 'other', old);
+  assert.match(gh.catchUp('dev', head), /^the checkout is on other at /);
+  assert.equal(at(), old);
+  p.git('checkout', '-q', '--detach', head);
+  assert.equal(gh.catchUp('dev', head), null);
+  // On the working branch and behind: brought up to it.
+  p.git('checkout', '-q', 'dev');
+  assert.equal(at(), old);
+  assert.equal(gh.catchUp('dev', head), null);
+  assert.equal(at(), head);
+  p.git('commit', '-q', '--allow-empty', '-m', 'its own');
+  assert.match(gh.catchUp('dev', head), /^the checkout is on dev at /);
+});
+
+// From here on, one at a time: these change this process's PATH, which the tests above read.
+function onPath(t, bin) {
+  const keep = process.env.PATH;
+  process.env.PATH = h.minimalPath(bin);
+  t.after(() => { process.env.PATH = keep; });
+}
+
+test('bodies go to gh on standard input, however long', (t) => {
+  const p = using(t, {});
+  onPath(t, p.bin);
+  const gh = h.load('github').connect(p.root);
+  const long = 'x'.repeat(60000);
+  assert.equal(gh.comment(12, long), 900);
+  gh.editComment(900, long);
+  assert.equal(gh.createIssue('A title', long), 1);
+  const calls = p.gh().split('\n').filter(Boolean);
+  assert.equal(calls.length, 3);
+  for (const call of calls) assert.ok(call.includes(' --input - ') && call.endsWith('body=' + long) && !call.includes(' -f '), call.slice(0, 120));
+});
+
+test('removing a label forgives only "not found"', (t) => {
+  const bin = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'gh-'));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fakeTool(bin, 'gh', 'const gone = process.argv.join(" ").includes("/labels/gone");\n'
+    + 'process.stderr.write(gone ? "gh: Label does not exist (HTTP 404)" : "gh: Resource not accessible by integration (HTTP 403)"); process.exit(1);\n');
+  onPath(t, bin);
+  const gh = h.load('github').connect(bin);
+  gh.removeLabel(1, 'gone');
+  assert.throws(() => gh.removeLabel(1, 'kept'), /HTTP 403/);
 });
 
 // By itself: it changes this process's PATH, which the tests above read.

@@ -37,7 +37,7 @@ const review = (verdict, { commit = HEAD.slice(0, 7), at = NOW - HOUR, id = 1 } 
 
 // A build brief of story <issue>; its branch is feature/x-<issue>-thing-a<attempt>.
 const brief = (id, number, o = {}) => ({ id, issue: number, attempt: 1, kind: 'build', from: 'dev', tool: 'claude', model: 'model-a',
-  effort: 'high', runner: ['fleet', 'server-one', 'agent-claude'], counts: true, at: NOW - 3 * HOUR, text: `Build story ${number}.`,
+  effort: 'high', runner: ['fleet', 'server-one', 'agent-claude'], account: 'A', counts: true, at: NOW - 3 * HOUR, text: `Build story ${number}.`,
   ...o, branch: o.branch ?? `feature/x-${number}-thing-a${o.attempt ?? 1}` });
 const done = (briefId, outcome = 'done', o = {}) => ({ brief: briefId, outcome, account: null, resetAt: null, at: NOW - 2 * HOUR, on: null, ...o });
 
@@ -91,7 +91,8 @@ else {
 }
 `;
 
-// board: { issues, comments: { n: [] }, prs, merged, jobRuns, headRuns, reread: { n: issue } }. The status issue is #1.
+// board: { issues, comments: { n: [] }, prs, merged, jobRuns, laterRuns, headRuns, reread: { n: issue } }. The status issue is #1.
+// jobRuns is the first page of the run list, laterRuns the second.
 function ghRules(sha, board) {
   const repo = String.raw`repos/\{owner\}/\{repo\}`;
   const listed = (re, value) => ({ match: new RegExp(re), out: JSON.stringify([value]) });
@@ -99,7 +100,7 @@ function ghRules(sha, board) {
   const comments = { 1: [cardComment()], ...board.comments };
   return [
     { match: new RegExp(`^api -X POST ${repo}/issues/\\d+/comments `), out: '{"id": 900}' },
-    { match: new RegExp(`^api -X POST ${repo}/issues -f `), out: '{"number": 1}' },
+    { match: new RegExp(`^api -X POST ${repo}/issues --input `), out: '{"number": 1}' },
     { match: /^api -X (POST|DELETE|PATCH) /, out: '{}' },
     { match: /^(workflow run|pr close|run cancel) /, code: board.workflowFails ? 1 : 0 },
     { match: /^api user$/, out: '{"login":"fleet-bot"}' },
@@ -110,7 +111,8 @@ function ghRules(sha, board) {
       ?? { ...i, assignees: [{ login: 'fleet-bot' }] }) })),
     { match: /^pr list .*--state open/, out: JSON.stringify(board.prs ?? []) },
     { match: /^pr list .*--state merged/, out: JSON.stringify(board.merged ?? []) },
-    { match: /actions\/runs\?event=workflow_dispatch/, out: JSON.stringify({ workflow_runs: board.jobRuns ?? [] }) },
+    ...[board.jobRuns ?? [], board.laterRuns ?? []].map((runs, i) => ({ match: new RegExp(`actions/runs\\?per_page=100&page=${i + 1}$`),
+      out: JSON.stringify({ workflow_runs: runs.map((r) => ({ event: 'workflow_dispatch', ...r })) }) })),
     { match: /actions\/runs\?head_sha=/, out: JSON.stringify({ workflow_runs: board.headRuns ?? [ciRun(sha)] }) },
   ];
 }
@@ -133,6 +135,10 @@ function project({ settingsExtra = [], fleet = 'on', board = {}, answer } = {}) 
   const extra = [`fleet: ${fleet}`, 'coordinator_agent: claude:model-a', 'agents: claude:model-a, codex:model-b', ...settingsExtra].join('\n');
   const p = makeProject({ deliveryExtra: extra });
   const bin = fakeGh(p.outside, []);
+  // Bodies come on standard input: shown after the arguments, so that the log and the rules see them.
+  const gh = path.join(bin, 'gh.js');
+  fs.writeFileSync(gh, "if (process.argv.includes('--input')) for (const [k, v] of Object.entries(JSON.parse(require('fs').readFileSync(0, 'utf8')))) process.argv.push(k + '=' + v);\n"
+    + fs.readFileSync(gh, 'utf8'));
   for (const name of ['claude', 'codex', 'agy']) fakeTool(bin, name, agentScript(p.outside, name));
   install(p.root, p.outside);
   const sha = p.git('rev-parse', 'HEAD').trim();
@@ -166,7 +172,7 @@ function project({ settingsExtra = [], fleet = 'on', board = {}, answer } = {}) 
 
 // The body of the last status comment the pass wrote, as gh was given it.
 function statusBody(log) {
-  const all = [...log.matchAll(/^api -X (?:POST|PATCH) \S+ -f body=(<!-- fleet:status [\s\S]*?)(?=\n(?:api|pr|workflow|run) |\n?$(?![\s\S]))/gm)];
+  const all = [...log.matchAll(/^api -X (?:POST|PATCH) \S+ --input - body=(<!-- fleet:status [\s\S]*?)(?=\n(?:api|pr|workflow|run) |\n?$(?![\s\S]))/gm)];
   return all.length ? all[all.length - 1][1].replace(/\n$/, '') : null;
 }
 

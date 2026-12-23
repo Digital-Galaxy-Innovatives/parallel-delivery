@@ -38,7 +38,7 @@ describe('one test per row of the table', () => {
     assert.equal(job.claim, true);
     assert.equal(job.text, 'Build 12.');
     assert.deepEqual(job.brief, { issue: 12, attempt: 1, kind: 'build', branch: 'feature/fleet-12-add-a-list-of-items-a1',
-      from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], counts: true });
+      from: 'dev', tool: 'codex', model: 'model-b', effort: 'high', runner: ['fleet', 'server-one', 'agent-codex'], account: 'A', counts: true });
   });
 
   test('a pull request with no review of its head commit gets a review', () => {
@@ -499,6 +499,137 @@ describe('runners, who merges, and the project\'s label names', () => {
   });
 });
 
+describe('what an independent review found', () => {
+  const record = (o = {}) => ({ head: HEAD, at: NOW - 30 * MIN, tries: 1, tool: 'codex', server: 'one', account: 'A', ...o });
+  const reviewed = (r) => ({ state: { waits: { reviews: { 34: r } } } });
+
+  test('a build\'s result on the pull request is not the review\'s own', () => {
+    const r = pass(snapshot({ prs: [pr(34)], status: reviewed(record()),
+      results: [done(101, 'over', { on: 34, at: NOW - MIN, resetAt: NOW + HOUR })] }));
+    assert.deepEqual(r.of('review').map((a) => a.tries), [2]);
+    assert.deepEqual(r.state.waits.over, {});
+  });
+
+  test('a review over its time is cancelled, counted as a try and gives up its slot', () => {
+    const run = { workflow: 'fleet-review', id: 9, status: 'in_progress', conclusion: null, pr: 34, head: HEAD, createdAt: NOW - 3 * HOUR };
+    const at = (ago, tries) => snapshot({ cards: [card('one', { jobs: 1 })], issues: [ready(12)], prs: [pr(34)], runs: [run],
+      status: reviewed(record({ at: NOW - ago, tries })) });
+    const again = pass(at(3 * HOUR, 1), { start: [start(12)] });
+    assert.deepEqual(again.of('cancel-run').map((a) => [a.id, a.pr]), [[9, 34]]);
+    assert.deepEqual(again.of('review').map((a) => a.tries), [2]);
+    const spent = pass(at(3 * HOUR, 2), { start: [start(12)] });
+    assert.equal(spent.of('cancel-run').length, 1);
+    assert.equal(spent.of('review').length, 0);
+    assert.match(spent.notes.join(' '), /#34 did not finish/);
+    assert.equal(jobs(spent).length, 1);
+    const inTime = pass(at(HOUR, 1), { start: [start(12)] });
+    assert.deepEqual(types(inTime), []);
+  });
+
+  test('an over job with no account in its result is held against the account its brief names', () => {
+    const over = [done(101, 'over', { resetAt: NOW + HOUR })];
+    // The server's card has gone.
+    const gone = pass(snapshot({ cards: [card('two')], issues: [fleetIssue(12)], briefs: [brief(101, 12)], results: over }));
+    assert.deepEqual([jobs(gone)[0].brief.tool, jobs(gone)[0].brief.account], ['codex', 'A']);
+    // The card now names another account, which is free.
+    const changed = pass(snapshot({ cards: [card('one', { tools: [tool('claude', 'model-a', 'B')] })], issues: [fleetIssue(12)],
+      briefs: [brief(101, 12)], results: over }));
+    assert.deepEqual([jobs(changed)[0].brief.tool, jobs(changed)[0].brief.account], ['claude', 'B']);
+  });
+
+  test('an over build leaves a reviewed, green, mergeable pull request alone', () => {
+    const r = pass(snapshot({ cfg: { ...h.settings(), merge_working_branch_by: 'people' }, issues: [fleetIssue(12)], briefs: [brief(101, 12)],
+      results: [done(101, 'over', { resetAt: NOW - MIN })], prs: [pr(34, { story: 12, branch: 'feature/x-12-thing-a1', reviews: [review('pass')] })] }));
+    assert.deepEqual(types(r), []);
+  });
+
+  test('the newest result by comment id counts, wherever it was read', () => {
+    const results = [done(101, 'done', { id: 30 }), done(101, 'failed', { id: 20, on: 34 })];
+    const s = snapshot({ briefs: [brief(101, 12)], results });
+    assert.equal(h.load('rules').jobState(s, s.briefs[0]), 'done');
+    const own = pass(snapshot({ prs: [pr(34)], status: reviewed(record()), results: [
+      done(null, 'done', { id: 30, on: 34, at: NOW - MIN }), done(null, 'over', { id: 20, on: 34, at: NOW - MIN, resetAt: NOW + HOUR })] }));
+    assert.deepEqual(own.of('review').map((a) => a.tries), [2]);
+  });
+
+  test('a card is used at exactly its 14 days and not a moment later', () => {
+    const builds = (age) => jobs(pass(snapshot({ cards: [card('one', { at: NOW - age })], issues: [ready(12)] }), { start: [start(12)] })).length;
+    assert.equal(builds(14 * DAY), 1);
+    assert.equal(builds(14 * DAY + 1), 0);
+  });
+
+  test('job runs are read back to the oldest brief or review that still matters', () => {
+    const since = (parts) => h.load('rules').runsSince(snapshot(parts));
+    const old = brief(101, 12, { at: NOW - 3 * DAY });
+    const issues = [fleetIssue(12)];
+    assert.equal(since({}), NOW - HOUR);
+    assert.equal(since({ issues, briefs: [old] }), NOW - 3 * DAY - HOUR);
+    // Answered, stopped, merged or superseded: its run changes nothing any more.
+    assert.equal(since({ issues, briefs: [old], results: [done(101)] }), NOW - HOUR);
+    assert.equal(since({ issues: [fleetIssue(12, { labels: ['fleet', 'needs-attention'] })], briefs: [old] }), NOW - HOUR);
+    assert.equal(since({ issues, briefs: [old], merged: [{ number: 3, branch: old.branch, story: 12, mergedAt: NOW }] }), NOW - HOUR);
+    assert.equal(since({ issues, briefs: [old, brief(102, 12, { attempt: 2, at: NOW - 30 * MIN })] }), NOW - 90 * MIN);
+    const waited = record({ at: NOW - 2 * DAY });
+    assert.equal(since({ prs: [pr(34)], status: reviewed(waited) }), NOW - 2 * DAY - HOUR);
+    assert.equal(since({ prs: [pr(34, { reviews: [review('pass')] })], status: reviewed(waited) }), NOW - HOUR);
+  });
+
+  test('the check lock is removed only when it still names the same dead process', async () => {
+    const fs = require('node:fs');
+    const file = require('node:path').join(fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'lock-')), 'check.lock');
+    const dead = 999999999;
+    for (const [now, kept] of [[`7 ${dead} 1`, false], [`8 ${process.pid} 2`, true], [`8 ${dead - 1} 2`, true]]) {
+      fs.writeFileSync(file, `${now}\n`);
+      const s = snapshot({ lock: { pr: 7, pid: dead, alive: false } });
+      await h.load('act').perform(s, pass(s), { gh: { lockFile: () => file, comment: () => 1 }, say: () => {}, refused: [], paragraph: '' });
+      assert.equal(fs.existsSync(file), kept, now);
+    }
+    fs.rmSync(require('node:path').dirname(file), { recursive: true, force: true });
+  });
+
+  const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', ...o });
+  const read = (raw, extra) => h.load('board').snapshot({ me: 'fleet-bot', head: SHA, issues: [], comments: {}, prs: [], merged: [], jobRuns: [],
+    headRuns: [], remoteBranches: [], lock: null, ...raw }, h.settings(extra), NOW);
+  const ghIssue = (number, o = {}) => ({ number, title: 't', labels: [], assignees: [], author_association: 'OWNER', ...o });
+  const ghPr = (number, o = {}) => ({ number, headRefName: `feature/aa-${number}-x`, headRefOid: HEAD, baseRefName: 'dev', body: '', ...o });
+
+  test('a fork\'s pull request belongs to no story', () => {
+    const fork = { isCrossRepository: true, body: 'Closes #12' };
+    const s = read({ issues: [ghIssue(12, { labels: [{ name: 'agent-ready' }] })], prs: [ghPr(34, fork)], merged: [ghPr(35, fork)] });
+    assert.deepEqual([s.prs[0].story, s.merged[0].story], [null, null]);
+    const r = pass(snapshot({ issues: s.issues, prs: s.prs, merged: s.merged }), { start: [start(12)] });
+    assert.deepEqual(jobs(r).map((a) => a.issue), [12]);
+    assert.deepEqual(r.stories.inReview, []);
+  });
+
+  test('a marked comment of someone who may not write is dropped before it is read, without a note', () => {
+    const stranger = { user: { login: 'stranger' }, author_association: 'NONE' };
+    const s = read({ issues: [ghIssue(12)], comments: { 12: [comment(1, '<!-- fleet:card {broken -->', stranger),
+      comment(2, '<!-- fleet:brief {broken -->', stranger)] } });
+    assert.deepEqual(s.bad, []);
+  });
+
+  test('"None" in any case is no file name', () => {
+    const s = read({ issues: [ghIssue(12)], comments: { 12: [comment(1, 'Shared files I will change: None.'),
+      comment(2, 'Shared files I will change: `NONE`'), comment(3, 'Shared files I will change: none, a.js')] } });
+    assert.deepEqual(s.issues[0].claimed, ['a.js']);
+  });
+
+  test('a branch_pattern without <issue> gives no story', () => {
+    const s = read({ prs: [ghPr(34, { headRefName: 'feature/thing' })], merged: [ghPr(35, { headRefName: 'feature/other' })] },
+      ['branch_pattern: feature/<slug>']);
+    assert.deepEqual([s.prs[0].story, s.merged[0].story], [null, null]);
+  });
+
+  test('a review line needs white space or its end after the commit', () => {
+    const verdicts = ['.', '-old', 'x', '', ' (all good)', '\t'].map((after) => {
+      const s = read({ prs: [ghPr(34)], comments: { 34: [comment(1, `Review: pass at ${HEAD.slice(0, 7)}${after}\nnone`)] } });
+      return s.prs[0].reviews.length;
+    });
+    assert.deepEqual(verdicts, [0, 0, 0, 1, 1, 1]);
+  });
+});
+
 describe('what GitHub\'s answers become', () => {
   const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', created_at: new Date(NOW - HOUR).toISOString(), ...o });
   const raw = (o = {}) => ({ me: 'fleet-bot', head: SHA, issues: [], comments: {}, prs: [], merged: [], jobRuns: [], headRuns: [],
@@ -599,11 +730,17 @@ test('a mention is broken everywhere but in code spans and fenced blocks', () =>
   const { quiet } = h.load('act');
   const Z = String.fromCharCode(0x200b);
   // Code is left as written.
-  for (const kept of ['Use `@types/node` here.', '``a ` @x``', '```sh\nnpm i @types/node\n```', '~~~\n@x\n~~~',
+  for (const kept of ['Use `@types/node` here.', '``a ` @x``', '```sh\nnpm i @types/node\n```', '~~~\n@x\n~~~', '```sh\r\nnpm i @types/node\r\n```\r\n', 'Run \`npm i\` with \`@types/node\`.\r\n',
     '1. Run:\n\n   ```\n   npm i @types/node\n   ```']) assert.equal(quiet(kept), kept);
   // "|" marks where a mention must be broken: plain text, and whatever GitHub may not read as code.
   for (const marked of ['Ask @|octocat, then `@types/node`, then @|org/team.', 'an unclosed `@|octocat', '``@|x`', '\\`@|x`',
-    '```\n@|x', '`a\n@|x`', '```\nok\n```\nthen @|x', '- ```\n  a\n  ```\n@|x\n```', '  ```\na\n  ```\n@|x\n```']) {
+    '```\n@|x', '`a\n@|x`', '```\nok\n```\nthen @|x', '- ```\n  a\n  ```\n@|x\n```', '  ```\na\n  ```\n@|x\n```',
+    // Indented four spaces or by a tab is no fence; nor is one that does not open and close within three.
+    '    ```\n@|x\n    ```', '\t```\n@|x\n\t```', '```\n@|x\n    ```\n@|y', '    ```\n@|x\n```\n@|y\n```',
+    '  - a\n\n  ```\n@|x\n```', 'a \` b\n```\n@|x\n```', '<a title="\`">@|x\`', '<!--\n```\n-->\n@|x\n```',
+    '```\r\n@|x\r\n', 'a\r\n\`@|x\r\n']) {
     assert.equal(quiet(marked.replaceAll('|', '')), marked.replaceAll('|', Z), JSON.stringify(marked));
   }
+  // A pipe cuts a code span apart in a table.
+  assert.equal(quiet('| `a | @x` |'), `| \`a | @${Z}x\` |`);
 });

@@ -39,7 +39,7 @@ function command(name) {
 
 function run(name, args, opts = {}) {
   const [cmd, ...first] = command(name);
-  const r = spawnSync(cmd, [...first, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000,
+  const r = spawnSync(cmd, [...first, ...args], { encoding: 'utf8', stdio: [opts.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], timeout: 120000,
     maxBuffer: 64 * 1024 * 1024, windowsHide: true, ...opts });
   return { code: r.error ? null : r.status, stdout: r.stdout || '', stderr: r.error ? r.error.message : r.stderr || '' };
 }
@@ -72,8 +72,8 @@ function runLong(argv, { cwd, env = process.env, timeoutMs }) {
 }
 
 function connect(root) {
-  function call(name, args) {
-    const r = run(name, args, { cwd: root });
+  function call(name, args, input) {
+    const r = run(name, args, { cwd: root, input });
     if (r.code !== 0) throw new Error(`${name} ${args.slice(0, 2).join(' ')} failed: ${(r.stderr.trim().split('\n')[0] || 'no answer').slice(0, 200)}`);
     return r.stdout;
   }
@@ -81,7 +81,10 @@ function connect(root) {
   const pages = (url) => json(['api', '--paginate', '--slurp', url]).flat();
   const fields = (pairs) => pairs.flatMap(([k, v]) => ['-f', `${k}=${v}`]);
   const send = (method, url, pairs = []) => json(['api', '-X', method, url, ...fields(pairs)]);
+  // Text goes on standard input: a long one does not fit on a command line.
+  const post = (method, url, body) => JSON.parse(call('gh', ['api', '-X', method, url, '--input', '-'], JSON.stringify(body)) || 'null');
   const git = (...args) => call('git', ['-c', 'core.quotepath=off', ...args]);
+  const gitFile = (name) => path.join(path.resolve(root, git('rev-parse', '--git-common-dir').trim()), name);
   const PR_FIELDS = 'number,headRefName,headRefOid,baseRefName,body,mergeable,isDraft,isCrossRepository,createdAt,statusCheckRollup';
 
   return {
@@ -90,25 +93,46 @@ function connect(root) {
     comments: (n) => pages(`${REPO}/issues/${n}/comments?per_page=100`),
     issue: (n) => json(['api', `${REPO}/issues/${n}`]),
     openPrs: () => json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', PR_FIELDS]),
-    mergedPrs: (base) => json(['pr', 'list', '--state', 'merged', '--base', base, '--limit', '100', '--json', 'number,headRefName,body,mergedAt']),
-    jobRuns: () => json(['api', `${REPO}/actions/runs?event=workflow_dispatch&per_page=100`]).workflow_runs,
+    mergedPrs: (base) => json(['pr', 'list', '--state', 'merged', '--base', base, '--limit', '100', '--json', 'number,headRefName,body,mergedAt,isCrossRepository']),
+    // Every workflow_dispatch run made since the given time, newest first. Not GitHub's own filter for the event:
+    // a filtered list stops at 1000 runs.
+    jobRuns: (since) => {
+      const runs = [];
+      for (let page = 1; ; page++) {
+        const batch = json(['api', `${REPO}/actions/runs?per_page=100&page=${page}`]).workflow_runs;
+        runs.push(...batch.filter((r) => r.event === 'workflow_dispatch'));
+        if (batch.length < 100 || Date.parse(batch[batch.length - 1].created_at) < since) return runs;
+      }
+    },
     headRuns: (sha) => json(['api', `${REPO}/actions/runs?head_sha=${sha}&per_page=100`]).workflow_runs,
 
     fetch: () => git('fetch', '-q', '--prune', 'origin'),
-    // What deploy_command finds in this checkout is the commit being deployed. False when it cannot be.
-    catchUp: (branch) => git('branch', '--show-current').trim() !== branch
-      || run('git', ['merge', '-q', '--ff-only', `origin/${branch}`], { cwd: root }).code === 0,
+    // deploy_command may build from this checkout, so it must stand at the commit being deployed. Brings the working
+    // branch up to it; returns why the checkout is not there, or null.
+    catchUp: (branch, sha) => {
+      const on = git('branch', '--show-current').trim();
+      if (on === branch) run('git', ['merge', '-q', '--ff-only', sha], { cwd: root });
+      const head = git('rev-parse', 'HEAD').trim();
+      return head === sha ? null : `the checkout is ${on ? `on ${on}` : 'detached'} at ${head.slice(0, 7)}, not at ${sha.slice(0, 7)}`;
+    },
     head: (branch) => git('rev-parse', '--verify', `refs/remotes/origin/${branch}`).trim(),
     remoteBranches: () => git('for-each-ref', 'refs/remotes/origin', '--format=%(refname:strip=3)').split('\n').filter((b) => b && b !== 'HEAD'),
     changedFiles: (base, branch) => git('diff', '--name-only', '-z', `origin/${base}...origin/${branch}`).split('\0').filter(Boolean),
-    lockFile: () => path.join(path.resolve(root, git('rev-parse', '--git-common-dir').trim()), 'parallel-delivery-check.lock'),
+    lockFile: () => gitFile('parallel-delivery-check.lock'),
+    passLockFile: () => gitFile('parallel-delivery-fleet-pass.lock'),
 
-    createIssue: (title, body) => send('POST', `${REPO}/issues`, [['title', title], ['body', body]]).number,
-    comment: (n, body) => send('POST', `${REPO}/issues/${n}/comments`, [['body', body]]).id,
-    editComment: (id, body) => send('PATCH', `${REPO}/issues/comments/${id}`, [['body', body]]),
+    createIssue: (title, body) => post('POST', `${REPO}/issues`, { title, body }).number,
+    comment: (n, body) => post('POST', `${REPO}/issues/${n}/comments`, { body }).id,
+    editComment: (id, body) => post('PATCH', `${REPO}/issues/comments/${id}`, { body }),
     addLabels: (n, labels) => send('POST', `${REPO}/issues/${n}/labels`, labels.map((l) => ['labels[]', l])),
     // Removing a label that is not there is an error to GitHub and nothing to the pass.
-    removeLabel: (n, label) => run('gh', ['api', '-X', 'DELETE', `${REPO}/issues/${n}/labels/${label}`], { cwd: root }),
+    removeLabel: (n, label) => {
+      try {
+        send('DELETE', `${REPO}/issues/${n}/labels/${label}`);
+      } catch (e) {
+        if (!e.message.includes('HTTP 404')) throw e;
+      }
+    },
     assign: (n, login) => send('POST', `${REPO}/issues/${n}/assignees`, [['assignees[]', login]]),
     unassign: (n, login) => send('DELETE', `${REPO}/issues/${n}/assignees`, [['assignees[]', login]]),
     closePr: (n) => call('gh', ['pr', 'close', String(n)]),

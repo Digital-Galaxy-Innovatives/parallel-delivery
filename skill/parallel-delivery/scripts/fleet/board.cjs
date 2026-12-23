@@ -1,6 +1,7 @@
 'use strict';
 // GitHub's raw answers, made into one plain snapshot. Nothing a comment or a title says is trusted beyond its shape.
 const fs = require('node:fs');
+const { runsSince } = require('./rules.cjs');
 
 const STATUS_TITLE = 'Delivery status';
 const FLEET_WORKFLOWS = ['fleet-supervise', 'fleet-build', 'fleet-review', 'fleet-preflight'];
@@ -33,10 +34,9 @@ function markers(comments, number, me, bad) {
     const m = MARKER.exec(first);
     if (!m || !Object.hasOwn(MARKERS, m[1])) continue;
     const [, kind, json] = m;
+    if (MARKERS[kind].mine ? c.user?.login !== me : !trusted(c)) continue;
     let data = null;
     try { data = JSON.parse(json); } catch { bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker is not JSON, so it is ignored.`); continue; }
-    const mine = c.user?.login === me;
-    if (MARKERS[kind].mine ? !mine : !trusted(c)) continue;
     if (!data || typeof data !== 'object' || !MARKERS[kind].ok(data)) {
       bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker lacks what it needs, so it is ignored.`);
       continue;
@@ -54,8 +54,8 @@ function claims(comments) {
     for (const m of String(c.body).matchAll(/Shared files I will change:\s*(.*)/gi)) {
       const line = m[1].split(/\.\s+(?:Migration|Branch)\b/i)[0];
       const quoted = [...line.matchAll(/`([^`]+)`/g)].map((q) => q[1]);
-      const names = quoted.length ? quoted : line.replace(/\.\s*$/, '').split(',').map((x) => x.trim()).filter((x) => x && x !== 'none');
-      files.push(...names);
+      const names = quoted.length ? quoted : line.replace(/\.\s*$/, '').split(',').map((x) => x.trim());
+      files.push(...names.filter((x) => x && x.toLowerCase() !== 'none'));
     }
   }
   return [...new Set(files)];
@@ -75,8 +75,9 @@ function storyOf(branch, body, briefs, pattern) {
   const brief = briefs.find((b) => b.branch === branch);
   if (brief) return brief.issue;
   const closes = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i.exec(body || '');
-  const found = closes || patternRegex(pattern).exec(branch);
-  return found ? Number(found[1]) : null;
+  // A pattern without <issue> captures nothing.
+  const number = (closes || patternRegex(pattern).exec(branch))?.[1];
+  return number ? Number(number) : null;
 }
 
 function checkState(c) {
@@ -113,6 +114,9 @@ function jobRun(r) {
   return null;
 }
 
+const ownBriefs = (comments, number, me) => markers(comments, number, me, [])
+  .filter((m) => m.kind === 'brief' && m.data.issue === number).map((m) => ({ ...m.data, id: m.id }));
+
 // The status issue: titled exactly so, and opened by someone who may write here.
 function statusIssue(issues, me) {
   return issues.filter((i) => !i.pull_request && i.title === STATUS_TITLE && (i.user?.login === me || trusted(i)))
@@ -140,18 +144,20 @@ function snapshot(raw, cfg, now) {
   for (const [number, list] of found) {
     for (const m of list) {
       if (m.kind === 'brief' && m.data.issue === number) briefs.push({ ...m.data, id: m.id, at: m.at, text: m.text });
-      if (m.kind === 'result') results.push({ ...m.data, on: number, at: m.at });
+      if (m.kind === 'result') results.push({ ...m.data, id: m.id, on: number, at: m.at });
     }
   }
+  // A fork's pull request belongs to no story: anyone can open one and name any issue in it.
+  const storyIn = (p) => (p.isCrossRepository ? null : storyOf(p.headRefName, p.body, briefs, cfg.branch_pattern));
   const prs = raw.prs.map((p) => {
     const own = comments(p.number).filter((c) => c.user?.login === me).map((c) => c.body);
-    for (const m of markers(comments(p.number), p.number, me, bad)) if (m.kind === 'result') results.push({ ...m.data, on: p.number, at: m.at });
+    for (const m of markers(comments(p.number), p.number, me, bad)) if (m.kind === 'result') results.push({ ...m.data, id: m.id, on: p.number, at: m.at });
     const reviews = comments(p.number).filter((c) => trusted(c) || c.user?.login === me).map((c) => {
-      const m = /^Review: (pass|findings) at ([0-9a-fA-F]{7,40})\b/.exec(String(c.body || '').split(/\r?\n/)[0]);
+      const m = /^Review: (pass|findings) at ([0-9a-fA-F]{7,40})(?=\s|$)/.exec(String(c.body || '').split(/\r?\n/)[0]);
       return m ? { id: c.id, verdict: m[1], commit: m[2].toLowerCase(), at: ms(c.created_at), body: c.body } : null;
     }).filter(Boolean);
     return { number: p.number, branch: p.headRefName, head: p.headRefOid, base: p.baseRefName, mergeable: p.mergeable, draft: !!p.isDraft,
-      fork: !!p.isCrossRepository, createdAt: ms(p.createdAt), story: storyOf(p.headRefName, p.body, briefs, cfg.branch_pattern),
+      fork: !!p.isCrossRepository, createdAt: ms(p.createdAt), story: storyIn(p),
       checks: (p.statusCheckRollup || []).filter((c) => !FLEET_WORKFLOWS.includes(c.workflowName)).map((c) => {
         const url = String(c.detailsUrl || c.targetUrl || '');
         return { name: String(c.name || c.context), state: checkState(c), url: /^https:\/\/\S+$/.test(url) ? url : '' };
@@ -183,7 +189,7 @@ function snapshot(raw, cfg, now) {
       body: kept?.body ?? '', state: kept?.data ?? {} },
     cards: card.map((m) => ({ ...m.data, at: ms(m.data.at) })),
     merged: raw.merged.map((p) => ({ number: p.number, branch: p.headRefName, mergedAt: ms(p.mergedAt),
-      story: storyOf(p.headRefName, p.body, briefs, cfg.branch_pattern) })),
+      story: storyIn(p) })),
     runs: raw.jobRuns.map(jobRun).filter(Boolean),
     remoteBranches: raw.remoteBranches,
     changes: [],
@@ -223,6 +229,28 @@ function alive(pid) {
   }
 }
 
+// One pass at a time in a checkout. Returns null when the lock is taken, else the process that holds it.
+function takeLock(file) {
+  for (;;) {
+    try {
+      fs.writeFileSync(file, `${process.pid}\n`, { flag: 'wx' });
+      return null;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    let pid;
+    try {
+      pid = Number(fs.readFileSync(file, 'utf8').trim());
+    } catch (e) {
+      // Its owner has just finished: take it in the ordinary way.
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
+    if (pid > 0 && alive(pid)) return pid;
+    fs.rmSync(file, { force: true });
+  }
+}
+
 // "<pull request> <pid> <start>", as wait-and-merge writes it.
 function readLock(file) {
   if (!fs.existsSync(file)) return null;
@@ -244,9 +272,11 @@ function read(gh, cfg, now) {
   const comments = {};
   for (const n of [...wanted(issues, me, named, cfg), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
   const head = gh.head(cfg.working_branch);
-  const raw = { me, issues, comments, prs, head, merged: gh.mergedPrs(cfg.working_branch), jobRuns: gh.jobRuns(), headRuns: gh.headRuns(head),
+  const raw = { me, issues, comments, prs, head, merged: gh.mergedPrs(cfg.working_branch), jobRuns: [], headRuns: gh.headRuns(head),
     remoteBranches, lock: readLock(gh.lockFile()) };
   const s = snapshot(raw, cfg, now);
+  // Read last: how far back they are needed depends on the briefs and reviews.
+  s.runs = gh.jobRuns(runsSince(s)).map(jobRun).filter(Boolean);
   s.changes = storyBranches(s).flatMap((b) => {
     try {
       return [{ ...b, files: gh.changedFiles(cfg.working_branch, b.branch) }];
@@ -258,4 +288,4 @@ function read(gh, cfg, now) {
   return s;
 }
 
-module.exports = { read, snapshot, storyBranches, readLock, STATUS_TITLE };
+module.exports = { read, snapshot, storyBranches, ownBriefs, takeLock, readLock, STATUS_TITLE };
