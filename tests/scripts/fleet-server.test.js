@@ -90,6 +90,7 @@ describe('fleet-server', () => {
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /monitor/i);
     assert.match(r.stdout, /not.*yet|does not exist/i);
+    assert.doesNotMatch(r.stdout, /common|--group|--dir/i);
   });
 
   test('check passes when Linux server has every requirement', () => {
@@ -253,60 +254,6 @@ describe('fleet-server', () => {
     assert.match(r.stdout, /<RUNNER_REGISTRATION_TOKEN>/);
   });
 
-  test('common prints shared bare repo, group, setgid folder, and shared config commands', () => {
-    const r = invoke(['common', 'acme/app', '--group', 'devs', '--dir', '/srv/shared']);
-    assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.calls.length, 0);
-    assert.match(r.stdout, /groupadd -f devs/);
-    assert.match(r.stdout, /sudo install -d -m 3770 -o "\$\(id -un\)" -g devs \/srv\/shared/);
-    assert.match(r.stdout, /git clone --bare -c core\.sharedRepository=group git@github\.com:acme\/app\.git \/srv\/shared\/app\.git/);
-    assert.doesNotMatch(r.stdout, /sudo git clone/);
-    assert.match(r.stdout, /core\.sharedRepository group/);
-    assert.match(r.stdout, /remote\.origin\.fetch/);
-    assert.match(r.stdout, /chmod -R g\+rwX,o-rwx/);
-    assert.match(r.stdout, /chmod g\+s/);
-    assert.match(r.stdout, /sudo git config --system --add safe\.directory \/srv\/shared\/app\.git/);
-  });
-
-  test('common_repeatable_group_modes_non_sudo_clone_safe_directory', () => {
-    const def = invoke(['common', 'acme/app.git']);
-    assert.equal(def.code, 0, def.stderr);
-    assert.match(def.stdout, /groupadd -f fleet-common/);
-    assert.match(def.stdout, /test -d \/srv\/fleet \|\| sudo install -d -m 3770 -o "\$\(id -un\)" -g fleet-common \/srv\/fleet/);
-    assert.match(def.stdout, /git clone --bare -c core\.sharedRepository=group git@github\.com:acme\/app\.git \/srv\/fleet\/app\.git/);
-    assert.doesNotMatch(def.stdout, /app\.git\.git/);
-    assert.match(def.stdout, /#.*do not own/i);
-    assert.match(def.stdout, /sudo git config --system --add safe\.directory \/srv\/fleet\/app\.git/);
-
-    const emptyName = invoke(['common', 'acme/.git']);
-    assert.equal(emptyName.code, 1);
-    assert.equal(emptyName.stdout, '');
-  });
-
-  test('common_dir_and_group_restrictions', () => {
-    const refusedGroups = [
-      'root', 'sudo', 'admin', 'adm', 'wheel',
-      'docker', 'podman', 'lxd', 'incus',
-      'libvirt', 'kvm', 'disk', 'shadow', 'systemd-journal',
-    ];
-    for (const g of refusedGroups) {
-      const r = invoke(['common', 'acme/app', '--group', g]);
-      assert.equal(r.code, 1, `group ${g} must be refused`);
-      assert.equal(r.stdout, '');
-    }
-
-    for (const okDir of ['/srv/repos', '/opt/fleet', '/mnt/work', '/data/shared']) {
-      const r = invoke(['common', 'acme/app', '--dir', okDir]);
-      assert.equal(r.code, 0, `dir ${okDir} should be accepted: ${r.stderr}`);
-    }
-
-    for (const badDir of ['/srv', '/opt', '/mnt', '/data', '/tmp/fleet', '/home/fleet', '/etc/fleet', '/srv2/fleet', '/srv/./fleet', '/srv/a/../b']) {
-      const r = invoke(['common', 'acme/app', '--dir', badDir]);
-      assert.equal(r.code, 1, `dir ${badDir} must be refused`);
-      assert.equal(r.stdout, '');
-    }
-  });
-
   test('user_idempotent_block_preserves_authorized_keys', () => {
     const r = invoke(['user', 'bob']);
     assert.equal(r.code, 0, r.stderr);
@@ -328,16 +275,6 @@ describe('fleet-server', () => {
     assert.ok(useradd > keyCheck, 'test -r "$KEY_FILE" must run before useradd');
     assert.match(r.stdout, /test -r "\$KEY_FILE"[\s\S]*echo "[^"]*nothing done/i);
     assert.match(r.stdout, /exit 1/);
-  });
-
-  test('common_group_member_comment_and_idempotent_safe_directory', () => {
-    const r = invoke(['common', 'acme/app', '--group', 'devs', '--dir', '/srv/shared']);
-    assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, /^#.*administrator.*member.*devs.*first.*sign in again/im);
-    assert.match(
-      r.stdout,
-      /git config --system --get-all safe\.directory \| grep -qxF \/srv\/shared\/app\.git \|\| sudo git config --system --add safe\.directory \/srv\/shared\/app\.git/,
-    );
   });
 
   test('runner_notes_sudo_may_log_short_lived_token', () => {
@@ -435,12 +372,8 @@ describe('fleet-server', () => {
       ['user', 'Bob'],
       ['user', '../root'],
       ['user', '-rf'],
-      ['common', 'acme/app;id'],
-      ['common', '../bad/repo'],
-      ['common', 'acme/app', '--group', 'devs && id'],
-      ['common', 'acme/app', '--dir', '/srv/../etc'],
-      ['common', 'acme/app', '--dir', 'relative/path'],
-      ['common', 'acme/app', '--dir', '/srv/$(id)'],
+      ['common'],
+      ['common', 'acme/app'],
       ['runner', '--repo', 'not-a-repo', '--server', 's1', '--kind', 'build'],
       ['runner', '--repo', 'acme/app', '--server', 's1;id', '--kind', 'build'],
       ['runner', '--repo', 'acme/app', '--server', 's1', '--kind', 'invalid'],
@@ -454,5 +387,13 @@ describe('fleet-server', () => {
       assert.ok(r.stderr.trim().length > 0);
       assert.equal(r.calls.length, 0);
     }
+  });
+
+  test('common is refused as an unknown command', () => {
+    const r = invoke(['common', 'acme/app']);
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /unknown command.*common/i);
+    assert.equal(r.calls.length, 0);
   });
 });

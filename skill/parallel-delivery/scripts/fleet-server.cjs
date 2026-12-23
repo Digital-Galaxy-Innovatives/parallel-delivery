@@ -12,15 +12,7 @@ const NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const SERVER_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const TOOL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const REPO_SEG_RE = /^[A-Za-z0-9_.-]+$/;
-const DIR_RE = /^\/[A-Za-z0-9._/-]+$/;
 const NUMBER_RE = /^[1-9][0-9]*$/;
-const DEFAULT_COMMON_GROUP = 'fleet-common';
-const ALLOWED_DIR_ROOTS = ['/srv/', '/opt/', '/mnt/', '/data/'];
-const REFUSED_GROUPS = new Set([
-  'root', 'sudo', 'admin', 'adm', 'wheel',
-  'docker', 'podman', 'lxd', 'incus',
-  'libvirt', 'kvm', 'disk', 'shadow', 'systemd-journal',
-]);
 
 function usage() {
   return [
@@ -30,18 +22,14 @@ function usage() {
     '  check [--json]',
     '  user <name>',
     '  runner --repo <owner/name> --server <name> --kind build|check|supervisor [--number <n>] [--tools a,b]',
-    '  common <owner/name> [--group <group>] [--dir <folder>]',
     '',
     'There is no monitor command yet: the monitor report-only mode (piece D) does not exist yet.',
   ].join('\n') + '\n';
 }
 
-function validateUserOrGroup(value, label) {
+function validateUser(value) {
   if (!value || !NAME_RE.test(value)) {
-    throw new Error(`Invalid ${label}: ${String(value)}`);
-  }
-  if (label === 'group name' && REFUSED_GROUPS.has(value)) {
-    throw new Error(`Refused ${label} (gives administrator or device rights): ${value}`);
+    throw new Error(`Invalid user name: ${String(value)}`);
   }
   return value;
 }
@@ -86,21 +74,6 @@ function validateRepo(value) {
     throw new Error(`Invalid repository (empty name): ${value}`);
   }
   return `${owner}/${repoName}`;
-}
-
-function validateDir(value) {
-  if (!value || !DIR_RE.test(value)) {
-    throw new Error(`Invalid directory path: ${String(value)}`);
-  }
-  const segments = value.split('/');
-  if (value.includes('//') || segments.includes('.') || segments.includes('..')) {
-    throw new Error(`Invalid directory path: ${value}`);
-  }
-  const normalized = value.length > 1 && value.endsWith('/') ? value.slice(0, -1) : value;
-  if (!ALLOWED_DIR_ROOTS.some((root) => normalized.startsWith(root) && normalized.length > root.length)) {
-    throw new Error(`Invalid directory path (must be below /srv, /opt, /mnt or /data): ${value}`);
-  }
-  return normalized;
 }
 
 function parseTmuxVersion(text) {
@@ -306,7 +279,7 @@ function userCommands(args, stdout) {
   if (args.length !== 1) {
     throw new Error('Usage: node fleet-server.cjs user <name>');
   }
-  const name = validateUserOrGroup(args[0], 'user name');
+  const name = validateUser(args[0]);
   const lines = [
     `# Commands for the administrator (not run). Creates ${name} with no sudo, docker or podman rights.`,
     `# Does nothing if ${name} already exists. To add a second key later:`,
@@ -412,57 +385,6 @@ function runnerCommands(args, stdout) {
   return 0;
 }
 
-function commonCommands(args, stdout) {
-  let repo = null;
-  let group = DEFAULT_COMMON_GROUP;
-  let dir = '/srv/fleet';
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === '--group' || arg === '--dir') {
-      const value = args[i + 1];
-      if (!value || value.startsWith('--')) throw new Error(`Missing value for ${arg}.`);
-      if (arg === '--group') group = value;
-      else dir = value;
-      i += 1;
-    } else if (arg.startsWith('-')) {
-      throw new Error(`Unknown option for common: ${arg}`);
-    } else if (repo === null) {
-      repo = arg;
-    } else {
-      throw new Error(`Unexpected argument for common: ${arg}`);
-    }
-  }
-
-  if (!repo) {
-    throw new Error('Usage: node fleet-server.cjs common <owner/name> [--group <group>] [--dir <folder>]');
-  }
-
-  const validRepo = validateRepo(repo);
-  const validGroup = validateUserOrGroup(group, 'group name');
-  const validDir = validateDir(dir);
-  const repoName = validRepo.split('/')[1];
-  const repoPath = `${validDir}/${repoName}.git`;
-
-  const lines = [
-    `# Commands for the administrator (not run). Creates a shared bare repository at ${repoPath}.`,
-    `sudo groupadd -f ${validGroup}`,
-    `# Every administrator who runs these lines must be a member of ${validGroup} first (and sign in again).`,
-    `# Add each person who shares the repository: sudo usermod -aG ${validGroup} <user>`,
-    `test -d ${validDir} || sudo install -d -m 3770 -o "$(id -un)" -g ${validGroup} ${validDir}`,
-    `test -d ${repoPath} || git clone --bare -c core.sharedRepository=group git@github.com:${validRepo}.git ${repoPath}`,
-    `git -C ${repoPath} config core.sharedRepository group`,
-    `git -C ${repoPath} config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"`,
-    `sudo chgrp -R ${validGroup} ${repoPath}`,
-    `sudo chmod -R g+rwX,o-rwx ${repoPath}`,
-    `sudo find ${repoPath} -type d -exec chmod g+s {} +`,
-    `# Git needs safe.directory because the people using this repository do not own it.`,
-    `git config --system --get-all safe.directory | grep -qxF ${repoPath} || sudo git config --system --add safe.directory ${repoPath}`,
-  ];
-  stdout.write(lines.join('\n') + '\n');
-  return 0;
-}
-
 function fleetServer(argv = process.argv.slice(2), deps = {}) {
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
@@ -481,7 +403,6 @@ function fleetServer(argv = process.argv.slice(2), deps = {}) {
     if (cmd === 'check') return checkServer(rest, { ...deps, stdout, stderr });
     if (cmd === 'user') return userCommands(rest, stdout);
     if (cmd === 'runner') return runnerCommands(rest, stdout);
-    if (cmd === 'common') return commonCommands(rest, stdout);
     if (cmd === 'monitor') {
       return fail('There is no monitor command yet: the monitor report-only mode (piece D) does not exist yet.');
     }

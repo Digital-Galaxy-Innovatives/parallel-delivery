@@ -9,8 +9,10 @@
   case-insensitively, assignees, claim races, and verifying the assignment after claiming), fetches with
   `--no-write-fetch-head --refmap= --no-tags --no-prune origin "+refs/heads/*:refs/remotes/origin/*"` before reading
   branches (skipping fetch when returning to an existing worktree) and uses the same safe flags when fetching a single
-  tracking ref, reads `delivery.yml` from `origin/<HEAD branch>` with `--common` (refusing paths that are not the top
-  of a repository), refuses `branch_pattern` without `<issue>` and `--branch` values naming the working or release
+  tracking ref, refuses bare repositories, worktrees of bare repositories, `remote.origin.mirror` set to `true`, and
+  `remote.origin.fetch` rules targeting `refs/heads/` (saying to use an ordinary clone), refuses `work_modes` with
+  only `server-common` (saying the common clone is not built yet), refuses `branch_pattern` without `<issue>` and
+  `--branch` values naming the working or release
   branch or failing the pattern, matches pushed branches with `.` in initials, `_`/`.` in slugs, or no slug (without
   matching other issues), notes unrecognised pushed branches holding the issue number as a whole number when starting a
   new branch, fast-forwards behind local branches, warns on ahead local branches, refuses parted local branches naming
@@ -29,11 +31,7 @@
   block that checks `KEY_FILE` is readable before `useradd` and preserves `authorized_keys`; `runner` adds
   `--number <n>`, uses `<server>-<owner>-<repo>-<kind>-<n>` (lower case, max 64 chars), checks a placeholder archive
   SHA-256 before unpacking, passes `--no-default-labels`, notes that `sudo` may log the short-lived registration token,
-  and refuses `--tools` outside `--kind build`; `common` defaults to group `fleet-common`, refuses administrator groups,
-  notes that administrators running the block must join the group first and sign in again, restricts `--dir` below
-  `/srv`, `/opt`, `/mnt`, or `/data` with no `.` or `..` segments, creates the folder with mode `3770`, clones without
-  `sudo` using `core.sharedRepository=group`, strips `.git` from repo names (refusing empty names), closes the repo to
-  other accounts, and adds `safe.directory` only if not already set. There is no `monitor` command yet.
+  and refuses `--tools` outside `--kind build`. There is no `monitor` command yet.
 
 ## 0.9.1 (22 December 2026)
 

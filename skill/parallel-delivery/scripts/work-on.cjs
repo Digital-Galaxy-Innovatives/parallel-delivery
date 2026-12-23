@@ -15,10 +15,9 @@ const FETCH_REFSPEC = '+refs/heads/*:refs/remotes/origin/*';
 
 function usage() {
   return [
-    'Usage: node work-on.cjs <issue> [--attach] [--common <repository>] [--branch <name>] [--initials <xx>]',
+    'Usage: node work-on.cjs <issue> [--attach] [--branch <name>] [--initials <xx>]',
     '',
     '  --attach               open or return to the tmux session <repo>-<issue> in the worktree',
-    '  --common <repository>  use a shared bare or ordinary repository on this server',
     '  --branch <name>        pick a branch when several pushed branches match the issue',
     '  --initials <xx>        override initials used for a new branch name',
     '',
@@ -264,18 +263,24 @@ function normalizePathForCompare(p) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function refspecTarget(spec) {
+  const trimmed = String(spec || '').trim();
+  if (!trimmed || trimmed.startsWith('^')) return '';
+  const colon = trimmed.indexOf(':');
+  if (colon < 0) return '';
+  return trimmed.slice(colon + 1).trim();
+}
+
 function parseWorktrees(output) {
   const entries = [];
   let current = null;
   for (const line of String(output || '').split(/\r?\n/)) {
     if (line.startsWith('worktree ')) {
       if (current) entries.push(current);
-      current = { worktree: line.slice('worktree '.length).trim(), branch: null, bare: false, detached: false };
+      current = { worktree: line.slice('worktree '.length).trim(), branch: null, detached: false };
     } else if (current) {
       if (line.startsWith('branch ')) {
         current.branch = line.slice('branch '.length).trim();
-      } else if (line === 'bare') {
-        current.bare = true;
       } else if (line === 'detached') {
         current.detached = true;
       }
@@ -314,7 +319,6 @@ function parseArgs(argv) {
     help: false,
     issue: null,
     attach: false,
-    common: null,
     branch: null,
     initials: null,
   };
@@ -324,7 +328,7 @@ function parseArgs(argv) {
       opts.help = true;
     } else if (arg === '--attach') {
       opts.attach = true;
-    } else if (arg === '--common' || arg === '--branch' || arg === '--initials') {
+    } else if (arg === '--branch' || arg === '--initials') {
       const value = argv[i + 1];
       if (!value || value.startsWith('--')) {
         throw new Error(`Missing value for ${arg}.`);
@@ -399,97 +403,60 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   const gitErr = (res) => (res.error?.message || res.stderr || res.stdout || '').trim();
 
   // 1. Resolve repository and read delivery.yml
-  let repoDir;
-  let repoCommonGitDir;
-  let repoName;
-  let worktreePath;
-  let deliveryText;
   let fetched = false;
-
-  if (opts.common) {
-    repoDir = path.resolve(cwd, opts.common);
-    if (!fs.existsSync(repoDir)) {
-      return fail(`Common repository does not exist: ${repoDir}`);
-    }
-    const repoCheck = git(repoDir, ['rev-parse', '--git-dir', '--git-common-dir', '--is-bare-repository', '--is-inside-git-dir']);
-    if (repoCheck.error || repoCheck.status !== 0) {
-      const detail = gitErr(repoCheck);
-      return fail(`Not a git repository: ${repoDir}${detail ? ` (${detail})` : ''}`);
-    }
-    const checkLines = repoCheck.stdout.trim().split(/\r?\n/);
-    if (checkLines.length < 4) {
-      return fail(`Could not inspect git repository at ${repoDir}.`);
-    }
-    const [gitDirRaw, gitCommonRaw, isBareStr, isInsideGitDirStr] = checkLines;
-    const gitDirAbs = path.resolve(repoDir, gitDirRaw.trim());
-    const gitCommonAbs = path.resolve(repoDir, gitCommonRaw.trim());
-    const isBare = isBareStr.trim() === 'true';
-    const isInsideGitDir = isInsideGitDirStr.trim() === 'true';
-
-    if (normalizePathForCompare(gitDirAbs) !== normalizePathForCompare(gitCommonAbs)) {
-      return fail(`Refused: ${repoDir} is a worktree, not the top of a repository.`);
-    }
-    if (isBare) {
-      if (normalizePathForCompare(gitDirAbs) !== normalizePathForCompare(repoDir)) {
-        return fail(`Refused: ${repoDir} is a subfolder of a bare repository, not its top.`);
-      }
-    } else {
-      if (isInsideGitDir) {
-        return fail(`Refused: ${repoDir} is inside a .git folder, not the top of a repository.`);
-      }
-      const topRes = git(repoDir, ['rev-parse', '--show-toplevel']);
-      if (topRes.error || topRes.status !== 0) {
-        return fail(`Refused: ${repoDir} is not the top of a repository.`);
-      }
-      const topAbs = path.resolve(repoDir, topRes.stdout.trim());
-      if (normalizePathForCompare(topAbs) !== normalizePathForCompare(repoDir)) {
-        return fail(`Refused: ${repoDir} is a subfolder, not the top of a repository.`);
-      }
-    }
-
-    repoCommonGitDir = gitCommonAbs;
-    const base = path.basename(repoDir);
-    repoName = isBare && base.endsWith('.git') ? base.slice(0, -4) : base;
-    worktreePath = path.join(path.dirname(repoDir), `${repoName}-${issue}`);
-
-    if (!fs.existsSync(worktreePath)) {
-      const fetchRes = fetchOrigin(repoDir);
-      if (fetchRes.error || fetchRes.status !== 0) {
-        return fail(`git fetch origin failed: ${gitErr(fetchRes)}`);
-      }
-      fetched = true;
-    }
-
-    const headRefRes = git(repoDir, ['symbolic-ref', '--short', 'HEAD']);
-    if (headRefRes.error || headRefRes.status !== 0 || !headRefRes.stdout.trim()) {
-      const detail = gitErr(headRefRes);
-      return fail(`Could not determine the branch HEAD names in ${repoDir}${detail ? `: ${detail}` : '.'}`);
-    }
-    const headBranch = headRefRes.stdout.trim();
-
-    const show = git(repoDir, ['show', `refs/remotes/origin/${headBranch}:delivery.yml`]);
-    if (show.error || show.status !== 0) {
-      const detail = gitErr(show);
-      return fail(`Could not read delivery.yml from origin/${headBranch} of ${repoDir}${detail ? `: ${detail}` : '.'}`);
-    }
-    deliveryText = show.stdout;
-  } else {
-    const commonDirRes = git(cwd, ['rev-parse', '--git-common-dir']);
-    if (commonDirRes.error || commonDirRes.status !== 0) {
-      const detail = gitErr(commonDirRes);
-      return fail(`Not inside a git repository.${detail ? ` ${detail}` : ''}`);
-    }
-    repoCommonGitDir = path.resolve(cwd, commonDirRes.stdout.trim());
-    repoDir = path.dirname(repoCommonGitDir);
-    repoName = path.basename(repoDir);
-    worktreePath = path.join(path.dirname(repoDir), `${repoName}-${issue}`);
-
-    const deliveryPath = path.join(repoDir, 'delivery.yml');
-    if (!fs.existsSync(deliveryPath)) {
-      return fail(`No delivery.yml found at ${deliveryPath}.`);
-    }
-    deliveryText = fs.readFileSync(deliveryPath, 'utf8');
+  const repoCheck = git(cwd, ['rev-parse', '--git-common-dir', '--is-bare-repository']);
+  if (repoCheck.error || repoCheck.status !== 0) {
+    const detail = gitErr(repoCheck);
+    return fail(`Not inside a git repository.${detail ? ` ${detail}` : ''}`);
   }
+  const checkLines = repoCheck.stdout.trim().split(/\r?\n/);
+  if (checkLines.length < 2) {
+    return fail(`Could not inspect git repository at ${cwd}.`);
+  }
+  const [gitCommonRaw, isBareStr] = checkLines;
+  if (isBareStr.trim() === 'true') {
+    return fail('Refused: this is a bare repository. Use an ordinary clone.');
+  }
+  const repoCommonGitDir = path.resolve(cwd, gitCommonRaw.trim());
+  const coreBareRes = git(repoCommonGitDir, ['config', '--bool', '--get', 'core.bare']);
+  if (coreBareRes.error || (coreBareRes.status !== 0 && coreBareRes.status !== 1)) {
+    return fail(`Could not read core.bare in ${repoCommonGitDir}: ${gitErr(coreBareRes)}`);
+  }
+  if (coreBareRes.status === 0 && coreBareRes.stdout.trim() === 'true') {
+    return fail('Refused: this is a worktree of a bare repository. Use an ordinary clone.');
+  }
+
+  const repoDir = path.dirname(repoCommonGitDir);
+  const repoName = path.basename(repoDir);
+  const worktreePath = path.join(path.dirname(repoDir), `${repoName}-${issue}`);
+
+  const mirrorRes = git(repoDir, ['config', '--bool', '--get', 'remote.origin.mirror']);
+  if (mirrorRes.error || (mirrorRes.status !== 0 && mirrorRes.status !== 1)) {
+    return fail(`Could not read remote.origin.mirror: ${gitErr(mirrorRes)}`);
+  }
+  if (mirrorRes.status === 0 && mirrorRes.stdout.trim() === 'true') {
+    return fail('Refused: remote.origin.mirror is true. Use an ordinary clone.');
+  }
+
+  const fetchRulesRes = git(repoDir, ['config', '--get-all', 'remote.origin.fetch']);
+  if (fetchRulesRes.error || (fetchRulesRes.status !== 0 && fetchRulesRes.status !== 1)) {
+    return fail(`Could not read remote.origin.fetch: ${gitErr(fetchRulesRes)}`);
+  }
+  if (fetchRulesRes.status === 0) {
+    const badRule = fetchRulesRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((rule) => refspecTarget(rule).startsWith('refs/heads/'));
+    if (badRule) {
+      return fail(`Refused: remote.origin.fetch (${badRule}) writes into refs/heads/. Use an ordinary clone.`);
+    }
+  }
+
+  const deliveryPath = path.join(repoDir, 'delivery.yml');
+  if (!fs.existsSync(deliveryPath)) {
+    return fail(`No delivery.yml found at ${deliveryPath}.`);
+  }
+  const deliveryText = fs.readFileSync(deliveryPath, 'utf8');
 
   const config = parseDeliveryYml(deliveryText);
   if (!config.branchPattern.includes('<issue>')) {
@@ -499,11 +466,10 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
     return fail(`Refused: --branch cannot be the working branch (${config.workingBranch}) or release branch (${config.releaseBranch}).`);
   }
   if (config.workModes) {
-    if (opts.common) {
-      if (!config.workModes.includes('server-common')) {
-        return fail(`work_modes in delivery.yml (${config.workModes.join(', ')}) does not allow server-common.`);
+    if (!config.workModes.includes('server-user') && !config.workModes.includes('local')) {
+      if (config.workModes.includes('server-common')) {
+        return fail(`work_modes in delivery.yml (${config.workModes.join(', ')}) does not allow server-user or local. The common clone is not built yet.`);
       }
-    } else if (!config.workModes.includes('server-user') && !config.workModes.includes('local')) {
       return fail(`work_modes in delivery.yml (${config.workModes.join(', ')}) does not allow server-user or local.`);
     }
   }

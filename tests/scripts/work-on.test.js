@@ -513,52 +513,205 @@ describe('work-on', () => {
     }
   });
 
-  test('common_repository', () => {
-    const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
+  test('unknown_option_common_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
     try {
-      p.git('add', 'delivery.yml');
-      p.git('commit', '-q', '-m', 'allow server-common');
-      p.git('push', '-q', 'origin', 'dev');
-      const commonDir = path.join(p.tmp, 'shared');
-      fs.mkdirSync(commonDir);
-      const commonRepo = path.join(commonDir, 'demo.git');
-      git(commonDir, 'clone', '-q', '--bare', p.remote, commonRepo);
+      const help = runWorkOn(['--help'], { cwd: p.root });
+      assert.equal(help.code, 0, help.stderr);
+      assert.doesNotMatch(help.stdout, /--common/);
 
-      const r = runWorkOn(['26', '--common', commonRepo, '--initials', 'ab'], { cwd: p.tmp });
-      assert.equal(r.code, 0, r.stderr);
-      const expectedWt = path.join(commonDir, 'demo-26');
-      assert.equal(r.stdout.trim(), expectedWt);
-      assert.ok(fs.existsSync(expectedWt));
-      assert.equal(git(expectedWt, 'branch', '--show-current').trim(), 'feature/ab-26-add-work-on-script');
+      const gh = makeFakeGh({ user: 'dev1' });
+      const r = runWorkOn(['26', '--common', p.root], { cwd: p.root, gh });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /unknown option.*--common/i);
+      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
     } finally {
       p.cleanup();
     }
   });
 
-  test('work_mode_not_allowed', () => {
-    const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
+  test('refuses_bare_repository', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
     try {
-      const r = runWorkOn(['26'], { cwd: p.root });
+      const bareRepo = path.join(p.tmp, 'bare.git');
+      git(p.tmp, 'clone', '-q', '--bare', p.remote, bareRepo);
+      const branchesBefore = git(bareRepo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
+      const entriesBefore = fs.readdirSync(p.tmp).sort();
+      const gitCalls = [];
+      const gh = makeFakeGh({ user: 'dev1' });
+
+      const r = runWorkOn(['26'], { cwd: bareRepo, gh, gitCalls });
       assert.equal(r.code, 1);
       assert.equal(r.stdout, '');
-      assert.match(r.stderr, /server-user|local/);
+      assert.match(r.stderr, /bare/i);
+      assert.match(r.stderr, /ordinary clone/i);
+      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+      assert.ok(!gitCalls.some((a) => a.includes('fetch')));
+      assert.equal(
+        git(bareRepo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
+        branchesBefore,
+      );
+      assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
     } finally {
       p.cleanup();
     }
+  });
 
-    const p2 = makeProject({ deliveryExtra: baseDelivery('work_modes: local') });
+  test('refuses_worktree_of_bare_repository', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
     try {
-      p2.git('add', 'delivery.yml');
-      p2.git('commit', '-q', '-m', 'local only');
-      p2.git('push', '-q', 'origin', 'dev');
-      const commonRepo = path.join(p2.tmp, 'only-common.git');
-      git(p2.tmp, 'clone', '-q', '--bare', p2.remote, commonRepo);
-      const r2 = runWorkOn(['26', '--common', commonRepo], { cwd: p2.tmp });
-      assert.equal(r2.code, 1);
-      assert.equal(r2.stdout, '');
-      assert.match(r2.stderr, /server-common/);
+      const bareRepo = path.join(p.tmp, 'bare.git');
+      git(p.tmp, 'clone', '-q', '--bare', p.remote, bareRepo);
+      const bareWt = path.join(p.tmp, 'bare-wt');
+      git(bareRepo, 'worktree', 'add', '-q', bareWt, 'dev');
+      const branchesBefore = git(bareRepo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
+      const entriesBefore = fs.readdirSync(p.tmp).sort();
+      const gitCalls = [];
+      const gh = makeFakeGh({ user: 'dev1' });
+
+      const r = runWorkOn(['26'], { cwd: bareWt, gh, gitCalls });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /bare/i);
+      assert.match(r.stderr, /ordinary clone/i);
+      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+      assert.ok(!gitCalls.some((a) => a.includes('fetch')));
+      assert.equal(
+        git(bareRepo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
+        branchesBefore,
+      );
+      assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
     } finally {
-      p2.cleanup();
+      p.cleanup();
+    }
+  });
+
+  test('refuses_mirror_repository_and_keeps_unpushed_commit', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      p.git('checkout', '-q', '-b', 'feature/xx-99-other', 'dev');
+      fs.writeFileSync(path.join(p.root, 'unpushed.txt'), 'keep me\n');
+      p.git('add', 'unpushed.txt');
+      p.git('commit', '-q', '-m', 'unpushed local commit');
+      const unpushedSha = p.git('rev-parse', 'HEAD').trim();
+      p.git('checkout', '-q', 'dev');
+      p.git('config', 'remote.origin.mirror', 'true');
+
+      const branchesBefore = p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
+      const entriesBefore = fs.readdirSync(p.tmp).sort();
+      const gitCalls = [];
+      const gh = makeFakeGh({ user: 'dev1' });
+
+      const r = runWorkOn(['26'], { cwd: p.root, gh, gitCalls });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /mirror/i);
+      assert.match(r.stderr, /ordinary clone/i);
+      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+      assert.ok(!gitCalls.some((a) => a.includes('fetch')));
+      assert.equal(p.git('rev-parse', 'refs/heads/feature/xx-99-other').trim(), unpushedSha);
+      assert.equal(
+        p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
+        branchesBefore,
+      );
+      assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('refuses_fetch_rule_targeting_refs_heads', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      p.git('config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
+      const branchesBefore = p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
+      const entriesBefore = fs.readdirSync(p.tmp).sort();
+      const gitCalls = [];
+      const gh = makeFakeGh({ user: 'dev1' });
+
+      const r = runWorkOn(['26'], { cwd: p.root, gh, gitCalls });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /refs\/heads\//);
+      assert.match(r.stderr, /ordinary clone/i);
+      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+      assert.ok(!gitCalls.some((a) => a.includes('fetch')));
+      assert.equal(
+        p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
+        branchesBefore,
+      );
+      assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('work_modes_allowed_and_refused', () => {
+    // No work_modes -> allowed
+    const pNone = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const r = runWorkOn(['26', '--initials', 'ab'], { cwd: pNone.root });
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(fs.existsSync(lastLine(r.stdout)));
+    } finally {
+      pNone.cleanup();
+    }
+
+    // server-user -> allowed
+    const pUser = makeProject({ deliveryExtra: baseDelivery('work_modes: server-user') });
+    try {
+      const r = runWorkOn(['26', '--initials', 'ab'], { cwd: pUser.root });
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(fs.existsSync(lastLine(r.stdout)));
+    } finally {
+      pUser.cleanup();
+    }
+
+    // local -> allowed
+    const pLocal = makeProject({ deliveryExtra: baseDelivery('work_modes: local') });
+    try {
+      const r = runWorkOn(['26', '--initials', 'ab'], { cwd: pLocal.root });
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(fs.existsSync(lastLine(r.stdout)));
+    } finally {
+      pLocal.cleanup();
+    }
+
+    // server-common only -> refused, says common clone is not built yet
+    const pCommon = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
+    try {
+      const gh = makeFakeGh({ user: 'dev1' });
+      const r = runWorkOn(['26'], { cwd: pCommon.root, gh });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /common clone is not built yet/i);
+      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+      assert.ok(!fs.existsSync(path.join(path.dirname(pCommon.root), 'project-26')));
+    } finally {
+      pCommon.cleanup();
+    }
+
+    // Unknown name alongside allowed mode is ignored
+    const pUnknownOk = makeProject({ deliveryExtra: baseDelivery('work_modes: local, future-mode') });
+    try {
+      const r = runWorkOn(['26', '--initials', 'ab'], { cwd: pUnknownOk.root });
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(fs.existsSync(lastLine(r.stdout)));
+    } finally {
+      pUnknownOk.cleanup();
+    }
+
+    // Unknown name alone -> refused as not allowing server-user or local
+    const pUnknownBad = makeProject({ deliveryExtra: baseDelivery('work_modes: future-mode') });
+    try {
+      const r = runWorkOn(['26'], { cwd: pUnknownBad.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /server-user|local/);
+      assert.doesNotMatch(r.stderr, /not built yet/i);
+    } finally {
+      pUnknownBad.cleanup();
     }
   });
 
@@ -758,6 +911,9 @@ describe('work-on', () => {
       const fetchCall = gitCalls.find((a) => a.includes('fetch'));
       assert.ok(fetchCall, 'expected a git fetch call');
       assert.ok(fetchCall.includes('--no-write-fetch-head'), `expected --no-write-fetch-head in ${fetchCall.join(' ')}`);
+      assert.ok(fetchCall.includes('--refmap='), `expected --refmap= in ${fetchCall.join(' ')}`);
+      assert.ok(fetchCall.includes('--no-tags'), `expected --no-tags in ${fetchCall.join(' ')}`);
+      assert.ok(fetchCall.includes('--no-prune'), `expected --no-prune in ${fetchCall.join(' ')}`);
       assert.ok(fetchCall.includes('+refs/heads/*:refs/remotes/origin/*'), `expected refspec in ${fetchCall.join(' ')}`);
       const fetchIdx = gitCalls.indexOf(fetchCall);
       const lsIdx = gitCalls.findIndex((a) => a.includes('ls-remote'));
@@ -778,49 +934,6 @@ describe('work-on', () => {
       assert.equal(r.stdout, '');
       assert.match(r.stderr, /network down/);
       assert.match(r.stderr, /stays assigned/i);
-    } finally {
-      p2.cleanup();
-    }
-  });
-
-  test('common_reads_delivery_from_origin_head_branch', () => {
-    const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-user') });
-    try {
-      p.git('add', 'delivery.yml');
-      p.git('commit', '-q', '-m', 'initially disallow server-common');
-      p.git('push', '-q', 'origin', 'dev');
-
-      const commonDir = path.join(p.tmp, 'shared');
-      fs.mkdirSync(commonDir);
-      const commonRepo = path.join(commonDir, 'demo.git');
-      git(commonDir, 'clone', '-q', '--bare', p.remote, commonRepo);
-
-      const content = fs.readFileSync(path.join(p.root, 'delivery.yml'), 'utf8')
-        .replace('work_modes: server-user', 'work_modes: server-common');
-      fs.writeFileSync(path.join(p.root, 'delivery.yml'), content);
-      p.git('add', 'delivery.yml');
-      p.git('commit', '-q', '-m', 'allow server-common on origin');
-      p.git('push', '-q', 'origin', 'dev');
-
-      const r = runWorkOn(['26', '--common', commonRepo, '--initials', 'ab'], { cwd: p.tmp });
-      assert.equal(r.code, 0, r.stderr);
-      assert.equal(realPath(lastLine(r.stdout)), realPath(path.join(commonDir, 'demo-26')));
-    } finally {
-      p.cleanup();
-    }
-
-    const p2 = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
-    try {
-      p2.git('rm', '-f', 'delivery.yml');
-      p2.git('commit', '-q', '-m', 'remove delivery.yml');
-      p2.git('push', '-q', 'origin', 'dev');
-      const commonRepo = path.join(p2.tmp, 'missing-delivery.git');
-      git(p2.tmp, 'clone', '-q', '--bare', p2.remote, commonRepo);
-
-      const r = runWorkOn(['26', '--common', commonRepo], { cwd: p2.tmp });
-      assert.equal(r.code, 1);
-      assert.equal(r.stdout, '');
-      assert.match(r.stderr, /origin\/dev/);
     } finally {
       p2.cleanup();
     }
@@ -1075,28 +1188,7 @@ describe('work-on', () => {
     }
   });
 
-  test('small_items_common_labels_claim_prune_dubious_unpushed', () => {
-    // --common refuses worktree, .git folder, subfolder of ordinary repo, subfolder of bare repo
-    const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
-    try {
-      fs.mkdirSync(path.join(p.root, 'sub'));
-      p.git('add', 'delivery.yml');
-      p.git('commit', '-q', '-m', 'allow server-common');
-      p.git('push', '-q', 'origin', 'dev');
-      const bareRepo = path.join(p.tmp, 'bare.git');
-      git(p.tmp, 'clone', '-q', '--bare', p.remote, bareRepo);
-      const linkedWt = path.join(p.tmp, 'linked-wt');
-      p.git('worktree', 'add', '-q', '-b', 'tmp-wt', linkedWt);
-
-      for (const badPath of [linkedWt, path.join(p.root, '.git'), path.join(p.root, 'sub'), path.join(bareRepo, 'refs')]) {
-        const r = runWorkOn(['26', '--common', badPath], { cwd: p.tmp });
-        assert.equal(r.code, 1, `expected refusal for --common ${badPath}`);
-        assert.equal(r.stdout, '');
-      }
-    } finally {
-      p.cleanup();
-    }
-
+  test('small_items_labels_claim_prune_dubious_unpushed', () => {
     const pNormal = makeProject({ deliveryExtra: baseDelivery() });
     try {
       // Labels case-insensitive
@@ -1220,56 +1312,6 @@ describe('work-on', () => {
       assert.equal(fs.readFileSync(countFile, 'utf8'), '1', 'setup must not rerun on return');
     } finally {
       p.cleanup();
-    }
-  });
-
-  test('fetch_refmap_empty_keeps_unpushed_commits_in_mirror_and_bare', () => {
-    for (const mode of ['mirror', 'bare']) {
-      const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
-      try {
-        p.git('add', 'delivery.yml');
-        p.git('commit', '-q', '-m', 'allow server-common');
-        p.git('push', '-q', 'origin', 'dev');
-        pushRemoteBranch(p, 'feature/xx-99-other', 'other.txt', 'remote\n');
-
-        const commonDir = path.join(p.tmp, `shared-${mode}`);
-        fs.mkdirSync(commonDir);
-        const commonRepo = path.join(commonDir, 'demo.git');
-        if (mode === 'mirror') {
-          git(commonDir, 'clone', '-q', '--mirror', p.remote, commonRepo);
-        } else {
-          git(commonDir, 'clone', '-q', '--bare', p.remote, commonRepo);
-          git(commonRepo, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
-        }
-
-        const otherWt = path.join(p.tmp, `other-wt-${mode}`);
-        git(commonRepo, 'worktree', 'add', '-q', otherWt, 'feature/xx-99-other');
-        fs.writeFileSync(path.join(otherWt, 'unpushed.txt'), 'keep me\n');
-        git(otherWt, 'add', 'unpushed.txt');
-        git(otherWt, 'commit', '-q', '-m', 'unpushed local commit');
-        const unpushedSha = git(otherWt, 'rev-parse', 'HEAD').trim();
-        git(commonRepo, 'worktree', 'remove', otherWt);
-
-        const gitCalls = [];
-        const r = runWorkOn(['26', '--common', commonRepo, '--initials', 'ab'], { cwd: p.tmp, gitCalls });
-        assert.equal(r.code, 0, r.stderr);
-
-        const fetchCalls = gitCalls.filter((a) => a.includes('fetch'));
-        assert.ok(fetchCalls.length > 0, `expected fetch call in ${mode}`);
-        for (const fc of fetchCalls) {
-          assert.ok(fc.includes('--refmap='), `expected --refmap= in ${fc.join(' ')}`);
-          assert.ok(fc.includes('--no-tags'), `expected --no-tags in ${fc.join(' ')}`);
-          assert.ok(fc.includes('--no-prune'), `expected --no-prune in ${fc.join(' ')}`);
-        }
-
-        assert.equal(
-          git(commonRepo, 'rev-parse', 'refs/heads/feature/xx-99-other').trim(),
-          unpushedSha,
-          `${mode} clone must keep unpushed commit on another story branch`,
-        );
-      } finally {
-        p.cleanup();
-      }
     }
   });
 
