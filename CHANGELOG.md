@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Scripts:** new `fleet-pass.cjs` reads the project's board on GitHub, decides by fixed rules what happens next
+  (claim and build a ready story, review, fix, retry, watch two branches that change one file, merge, deploy), asks
+  `coordinator_agent` only for judgement, records it all on the board and the `Delivery status` issue, and ends. It
+  does nothing unless `delivery.yml` says `fleet: on`; `--dry-run` prints the actions and does none. It merges only
+  when `merge_working_branch_by` is `coordinator`, and otherwise lists what is ready for a person. Its jobs ask for
+  runners labelled `fleet`, `server-<name>` and `agent-<tool>`. One pass at a time runs in a checkout (a file per pass
+  in the git directory), and `deploy_command` runs only when the checkout stands at the commit being deployed. It needs `gh`
+  2.48 or later, `wait-and-merge --no-check`, and the `fleet-build.yml` and `fleet-review.yml` workflows, which this
+  entry does not add.
 - **Scripts:** new `fleet-slot.cjs` turns a positive issue number into a slot (`issue % 600`), a 20-port range
   (`20000 + slot * 20`), and a database suffix (`_s<slot>`), printing `FLEET_SLOT`, `FLEET_PORT_BASE` and
   `FLEET_DB_SUFFIX`.
