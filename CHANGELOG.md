@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Scripts:** new `fleet-slot.cjs` turns a positive issue number into a slot (`issue % 600`), a 20-port range
+  (`20000 + slot * 20`), and a database suffix (`_s<slot>`), printing `FLEET_SLOT`, `FLEET_PORT_BASE` and
+  `FLEET_DB_SUFFIX`.
+- **Scripts:** new `work-on.cjs` claims an open story, creates or reopens its worktree (moving a local branch behind
+  `origin` forward), runs `setup_command` once, prints the worktree path, and can open a `tmux` session with
+  `--attach` (needs `tmux` 3.2+; exits `3` without it, keeping the worktree). It refuses a story that is closed,
+  someone else's, the fleet's, or waiting for a decision; a bare or mirror clone, or one whose fetch rule writes to
+  local branches; a `server-common`-only setup; and a branch in use elsewhere or one that has parted from `origin`.
+  It never removes or resets anything.
+- **Scripts:** new `fleet-server.cjs` checks a Linux work server (`check`, optional `--json`; warns on `tmux` older
+  than 3.2) and prints administrator commands for `user` and `runner`. It only prints commands, changes nothing
+  itself, and never asks for a token. There is no `monitor` command yet.
 - **Scripts:** pre-flight supports Antigravity (`agy`) with the built-in command `agy --mode auto --model {model} -p`,
   sign-in check `agy login --status` (fix: `agy login`), and model check via `agy models` before probing (also with
   `--quick`; if the list cannot be read or is empty, the probe decides). `usage` reports `unknown` for `agy` and
