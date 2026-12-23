@@ -9,7 +9,7 @@ usage() {
   cat <<'EOF'
 Usage: preflight.sh [--quick] [--agent <tool or tool:model>] [--run-check]
 
-  --quick      skip the probe runs (no allowance used): only installed and signed-in checks for each agent
+  --quick      skip the probe runs (no allowance used): only installed and signed-in checks for each agent (for agy with a model it also reads the model list)
   --agent X    check only this agent (it need not be listed in agents: in delivery.yml)
   --run-check  also run setup_command and check_command in a fresh worktree of the working branch
 
@@ -176,6 +176,7 @@ fi
 # Built-in commands for the known tools: version, sign-in status, how to sign in, the unattended run.
 builtin_run() {
   case "$1" in
+    agy) echo 'agy --mode auto --model {model} -p' ;;
     claude) echo 'claude -p --permission-mode auto --model {model}' ;;
     codex) echo 'codex exec --sandbox workspace-write -m {model}' ;;
     gemini) echo 'gemini --approval-mode auto_edit -m {model} -p' ;;
@@ -184,19 +185,26 @@ builtin_run() {
 }
 signin_fix() {
   case "$1" in
+    agy) echo 'agy login' ;;
     claude) echo 'claude auth login' ;; codex) echo 'codex login' ;;
     gemini) echo 'gemini (sign in when it asks)' ;; opencode) echo 'opencode auth login' ;;
   esac
 }
-# Runs a command with no input and a time limit; prints its output and returns its exit code, 124 when it ran out of
-# time (it is stopped, with everything it started).
-bounded() { # seconds command...
-  local secs=$1 out pid start rc
+# Runs a command with no input and a time limit; prints its output (stdout only with --stdout) and returns its exit
+# code, 124 when it ran out of time (it is stopped, with everything it started).
+bounded() { # [--stdout] seconds command...
+  local stdout_only=0 secs out pid start rc
+  if [ "${1:-}" = --stdout ]; then stdout_only=1; shift; fi
+  secs=$1
   shift
   out=$(mktemp)
   # Its own process group (set -m), so kill_tree stops what it started too, not only the launcher.
   set -m
-  "$@" </dev/null >"$out" 2>&1 &
+  if [ "$stdout_only" = 1 ]; then
+    "$@" </dev/null >"$out" 2>/dev/null &
+  else
+    "$@" </dev/null >"$out" 2>&1 &
+  fi
   pid=$!
   set +m
   start=$SECONDS
@@ -214,6 +222,7 @@ bounded() { # seconds command...
 signed_in() {
   local out rc
   case "$1" in
+    agy) out=$(bounded "$quick_s" agy login --status); rc=$? ;;
     claude) out=$(bounded "$quick_s" claude auth status); rc=$? ;;
     codex) out=$(bounded "$quick_s" codex login status); rc=$? ;;
     opencode) out=$(bounded "$quick_s" opencode providers list); rc=$? ;;
@@ -471,6 +480,15 @@ for raw in "${items[@]+"${items[@]}"}"; do
     say FAIL "$area" "not signed in$note" "$(signin_fix "$tool") (for you to run)"; continue
   fi
   signed="signed in"; [ "$s" = 2 ] && signed="sign-in is checked by the probe"
+  if [ "$tool" = agy ] && [ -n "$model" ]; then
+    models_out=$(bounded --stdout "$quick_s" agy models); mrc=$?
+    if [ "$mrc" = 0 ]; then
+      model_list=$(printf '%s\n' "$models_out" | tr -d '\r' | awk 'NF { print $1 }')
+      if [ -n "$model_list" ] && ! grep -qxF -- "$model" <<<"$model_list"; then
+        say FAIL "$area" "model refused$note" "choose a model listed by agy models"; continue
+      fi
+    fi
+  fi
   if [ "$quick" = 1 ]; then
     say OK "$area" "installed ($version), $signed; probe skipped$note"; passed+=("$item"); continue
   fi
