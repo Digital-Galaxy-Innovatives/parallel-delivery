@@ -1,0 +1,425 @@
+'use strict';
+// Checks a work server and prints setup commands for an administrator. Changes nothing itself.
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const GB = 1024 ** 3;
+const DEFAULT_AGENTS = ['claude', 'codex', 'agy'];
+const NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+const SERVER_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const TOOL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const REPO_SEG_RE = /^[A-Za-z0-9_.-]+$/;
+const DIR_RE = /^\/[A-Za-z0-9._/-]+$/;
+
+function usage() {
+  return [
+    'Usage: node fleet-server.cjs <command> [options]',
+    '',
+    'Commands (read-only: prints commands for the administrator, changes nothing):',
+    '  check [--json]',
+    '  user <name>',
+    '  runner --repo <owner/name> --server <name> --kind build|check|supervisor [--tools a,b]',
+    '  common <owner/name> [--group <group>] [--dir <folder>]',
+    '',
+    'There is no monitor command yet: the monitor report-only mode (piece D) does not exist yet.',
+  ].join('\n') + '\n';
+}
+
+function validateUserOrGroup(value, label) {
+  if (!value || !NAME_RE.test(value)) {
+    throw new Error(`Invalid ${label}: ${String(value)}`);
+  }
+  return value;
+}
+
+function validateServer(value) {
+  if (!value || !SERVER_RE.test(value)) {
+    throw new Error(`Invalid server name: ${String(value)}`);
+  }
+  return value;
+}
+
+function validateTool(value) {
+  if (!value || !TOOL_RE.test(value)) {
+    throw new Error(`Invalid tool name: ${String(value)}`);
+  }
+  return value;
+}
+
+function validateRepo(value) {
+  if (!value || typeof value !== 'string') {
+    throw new Error(`Invalid repository: ${String(value)}`);
+  }
+  const parts = value.split('/');
+  if (parts.length !== 2) {
+    throw new Error(`Invalid repository (expected owner/name): ${value}`);
+  }
+  for (const seg of parts) {
+    if (!REPO_SEG_RE.test(seg) || seg === '.' || seg === '..' || seg.includes('..') || seg.startsWith('-')) {
+      throw new Error(`Invalid repository: ${value}`);
+    }
+  }
+  return value;
+}
+
+function validateDir(value) {
+  if (!value || !DIR_RE.test(value)) {
+    throw new Error(`Invalid directory path: ${String(value)}`);
+  }
+  if (value.includes('//') || value.split('/').includes('..')) {
+    throw new Error(`Invalid directory path: ${value}`);
+  }
+  return value.length > 1 && value.endsWith('/') ? value.slice(0, -1) : value;
+}
+
+function suggestBuildRunners(totalMemBytes, cpuCount) {
+  const memGb = totalMemBytes / GB;
+  const byMem = Math.floor((memGb - 2) / 4);
+  const byCpu = Math.floor(cpuCount / 2);
+  return Math.max(1, Math.min(byMem, byCpu));
+}
+
+function readAgentToolsFromDelivery(cwd) {
+  let dir = path.resolve(cwd);
+  let deliveryPath = null;
+  for (;;) {
+    const candidate = path.join(dir, 'delivery.yml');
+    if (fs.existsSync(candidate)) {
+      deliveryPath = candidate;
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (!deliveryPath) return DEFAULT_AGENTS;
+  const text = fs.readFileSync(deliveryPath, 'utf8').replace(/\r\n/g, '\n');
+  for (const line of text.split('\n')) {
+    const m = /^agents:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const cleaned = m[1].replace(/\s+#.*$/, '').replace(/^#.*$/, '').trim();
+    if (!cleaned) return DEFAULT_AGENTS;
+    const tools = cleaned
+      .split(/[,\s]+/)
+      .map((entry) => entry.replace(/^['"]|['"]$/g, '').split(':')[0].trim())
+      .filter((t) => t && TOOL_RE.test(t));
+    if (tools.length === 0) return DEFAULT_AGENTS;
+    return [...new Set(tools)];
+  }
+  return DEFAULT_AGENTS;
+}
+
+function defaultRun(cmd, args, opts) {
+  return spawnSync(cmd, args, { encoding: 'utf8', shell: false, timeout: 15000, ...opts });
+}
+
+function defaultFreeDiskBytes(dir) {
+  const stats = fs.statfsSync(dir);
+  return stats.bavail * stats.bsize;
+}
+
+function formatGb(bytes) {
+  return (bytes / GB).toFixed(1);
+}
+
+function checkServer(args, deps) {
+  let asJson = false;
+  for (const arg of args) {
+    if (arg === '--json') asJson = true;
+    else throw new Error(`Unknown option for check: ${arg}`);
+  }
+
+  const platform = deps.platform ?? process.platform;
+  const nodeVersion = deps.nodeVersion ?? process.versions.node;
+  const username = deps.username ?? (() => {
+    try { return os.userInfo().username; } catch { return ''; }
+  })();
+  const totalMemBytes = deps.totalMemBytes ?? os.totalmem();
+  const cpuCount = deps.cpuCount ?? os.cpus().length;
+  const cwd = deps.cwd ?? process.cwd();
+  const run = deps.run ?? defaultRun;
+  const env = deps.env ?? process.env;
+
+  const checks = [];
+  const add = (status, name, message, fix = null) => {
+    checks.push({ status, name, message, fix });
+  };
+
+  // Platform
+  if (platform === 'linux') {
+    add('OK', 'platform', 'Linux');
+  } else {
+    add('WARN', 'platform', `running on ${platform}; work servers are Linux`, 'run work servers on Linux');
+  }
+
+  // git
+  const gitRes = run('git', ['--version'], { env });
+  if (!gitRes.error && gitRes.status === 0) {
+    add('OK', 'git', gitRes.stdout.trim() || 'installed');
+  } else {
+    add('FAIL', 'git', 'git is not installed', 'sudo apt install git');
+  }
+
+  // gh (installed and signed in)
+  const ghRes = run('gh', ['--version'], { env });
+  if (ghRes.error || ghRes.status !== 0) {
+    add('FAIL', 'gh', 'gh is not installed', 'install the GitHub CLI, then run gh auth login');
+  } else {
+    const authRes = run('gh', ['auth', 'status'], { env });
+    if (!authRes.error && authRes.status === 0) {
+      add('OK', 'gh', (ghRes.stdout.split(/\r?\n/)[0] || 'installed').trim() + ', signed in');
+    } else {
+      add('FAIL', 'gh', 'gh is installed but not signed in', 'gh auth login');
+    }
+  }
+
+  // Node 22 or later
+  const nodeMajor = Number(String(nodeVersion).split('.')[0]);
+  if (Number.isFinite(nodeMajor) && nodeMajor >= 22) {
+    add('OK', 'node', `v${nodeVersion}`);
+  } else {
+    add('FAIL', 'node', `v${nodeVersion} is older than Node 22`, 'install Node 22 or later');
+  }
+
+  // tmux
+  const tmuxRes = run('tmux', ['-V'], { env });
+  if (!tmuxRes.error && tmuxRes.status === 0) {
+    add('OK', 'tmux', tmuxRes.stdout.trim() || 'installed');
+  } else {
+    add('FAIL', 'tmux', 'tmux is not installed', 'sudo apt install tmux');
+  }
+
+  // Agent tools
+  const agentTools = readAgentToolsFromDelivery(cwd);
+  for (const tool of agentTools) {
+    const res = run(tool, ['--version'], { env });
+    if (!res.error && res.status === 0) {
+      add('OK', `agent:${tool}`, (res.stdout.split(/\r?\n/)[0] || 'installed').trim());
+    } else {
+      add('WARN', `agent:${tool}`, `${tool} is not installed`, `install ${tool} and sign in`);
+    }
+  }
+
+  // Free disk
+  let freeDiskBytes = deps.freeDiskBytes;
+  if (freeDiskBytes === undefined) {
+    try {
+      freeDiskBytes = defaultFreeDiskBytes(cwd);
+    } catch {
+      freeDiskBytes = null;
+    }
+  }
+  if (freeDiskBytes === null) {
+    add('WARN', 'disk', 'could not read free disk space', 'check disk usage with df -h');
+  } else if (freeDiskBytes < 5 * GB) {
+    add('FAIL', 'disk', `${formatGb(freeDiskBytes)} GB free`, 'free disk space or expand the volume');
+  } else if (freeDiskBytes < 20 * GB) {
+    add('WARN', 'disk', `${formatGb(freeDiskBytes)} GB free`, 'consider freeing space before running many worktrees');
+  } else {
+    add('OK', 'disk', `${formatGb(freeDiskBytes)} GB free`);
+  }
+
+  // Memory, processors, suggested build runners
+  const suggestedRunners = suggestBuildRunners(totalMemBytes, cpuCount);
+  add(
+    'OK',
+    'capacity',
+    `${formatGb(totalMemBytes)} GB memory, ${cpuCount} processors, suggested build runners: ${suggestedRunners}`,
+  );
+
+  // Linger (Linux only)
+  const lingerUser = username && NAME_RE.test(username) ? username : '<user>';
+  if (platform !== 'linux') {
+    add('WARN', 'linger', 'linger check applies only on Linux', `on a Linux server run: sudo loginctl enable-linger ${lingerUser}`);
+  } else {
+    const lingerRes = run('loginctl', ['show-user', lingerUser, '--property=Linger'], { env });
+    if (!lingerRes.error && lingerRes.status === 0 && /Linger=yes/.test(lingerRes.stdout)) {
+      add('OK', 'linger', `processes survive log-out for ${lingerUser}`);
+    } else if (!lingerRes.error && lingerRes.status === 0 && /Linger=no/.test(lingerRes.stdout)) {
+      add('FAIL', 'linger', `processes do not survive log-out for ${lingerUser}`, `sudo loginctl enable-linger ${lingerUser}`);
+    } else {
+      add('WARN', 'linger', `could not verify linger for ${lingerUser}`, `sudo loginctl enable-linger ${lingerUser}`);
+    }
+  }
+
+  const ok = !checks.some((c) => c.status === 'FAIL');
+  if (asJson) {
+    deps.stdout.write(JSON.stringify({ ok, suggestedRunners, checks }, null, 2) + '\n');
+  } else {
+    for (const c of checks) {
+      deps.stdout.write(`${c.status.padEnd(4)} ${c.name}: ${c.message}\n`);
+      if (c.fix) deps.stdout.write(`       fix: ${c.fix}\n`);
+    }
+  }
+  return ok ? 0 : 1;
+}
+
+function userCommands(args, stdout) {
+  if (args.length !== 1) {
+    throw new Error('Usage: node fleet-server.cjs user <name>');
+  }
+  const name = validateUserOrGroup(args[0], 'user name');
+  const lines = [
+    `# Commands for the administrator (not run). Creates ${name} with no sudo, docker or podman rights.`,
+    `sudo useradd --create-home --shell /bin/bash ${name}`,
+    `sudo chmod 700 /home/${name}`,
+    `sudo install -d -m 700 -o ${name} -g ${name} /home/${name}/.ssh`,
+    `# Replace <path-to-public-key-file> with the user's SSH public key file:`,
+    `sudo install -m 600 -o ${name} -g ${name} <path-to-public-key-file> /home/${name}/.ssh/authorized_keys`,
+    `sudo loginctl enable-linger ${name}`,
+  ];
+  stdout.write(lines.join('\n') + '\n');
+  return 0;
+}
+
+function runnerCommands(args, stdout) {
+  let repo = null;
+  let server = null;
+  let kind = null;
+  let toolsRaw = '';
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--repo' || arg === '--server' || arg === '--kind' || arg === '--tools') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('--')) throw new Error(`Missing value for ${arg}.`);
+      if (arg === '--repo') repo = value;
+      else if (arg === '--server') server = value;
+      else if (arg === '--kind') kind = value;
+      else if (arg === '--tools') toolsRaw = value;
+      i += 1;
+    } else {
+      throw new Error(`Unknown option for runner: ${arg}`);
+    }
+  }
+
+  if (!repo || !server || !kind) {
+    throw new Error('Usage: node fleet-server.cjs runner --repo <owner/name> --server <name> --kind build|check|supervisor [--tools a,b]');
+  }
+
+  const validRepo = validateRepo(repo);
+  const validServer = validateServer(server);
+  if (kind !== 'build' && kind !== 'check' && kind !== 'supervisor') {
+    throw new Error(`Invalid runner kind (expected build, check or supervisor): ${kind}`);
+  }
+
+  const tools = toolsRaw
+    ? [...new Set(toolsRaw.split(',').map((t) => validateTool(t.trim())))]
+    : [];
+
+  let labels;
+  if (kind === 'build') {
+    labels = ['fleet', `server-${validServer}`, ...tools.map((t) => `agent-${t}`)];
+  } else if (kind === 'check') {
+    labels = ['fleet', `server-${validServer}`, 'fleet-check'];
+  } else {
+    labels = ['supervisor'];
+  }
+
+  const runnerName = `${validServer}-${kind}`;
+  const runnerDir = `/home/fleet/actions-runner-${runnerName}`;
+  const tokenUrl = `https://github.com/${validRepo}/settings/actions/runners/new`;
+
+  const lines = [
+    `WARNING: ${validRepo} MUST be private. Self-hosted runners execute workflow and pull-request code; on a public repository anyone could run arbitrary code on this server.`,
+    '',
+    `# Get <RUNNER_REGISTRATION_TOKEN> in GitHub at:`,
+    `#   ${tokenUrl}`,
+    `# (Repository Settings -> Actions -> Runners -> New self-hosted runner)`,
+    `# Run as an administrator after creating the fleet user.`,
+    `sudo -u fleet mkdir -p ${runnerDir}`,
+    `cd ${runnerDir}`,
+    `# Download and extract the Linux runner archive listed on ${tokenUrl} as user fleet.`,
+    `sudo -u fleet ./config.sh --url https://github.com/${validRepo} --token <RUNNER_REGISTRATION_TOKEN> --name ${runnerName} --labels ${labels.join(',')} --unattended`,
+    `sudo ./svc.sh install fleet`,
+    `sudo ./svc.sh start`,
+  ];
+  stdout.write(lines.join('\n') + '\n');
+  return 0;
+}
+
+function commonCommands(args, stdout) {
+  let repo = null;
+  let group = 'fleet';
+  let dir = '/srv/fleet';
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--group' || arg === '--dir') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('--')) throw new Error(`Missing value for ${arg}.`);
+      if (arg === '--group') group = value;
+      else dir = value;
+      i += 1;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option for common: ${arg}`);
+    } else if (repo === null) {
+      repo = arg;
+    } else {
+      throw new Error(`Unexpected argument for common: ${arg}`);
+    }
+  }
+
+  if (!repo) {
+    throw new Error('Usage: node fleet-server.cjs common <owner/name> [--group <group>] [--dir <folder>]');
+  }
+
+  const validRepo = validateRepo(repo);
+  const validGroup = validateUserOrGroup(group, 'group name');
+  const validDir = validateDir(dir);
+  const rawName = validRepo.split('/')[1];
+  const repoName = rawName.endsWith('.git') ? rawName.slice(0, -4) : rawName;
+  const repoPath = `${validDir}/${repoName}.git`;
+
+  const lines = [
+    `# Commands for the administrator (not run). Creates a shared bare repository at ${repoPath}.`,
+    `sudo groupadd -f ${validGroup}`,
+    `# Add each person who shares the repository: sudo usermod -aG ${validGroup} <user>`,
+    `sudo install -d -m 2775 -g ${validGroup} ${validDir}`,
+    `sudo git clone --bare git@github.com:${validRepo}.git ${repoPath}`,
+    `sudo git -C ${repoPath} config core.sharedRepository group`,
+    `sudo git -C ${repoPath} config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"`,
+    `sudo chgrp -R ${validGroup} ${repoPath}`,
+    `sudo chmod -R g+rwX ${repoPath}`,
+    `sudo find ${repoPath} -type d -exec chmod g+s {} +`,
+  ];
+  stdout.write(lines.join('\n') + '\n');
+  return 0;
+}
+
+function fleetServer(argv = process.argv.slice(2), deps = {}) {
+  const stdout = deps.stdout ?? process.stdout;
+  const stderr = deps.stderr ?? process.stderr;
+  const fail = (msg) => {
+    stderr.write(`${msg}\n`);
+    return 1;
+  };
+
+  if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
+    stdout.write(usage());
+    return argv.length === 0 ? 1 : 0;
+  }
+
+  const [cmd, ...rest] = argv;
+  try {
+    if (cmd === 'check') return checkServer(rest, { ...deps, stdout, stderr });
+    if (cmd === 'user') return userCommands(rest, stdout);
+    if (cmd === 'runner') return runnerCommands(rest, stdout);
+    if (cmd === 'common') return commonCommands(rest, stdout);
+    if (cmd === 'monitor') {
+      return fail('There is no monitor command yet: the monitor report-only mode (piece D) does not exist yet.');
+    }
+    return fail(`Unknown command: ${cmd}\n${usage().trimEnd()}`);
+  } catch (err) {
+    return fail(err.message);
+  }
+}
+
+if (require.main === module) {
+  process.exitCode = fleetServer();
+}
+
+module.exports = { fleetServer, suggestBuildRunners, readAgentToolsFromDelivery };
