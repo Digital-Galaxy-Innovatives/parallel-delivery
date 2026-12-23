@@ -1,0 +1,32 @@
+[Unit]
+Description=Parallel Delivery team hub (view-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-hub
+Group=agent-hub
+WorkingDirectory=/opt/parallel-delivery/hub
+ExecStart=/usr/bin/node src/index.js serve --config /etc/agent-hub/hub.config.json --behind-proxy
+Restart=on-failure
+RestartSec=5
+Environment=NODE_ENV=production
+
+# Only the state folder is writable. Put devicesFile and stateFile there.
+StateDirectory=agent-hub
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/agent-hub
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
