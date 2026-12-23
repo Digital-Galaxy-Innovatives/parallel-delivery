@@ -516,6 +516,20 @@ for (const kind of ['sh', 'ps1']) {
   });
 }
 
+// A script called from a PowerShell session takes over that session's strict mode.
+test('wait-and-merge.ps1 merges when called from a strict-mode session', () => {
+  const { spawnSync } = require('node:child_process');
+  const p = setup('ps1');
+  try {
+    const script = path.resolve(__dirname, '../../skill/parallel-delivery/scripts/wait-and-merge.ps1').replace(/'/g, "''");
+    const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+      `Set-StrictMode -Version Latest; & '${script}' 7 -NoCheck; exit $LASTEXITCODE`],
+    { cwd: p.root, encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: p.bin + path.delimiter + process.env.PATH } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(merged(p));
+  } finally { p.cleanup(); }
+});
+
 test('harness fake gh does not cut comments for an unknown --jq expression', () => {
   const os = require('node:os');
   const { spawnSync } = require('node:child_process');
