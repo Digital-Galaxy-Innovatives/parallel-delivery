@@ -43,7 +43,7 @@ async function main(args) {
   if (dryRun) return pass(cfg, root, gh, { dryRun, token });
   const lock = gh.passLockFile();
   const holder = board.takeLock(lock);
-  if (holder) { say(`another fleet pass (process ${holder}) is running in this checkout: nothing done.`); return 0; }
+  if (holder) { say(`another fleet pass (${holder}) is running in this checkout: nothing done.`); return 0; }
   try {
     return await pass(cfg, root, gh, { dryRun, token });
   } finally {

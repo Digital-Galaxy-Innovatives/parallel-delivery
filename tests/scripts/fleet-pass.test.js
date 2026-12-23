@@ -593,13 +593,46 @@ describe('what an independent review found', () => {
   const ghIssue = (number, o = {}) => ({ number, title: 't', labels: [], assignees: [], author_association: 'OWNER', ...o });
   const ghPr = (number, o = {}) => ({ number, headRefName: `feature/aa-${number}-x`, headRefOid: HEAD, baseRefName: 'dev', body: '', ...o });
 
-  test('a fork\'s pull request belongs to no story', () => {
-    const fork = { isCrossRepository: true, body: 'Closes #12' };
-    const s = read({ issues: [ghIssue(12, { labels: [{ name: 'agent-ready' }] })], prs: [ghPr(34, fork)], merged: [ghPr(35, fork)] });
-    assert.deepEqual([s.prs[0].story, s.merged[0].story], [null, null]);
-    const r = pass(snapshot({ issues: s.issues, prs: s.prs, merged: s.merged }), { start: [start(12)] });
+  const fork = { isCrossRepository: true, body: 'Closes #12' };
+  const after = (raw) => {
+    const s = read({ issues: [ghIssue(12, { labels: [{ name: 'agent-ready' }] })], ...raw });
+    return pass(snapshot({ issues: s.issues, prs: s.prs, merged: s.merged }), { start: [start(12)] });
+  };
+
+  test('an open pull request from a fork belongs to no story', () => {
+    const r = after({ prs: [ghPr(34, fork)] });
     assert.deepEqual(jobs(r).map((a) => a.issue), [12]);
     assert.deepEqual(r.stories.inReview, []);
+  });
+
+  test('a merged pull request from a fork counts for its story', () => {
+    const r = after({ merged: [ghPr(35, fork)] });
+    assert.deepEqual(jobs(r), []);
+    assert.deepEqual(r.stories.done, [12]);
+    assert.deepEqual(r.stories.ready, []);
+  });
+
+  test('a pass lock not yet written is held for ten seconds', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lock-'));
+    const file = path.join(dir, 'pass.lock');
+    const { takeLock } = h.load('board');
+    const aged = (text, seconds) => {
+      fs.writeFileSync(file, text);
+      const then = new Date(Date.now() - seconds * 1000);
+      fs.utimesSync(file, then, then);
+    };
+    for (const text of ['', 'not a number']) {
+      aged(text, 1);
+      assert.equal(takeLock(file), 'just starting', JSON.stringify(text));
+      assert.equal(fs.readFileSync(file, 'utf8'), text);
+      aged(text, 11);
+      assert.equal(takeLock(file), null, JSON.stringify(text));
+      assert.equal(fs.readFileSync(file, 'utf8'), `${process.pid}\n`);
+    }
+    assert.equal(takeLock(file), `process ${process.pid}`);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   test('a marked comment of someone who may not write is dropped before it is read, without a note', () => {

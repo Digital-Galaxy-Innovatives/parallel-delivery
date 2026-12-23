@@ -93,7 +93,7 @@ function connect(root) {
     comments: (n) => pages(`${REPO}/issues/${n}/comments?per_page=100`),
     issue: (n) => json(['api', `${REPO}/issues/${n}`]),
     openPrs: () => json(['pr', 'list', '--state', 'open', '--limit', '200', '--json', PR_FIELDS]),
-    mergedPrs: (base) => json(['pr', 'list', '--state', 'merged', '--base', base, '--limit', '100', '--json', 'number,headRefName,body,mergedAt,isCrossRepository']),
+    mergedPrs: (base) => json(['pr', 'list', '--state', 'merged', '--base', base, '--limit', '100', '--json', 'number,headRefName,body,mergedAt']),
     // Every workflow_dispatch run made since the given time, newest first. Not GitHub's own filter for the event:
     // a filtered list stops at 1000 runs.
     jobRuns: (since) => {

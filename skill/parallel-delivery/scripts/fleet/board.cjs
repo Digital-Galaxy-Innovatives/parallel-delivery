@@ -147,8 +147,7 @@ function snapshot(raw, cfg, now) {
       if (m.kind === 'result') results.push({ ...m.data, id: m.id, on: number, at: m.at });
     }
   }
-  // A fork's pull request belongs to no story: anyone can open one and name any issue in it.
-  const storyIn = (p) => (p.isCrossRepository ? null : storyOf(p.headRefName, p.body, briefs, cfg.branch_pattern));
+  const storyIn = (p) => storyOf(p.headRefName, p.body, briefs, cfg.branch_pattern);
   const prs = raw.prs.map((p) => {
     const own = comments(p.number).filter((c) => c.user?.login === me).map((c) => c.body);
     for (const m of markers(comments(p.number), p.number, me, bad)) if (m.kind === 'result') results.push({ ...m.data, id: m.id, on: p.number, at: m.at });
@@ -157,7 +156,9 @@ function snapshot(raw, cfg, now) {
       return m ? { id: c.id, verdict: m[1], commit: m[2].toLowerCase(), at: ms(c.created_at), body: c.body } : null;
     }).filter(Boolean);
     return { number: p.number, branch: p.headRefName, head: p.headRefOid, base: p.baseRefName, mergeable: p.mergeable, draft: !!p.isDraft,
-      fork: !!p.isCrossRepository, createdAt: ms(p.createdAt), story: storyIn(p),
+      fork: !!p.isCrossRepository, createdAt: ms(p.createdAt),
+      // Anyone can open a fork's pull request and name any issue in it: it counts for a story only once merged.
+      story: p.isCrossRepository ? null : storyIn(p),
       checks: (p.statusCheckRollup || []).filter((c) => !FLEET_WORKFLOWS.includes(c.workflowName)).map((c) => {
         const url = String(c.detailsUrl || c.targetUrl || '');
         return { name: String(c.name || c.context), state: checkState(c), url: /^https:\/\/\S+$/.test(url) ? url : '' };
@@ -229,7 +230,7 @@ function alive(pid) {
   }
 }
 
-// One pass at a time in a checkout. Returns null when the lock is taken, else the process that holds it.
+// One pass at a time in a checkout. Returns null when the lock is taken, else who holds it.
 function takeLock(file) {
   for (;;) {
     try {
@@ -238,15 +239,20 @@ function takeLock(file) {
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
     }
-    let pid;
+    let pid = 0;
     try {
       pid = Number(fs.readFileSync(file, 'utf8').trim());
-    } catch (e) {
-      // Its owner has just finished: take it in the ordinary way.
-      if (e.code === 'ENOENT') continue;
-      throw e;
+    } catch {
+      // Unreadable, or gone: its age decides below.
     }
-    if (pid > 0 && alive(pid)) return pid;
+    if (pid > 0) {
+      if (alive(pid)) return `process ${pid}`;
+    } else {
+      // Its owner may be between creating the file and writing its id into it.
+      const made = fs.statSync(file, { throwIfNoEntry: false });
+      if (!made) continue;
+      if (Date.now() - made.mtimeMs < 10000) return 'just starting';
+    }
     fs.rmSync(file, { force: true });
   }
 }
