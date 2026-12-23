@@ -32,10 +32,10 @@
     ended: { label: 'Ended', glyph: '–', rank: 6 },
   };
   const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex' };
-  const state = { sessions: new Map(), devices: new Map() };
+  const state = { sessions: new Map(), devices: new Map(), progress: new Map() };
 
   const ago = (t) => {
-    if (!t) return '';
+    if (t == null) return '';
     const s = Math.max(0, Math.round((Date.now() - t) / 1000));
     return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`;
   };
@@ -110,9 +110,39 @@
     }, 300);
   }
 
+  function progressRow(p) {
+    const branch = p.workingBranchGreen === true
+      ? { label: 'branch green', cls: 'chip ok' }
+      : p.workingBranchGreen === false
+        ? { label: 'branch red', cls: 'chip warn' }
+        : { label: 'branch unknown', cls: 'chip' };
+    const counts = [
+      { txt: `${p.ready} ready`, cls: 'chip' },
+      { txt: `${p.inProgress} in progress`, cls: 'chip' },
+      { txt: `${p.inReview} in review`, cls: 'chip' },
+      { txt: `${p.overlapping} overlapping`, cls: p.overlapping > 0 ? 'chip hint' : 'chip' },
+      { txt: `${p.needsDecision} needs decision`, cls: p.needsDecision > 0 ? 'chip hint' : 'chip' },
+      { txt: `${p.needsAttention} needs attention`, cls: p.needsAttention > 0 ? 'chip warn' : 'chip' },
+      { txt: `${p.done} done`, cls: 'chip' },
+    ];
+    const mergeTxt = `merge ${p.lastMergeAt != null ? ago(p.lastMergeAt) : 'never'}`;
+    const deployTxt = `deploy ${p.lastDeployAt != null ? ago(p.lastDeployAt) : 'never'}`;
+    const updated = p.receivedAt != null ? `updated ${ago(p.receivedAt)}` : null;
+    return h(
+      'div',
+      { class: 'progress-row', title: updated },
+      h('div', { class: 'progress-counts' }, counts.map((c) => h('span', { class: c.cls, text: c.txt }))),
+      h('div', { class: 'progress-meta' },
+        h('span', { class: branch.cls, text: branch.label }),
+        h('span', { class: 'note', text: mergeTxt }),
+        h('span', { class: 'note', text: deployTxt }),
+      ),
+    );
+  }
+
   function render() {
     const all = [...state.sessions.values()];
-    fillSelect($('#project'), [...new Set(all.map((s) => s.project))].sort(), 'All projects');
+    fillSelect($('#project'), [...new Set([...all.map((s) => s.project), ...state.progress.keys()])].sort(), 'All projects');
     fillSelect($('#developer'), [...new Set(all.map((s) => s.developer))].sort(), 'All developers');
     fillSelect($('#device'), [...new Set(all.map((s) => s.device))].sort(), 'All devices');
     const q = $('#q').value.trim().toLowerCase();
@@ -131,25 +161,38 @@
       const d = p.get(s.developer) || p.set(s.developer, new Map()).get(s.developer);
       (d.get(s.device) || d.set(s.device, []).get(s.device)).push(s);
     }
+    const projects = new Set(tree.keys());
+    for (const proj of state.progress.keys()) {
+      if (f.project && proj !== f.project) continue;
+      if (f.developer || f.device) continue;
+      if (q && !proj.toLowerCase().includes(q)) continue;
+      projects.add(proj);
+    }
     const order = (a, b) => (STATUS[a.status] || STATUS.ended).rank - (STATUS[b.status] || STATUS.ended).rank || (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
     const sections = [];
-    for (const [project, devs] of [...tree].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
+    for (const project of [...projects].sort((a, b) => String(a).localeCompare(String(b)))) {
+      const devs = tree.get(project);
+      const prog = state.progress.get(project);
       const blocks = [];
-      for (const [developer, devices] of [...devs].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
-        for (const [device, list] of [...devices].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
-          const online = list.some((s) => s.deviceOnline);
-          const seen = Math.max(...list.map((s) => s.deviceLastSeenAt || 0));
-          blocks.push(
-            h('div', { class: 'devgroup' + (online ? '' : ' offline') },
-              h('h3', {}, `${developer} · ${device}`, h('span', { class: 'note', text: online ? `  ${list.length} session${list.length === 1 ? '' : 's'}` : `  offline · last seen ${ago(seen)}` })),
-              h('div', { class: 'grid' }, list.sort(order).map(card)),
-            ),
-          );
+      if (devs) {
+        for (const [developer, devices] of [...devs].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
+          for (const [device, list] of [...devices].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
+            const online = list.some((s) => s.deviceOnline);
+            const seen = Math.max(...list.map((s) => s.deviceLastSeenAt || 0));
+            blocks.push(
+              h('div', { class: 'devgroup' + (online ? '' : ' offline') },
+                h('h3', {}, `${developer} · ${device}`, h('span', { class: 'note', text: online ? `  ${list.length} session${list.length === 1 ? '' : 's'}` : `  offline · last seen ${ago(seen)}` })),
+                h('div', { class: 'grid' }, list.sort(order).map(card)),
+              ),
+            );
+          }
         }
+      } else {
+        blocks.push(h('p', { class: 'prog-none note', text: 'No shared sessions right now.' }));
       }
-      sections.push(h('section', { class: 'group' }, h('h2', { text: project }), blocks));
+      sections.push(h('section', { class: 'group' }, h('h2', { text: project }), prog ? progressRow(prog) : null, blocks));
     }
-    $('#main').replaceChildren(...(sections.length ? sections : [h('p', { class: 'empty', text: all.length ? 'No session matches the filters.' : 'No shared sessions yet. They appear here once a developer’s monitor reports to this hub.' })]));
+    $('#main').replaceChildren(...(sections.length ? sections : [h('p', { class: 'empty', text: all.length || state.progress.size ? 'No session or project matches the filters.' : 'No shared sessions yet. They appear here once a developer’s monitor reports to this hub.' })]));
   }
 
   function connect() {
@@ -162,8 +205,14 @@
       const d = JSON.parse(e.data);
       state.sessions = new Map(d.sessions.map((s) => [s.key, s]));
       state.devices = new Map(d.devices.map((x) => [x.id, x]));
+      state.progress = new Map((d.progress || []).map((p) => [p.project, p]));
       conn('Live', true);
       render();
+    });
+    es.addEventListener('progress', (e) => {
+      const p = JSON.parse(e.data);
+      state.progress.set(p.project, p);
+      schedule();
     });
     es.addEventListener('session', (e) => {
       const s = JSON.parse(e.data);
