@@ -622,28 +622,59 @@ describe('work-on', () => {
   });
 
   test('refuses_fetch_rule_targeting_refs_heads', () => {
-    const p = makeProject({ deliveryExtra: baseDelivery() });
-    try {
-      p.git('config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
-      const branchesBefore = p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
-      const entriesBefore = fs.readdirSync(p.tmp).sort();
-      const gitCalls = [];
-      const gh = makeFakeGh({ user: 'dev1' });
+    const refusedRules = [
+      '+refs/heads/*:refs/heads/*',
+      'refs/heads/dev:refs/heads',
+      'refs/heads/dev:refs/heads/dev',
+      'dev:dev',
+      'refs/heads/dev:heads/dev',
+      'refs/*:refs/*',
+      '+refs/*:refs/*',
+      'refs/heads/*:refs/h*',
+    ];
+    for (const rule of refusedRules) {
+      const p = makeProject({ deliveryExtra: baseDelivery() });
+      try {
+        p.git('config', '--add', 'remote.origin.fetch', rule);
+        const branchesBefore = p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim();
+        const entriesBefore = fs.readdirSync(p.tmp).sort();
+        const gitCalls = [];
+        const gh = makeFakeGh({ user: 'dev1' });
 
-      const r = runWorkOn(['26'], { cwd: p.root, gh, gitCalls });
-      assert.equal(r.code, 1);
-      assert.equal(r.stdout, '');
-      assert.match(r.stderr, /refs\/heads\//);
-      assert.match(r.stderr, /ordinary clone/i);
-      assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
-      assert.ok(!gitCalls.some((a) => a.includes('fetch')));
-      assert.equal(
-        p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
-        branchesBefore,
-      );
-      assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
+        const r = runWorkOn(['26'], { cwd: p.root, gh, gitCalls });
+        assert.equal(r.code, 1, `expected refusal for rule ${rule}`);
+        assert.equal(r.stdout, '', `expected empty stdout for rule ${rule}`);
+        assert.match(r.stderr, /refs\/heads\//);
+        assert.match(r.stderr, /ordinary clone/i);
+        assert.ok(!gh.state.calls.some((c) => c[0] === 'issue' && c[1] === 'edit'));
+        assert.ok(!gitCalls.some((a) => a.includes('fetch')));
+        assert.equal(
+          p.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').trim(),
+          branchesBefore,
+        );
+        assert.deepEqual(fs.readdirSync(p.tmp).sort(), entriesBefore);
+      } finally {
+        p.cleanup();
+      }
+    }
+
+    const pAllowed = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const allowedRules = [
+        '+refs/tags/*:refs/tags/*',
+        '+refs/notes/*:refs/notes/*',
+        '+refs/heads/dev:refs/remotes/origin/dev',
+        'refs/heads/dev',
+        '^refs/heads/wip',
+      ];
+      for (const rule of allowedRules) {
+        pAllowed.git('config', '--add', 'remote.origin.fetch', rule);
+      }
+      const r = runWorkOn(['26', '--initials', 'ab'], { cwd: pAllowed.root });
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(fs.existsSync(lastLine(r.stdout)));
     } finally {
-      p.cleanup();
+      pAllowed.cleanup();
     }
   });
 
@@ -1438,6 +1469,183 @@ describe('work-on', () => {
       assert.deepEqual(fs.readdirSync(wt).sort(), beforeEntries);
       assert.deepEqual(fs.readdirSync(wtGitDir).sort(), beforeGitEntries);
       assert.ok(!fs.existsSync(path.join(wtGitDir, 'fleet-env')));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('behind_branch_in_moved_rebase_worktree_refused_without_moving', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      fs.writeFileSync(path.join(p.root, 'conflict.txt'), 'base\n');
+      p.git('add', 'conflict.txt');
+      p.git('commit', '-q', '-m', 'add conflict file');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const other = pushRemoteBranch(p, 'feature/zz-26-moved', 'conflict.txt', 'branch\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-moved:refs/heads/feature/zz-26-moved');
+      const origSha = p.git('rev-parse', 'refs/heads/feature/zz-26-moved').trim();
+
+      fs.writeFileSync(path.join(p.root, 'conflict.txt'), 'dev\n');
+      p.git('add', 'conflict.txt');
+      p.git('commit', '-q', '-m', 'conflicting dev change');
+      p.git('push', '-q', 'origin', 'dev');
+
+      fs.writeFileSync(path.join(other, 'extra.txt'), 'newer\n');
+      git(other, 'add', 'extra.txt');
+      git(other, 'commit', '-q', '-m', 'newer remote commit');
+      git(other, 'push', '-q', 'origin', 'feature/zz-26-moved');
+
+      const rebaseWt = path.join(p.tmp, 'rebase-wt');
+      const movedWt = path.join(p.tmp, 'rebase-wt-moved');
+      p.git('worktree', 'add', '-q', rebaseWt, 'feature/zz-26-moved');
+      const startRebase = spawnSync(
+        'git',
+        ['-C', rebaseWt, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'rebase', 'origin/dev'],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(startRebase.status, 0, 'rebase must stop with a conflict');
+
+      fs.renameSync(rebaseWt, movedWt);
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.equal(
+        p.git('rev-parse', 'refs/heads/feature/zz-26-moved').trim(),
+        origSha,
+        'branch commit must not move when git refuses the worktree',
+      );
+      assert.ok(!fs.existsSync(path.join(path.dirname(p.root), 'project-26')));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('ff_only_merge_runs_inside_new_worktree_and_failure_keeps_worktree', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const other = pushRemoteBranch(p, 'feature/zz-26-ff', 'file.txt', 'v1\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-ff:refs/heads/feature/zz-26-ff');
+      fs.writeFileSync(path.join(other, 'file.txt'), 'v2\n');
+      git(other, 'add', 'file.txt');
+      git(other, 'commit', '-q', '-m', 'second commit');
+      git(other, 'push', '-q', 'origin', 'feature/zz-26-ff');
+
+      const gitCalls = [];
+      const gh = makeFakeGh({ user: 'dev1' });
+      const failMergeRun = (cmd, args, opts) => {
+        if (cmd === 'gh') return gh.handle(args);
+        if (cmd === 'tmux') return makeFakeTmux().handle(args);
+        if (cmd === 'git') {
+          gitCalls.push(args);
+          if (args.includes('merge') && args.includes('--ff-only')) {
+            return { status: 1, stdout: '', stderr: 'fatal: Not possible to fast-forward, aborting.\n' };
+          }
+        }
+        return spawnSync(cmd, args, { encoding: 'utf8', shell: false, ...opts });
+      };
+
+      const r = runWorkOn(['26'], { cwd: p.root, gh, run: failMergeRun });
+      assert.equal(r.code, 1);
+      const wt = path.join(path.dirname(p.root), 'project-26');
+      assert.ok(fs.existsSync(wt), 'worktree must be kept when merge fails');
+      assert.match(r.stderr, /fast-forward|merge/i);
+      assert.ok(!gitCalls.some((a) => a.includes('update-ref')), 'must not use update-ref before worktree add');
+      const addIdx = gitCalls.findIndex((a) => a.includes('worktree') && a.includes('add'));
+      const mergeIdx = gitCalls.findIndex((a) => a.includes('merge') && a.includes('--ff-only'));
+      assert.ok(addIdx >= 0 && mergeIdx > addIdx, 'merge --ff-only must run after worktree add');
+      assert.ok(gitCalls[mergeIdx].includes('refs/remotes/origin/feature/zz-26-ff'));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('returning_during_bisect_accepted', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26', '--initials', 'ab'], { cwd: p.root, gh });
+      assert.equal(first.code, 0, first.stderr);
+      const wt = lastLine(first.stdout);
+      const c1 = git(wt, 'rev-parse', 'HEAD').trim();
+      fs.writeFileSync(path.join(wt, 'b1.txt'), '1\n');
+      git(wt, 'add', 'b1.txt');
+      git(wt, 'commit', '-q', '-m', 'bisect 1');
+      fs.writeFileSync(path.join(wt, 'b2.txt'), '2\n');
+      git(wt, 'add', 'b2.txt');
+      git(wt, 'commit', '-q', '-m', 'bisect 2');
+
+      git(wt, 'bisect', 'start', 'HEAD', c1);
+      const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+      assert.equal(
+        fs.readFileSync(path.join(wtGitDir, 'BISECT_START'), 'utf8').trim(),
+        'feature/ab-26-add-work-on-script',
+      );
+
+      const second = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(second.code, 0, second.stderr);
+      assert.equal(realPath(lastLine(second.stdout)), realPath(wt));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('branch_in_other_worktree_update_refs_refused', (t) => {
+    const verOut = spawnSync('git', ['--version'], { encoding: 'utf8' }).stdout || '';
+    const verMatch = /(\d+)\.(\d+)/.exec(verOut);
+    if (!verMatch || Number(verMatch[1]) < 2 || (Number(verMatch[1]) === 2 && Number(verMatch[2]) < 38)) {
+      t.skip(`installed git (${verOut.trim()}) has no rebase --update-refs (needs 2.38+)`);
+      return;
+    }
+
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      fs.writeFileSync(path.join(p.root, 'conflict.txt'), 'base\n');
+      p.git('add', 'conflict.txt');
+      p.git('commit', '-q', '-m', 'base conflict file');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const other = pushRemoteBranch(p, 'feature/zz-26-mid', 'mid.txt', 'mid\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-mid:refs/heads/feature/zz-26-mid');
+      const midSha = p.git('rev-parse', 'refs/heads/feature/zz-26-mid').trim();
+
+      git(other, 'checkout', '-q', '-b', 'feature/top-stack');
+      fs.writeFileSync(path.join(other, 'conflict.txt'), 'top\n');
+      git(other, 'add', 'conflict.txt');
+      git(other, 'commit', '-q', '-m', 'top conflict commit');
+      git(other, 'push', '-q', 'origin', 'feature/top-stack');
+      p.git('fetch', 'origin', 'refs/heads/feature/top-stack:refs/heads/feature/top-stack');
+
+      fs.writeFileSync(path.join(p.root, 'conflict.txt'), 'dev\n');
+      p.git('add', 'conflict.txt');
+      p.git('commit', '-q', '-m', 'dev conflict commit');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const rebaseWt = path.join(p.tmp, 'update-refs-wt');
+      p.git('worktree', 'add', '-q', rebaseWt, 'feature/top-stack');
+      const startRebase = spawnSync(
+        'git',
+        [
+          '-C', rebaseWt,
+          '-c', 'user.name=test',
+          '-c', 'user.email=test@example.invalid',
+          'rebase', '--update-refs', 'origin/dev',
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(startRebase.status, 0, 'rebase --update-refs must stop with a conflict');
+
+      const rebaseWtGitDir = path.resolve(rebaseWt, git(rebaseWt, 'rev-parse', '--git-dir').trim());
+      const updateRefsFile = path.join(rebaseWtGitDir, 'rebase-merge', 'update-refs');
+      assert.ok(fs.existsSync(updateRefsFile), 'git should have written rebase-merge/update-refs');
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /already checked out at/i);
+      assert.ok(r.stderr.includes('update-refs-wt'), `stderr should name rebase worktree: ${r.stderr}`);
+      assert.equal(p.git('rev-parse', 'refs/heads/feature/zz-26-mid').trim(), midSha);
     } finally {
       p.cleanup();
     }

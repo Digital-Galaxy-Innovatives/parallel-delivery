@@ -290,7 +290,7 @@ function userCommands(args, stdout) {
     `  KEY_FILE='<path-to-public-key-file>'`,
     `  if id -u ${name} >/dev/null 2>&1; then`,
     `    echo "User ${name} already exists; nothing done."`,
-    `  elif ! test -r "$KEY_FILE"; then`,
+    `  elif ! test -f "$KEY_FILE" || ! test -r "$KEY_FILE"; then`,
     `    echo "Cannot read public key file $KEY_FILE; nothing done." >&2`,
     `    exit 1`,
     `  else`,

@@ -268,11 +268,14 @@ describe('fleet-server', () => {
     assert.equal(r.code, 0, r.stderr);
     const setE = r.stdout.indexOf('set -e');
     const keyAssign = r.stdout.indexOf("KEY_FILE='<path-to-public-key-file>'");
-    const keyCheck = r.stdout.indexOf('test -r "$KEY_FILE"');
+    const keyFileCheck = r.stdout.indexOf('test -f "$KEY_FILE"');
+    const keyReadCheck = r.stdout.indexOf('test -r "$KEY_FILE"');
     const useradd = r.stdout.indexOf('sudo useradd');
     assert.ok(setE > 0 && keyAssign > setE, 'KEY_FILE must be defined at top of the ( set -e ... ) block');
-    assert.ok(keyCheck > keyAssign, 'test -r "$KEY_FILE" must follow KEY_FILE');
-    assert.ok(useradd > keyCheck, 'test -r "$KEY_FILE" must run before useradd');
+    assert.ok(keyFileCheck > keyAssign, 'test -f "$KEY_FILE" must follow KEY_FILE');
+    assert.ok(keyReadCheck > keyAssign, 'test -r "$KEY_FILE" must follow KEY_FILE');
+    assert.ok(useradd > keyFileCheck && useradd > keyReadCheck, 'key file checks must run before useradd');
+    assert.match(r.stdout, /! test -f "\$KEY_FILE" \|\| ! test -r "\$KEY_FILE"/);
     assert.match(r.stdout, /test -r "\$KEY_FILE"[\s\S]*echo "[^"]*nothing done/i);
     assert.match(r.stdout, /exit 1/);
   });
@@ -395,5 +398,41 @@ describe('fleet-server', () => {
     assert.equal(r.stdout, '');
     assert.match(r.stderr, /unknown command.*common/i);
     assert.equal(r.calls.length, 0);
+  });
+
+  test('runner_refuses_hostile_repo_and_number_and_strips_dot_git', () => {
+    const badRepos = [
+      'acme/app;id',
+      "acme/a'b",
+      '../bad',
+      'acme/$(id)',
+      'acme/.git',
+      'acme/',
+      '/app',
+      'acme/a b',
+    ];
+    for (const repo of badRepos) {
+      const r = invoke(['runner', '--repo', repo, '--server', 's1', '--kind', 'build']);
+      assert.equal(r.code, 1, `expected failure for --repo ${JSON.stringify(repo)}, got stdout:\n${r.stdout}`);
+      assert.equal(r.stdout, '', `must not print commands for --repo ${JSON.stringify(repo)}`);
+      assert.ok(r.stderr.trim().length > 0);
+      assert.equal(r.calls.length, 0);
+    }
+
+    const plain = invoke(['runner', '--repo', 'acme/app', '--server', 's1', '--kind', 'build', '--tools', 'claude']);
+    const withGit = invoke(['runner', '--repo', 'acme/app.git', '--server', 's1', '--kind', 'build', '--tools', 'claude']);
+    assert.equal(plain.code, 0, plain.stderr);
+    assert.equal(withGit.code, 0, withGit.stderr);
+    assert.equal(withGit.stdout, plain.stdout);
+    assert.equal(withGit.stderr, plain.stderr);
+
+    const badNumbers = ['0', '-1', '1;id', '1.5', 'abc', ''];
+    for (const num of badNumbers) {
+      const r = invoke(['runner', '--repo', 'acme/app', '--server', 's1', '--kind', 'build', '--number', num]);
+      assert.equal(r.code, 1, `expected failure for --number ${JSON.stringify(num)}, got stdout:\n${r.stdout}`);
+      assert.equal(r.stdout, '', `must not print commands for --number ${JSON.stringify(num)}`);
+      assert.ok(r.stderr.trim().length > 0);
+      assert.equal(r.calls.length, 0);
+    }
   });
 });

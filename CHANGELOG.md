@@ -10,25 +10,32 @@
   `--no-write-fetch-head --refmap= --no-tags --no-prune origin "+refs/heads/*:refs/remotes/origin/*"` before reading
   branches (skipping fetch when returning to an existing worktree) and uses the same safe flags when fetching a single
   tracking ref, refuses bare repositories, worktrees of bare repositories, `remote.origin.mirror` set to `true`, and
-  `remote.origin.fetch` rules targeting `refs/heads/` (saying to use an ordinary clone), refuses `work_modes` with
+  `remote.origin.fetch` rules targeting `refs/heads/` (including `refs/heads`, targets not starting with `refs/`, and
+  wildcard targets like `refs/*:refs/*`, while still allowing `refs/remotes/...`, `refs/tags/...`, other `refs/<name>/...`,
+  rules without a target, and `^` rules; saying to use an ordinary clone), refuses `work_modes` with
   only `server-common` (saying the common clone is not built yet), refuses `branch_pattern` without `<issue>` and
   `--branch` values naming the working or release
   branch or failing the pattern, matches pushed branches with `.` in initials, `_`/`.` in slugs, or no slug (without
   matching other issues), notes unrecognised pushed branches holding the issue number as a whole number when starting a
-  new branch, fast-forwards behind local branches, warns on ahead local branches, refuses parted local branches naming
-  both commits, notes unpushed local branches when starting a new one, checks `rebase-merge/head-name` and
-  `rebase-apply/head-name` across registered worktrees (via one shared helper) so a branch mid-rebase is accepted on
-  return and refused as already checked out elsewhere without moving it, verifies a returning worktree's git common
+  new branch, creates the worktree before fast-forwarding behind local branches inside it with `git merge --ff-only`
+  (keeping the worktree on merge failure, and leaving the branch untouched when git refuses the worktree), warns on
+  ahead local branches, refuses parted local branches naming
+  both commits, notes unpushed local branches when starting a new one, checks `rebase-merge/head-name`,
+  `rebase-apply/head-name`, `rebase-merge/update-refs` (every line starting with `refs/heads/`), and `BISECT_START`
+  across registered worktrees (via one shared helper) so a branch mid-rebase or mid-bisect is accepted on return and a
+  branch checked out or carried by `rebase --update-refs` elsewhere is refused without moving it, verifies a returning
+  worktree's git common
   directory, resolves the nearest existing parent when comparing deleted worktree paths so the `git worktree prune`
   hint works through links and Windows short names, says when a claim stays assigned after a later refusal, shows git's
   own error on "Not a git repository", writes `fleet-env` inside the worktree's git directory, runs `setup_command`
   with no time or output limit straight to stderr with an incomplete marker left on failure and reported without
   rerunning on return, prints the worktree path alone on stdout, and optionally attaches a `tmux` session (requiring
-  3.2+ and no timeout).
+  3.2+ and no timeout; help notes exit 3 covers missing or older than 3.2).
 - **Scripts:** new `fleet-server.cjs` checks Linux work server prerequisites (`check [--json]`, warning on `tmux`
   older than 3.2, with suggested build-runner count and linger status) and prints read-only pasteable administrator
   commands with strict validation and placeholder tokens only: `user` wraps setup in an idempotent `( set -e; ... )`
-  block that checks `KEY_FILE` is readable before `useradd` and preserves `authorized_keys`; `runner` adds
+  block that checks `KEY_FILE` is a readable ordinary file (`test -f` and `test -r`) before `useradd` and preserves
+  `authorized_keys`; `runner` adds
   `--number <n>`, uses `<server>-<owner>-<repo>-<kind>-<n>` (lower case, max 64 chars), checks a placeholder archive
   SHA-256 before unpacking, passes `--no-default-labels`, notes that `sudo` may log the short-lived registration token,
   and refuses `--tools` outside `--kind build`. There is no `monitor` command yet.
