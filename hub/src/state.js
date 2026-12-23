@@ -8,7 +8,7 @@ const { validateProgress } = require('./progress');
  * Saved to the state file on change (throttled) and restored at start with devices offline until
  * heard from. Who a device or project is comes from its token record, never from what it sends.
  * All timing uses the hub's own clock.
- * Emits 'session' (row), 'remove' ({ key }), 'device' (device info), and 'progress' (entry).
+ * Emits 'session' (row), 'remove' ({ key }), 'device' (device info), 'progress' (entry), and 'progress-remove' ({ project }).
  */
 class HubState extends EventEmitter {
   constructor({ now = Date.now, historyMs = 24 * 3600000, offlineMs = 180000 } = {}) {
@@ -78,6 +78,19 @@ class HubState extends EventEmitter {
     return [...this.progressByProject.values()].map((p) => ({ ...p }));
   }
 
+  /** Drop progress rows for projects not in `allowedProjects`; emits 'progress-remove' for each and returns how many were dropped. */
+  pruneProgress(allowedProjects) {
+    let dropped = 0;
+    for (const project of [...this.progressByProject.keys()]) {
+      if (!allowedProjects.has(project)) {
+        this.progressByProject.delete(project);
+        this.emit('progress-remove', { project });
+        dropped++;
+      }
+    }
+    return dropped;
+  }
+
   snapshot() {
     return {
       version: STATE_VERSION,
@@ -92,7 +105,7 @@ class HubState extends EventEmitter {
     };
   }
 
-  restore(data, { allowedDeviceIds } = {}) {
+  restore(data, { allowedDeviceIds, allowedProjects } = {}) {
     if (!data || typeof data !== 'object' || data.version !== STATE_VERSION) return;
     const now = this.now();
     if (Array.isArray(data.devices)) {
@@ -119,6 +132,7 @@ class HubState extends EventEmitter {
     if (Array.isArray(data.progress)) {
       for (const p of data.progress) {
         if (!p || typeof p.project !== 'string' || !p.project) continue;
+        if (allowedProjects && !allowedProjects.has(p.project)) continue;
         if (typeof p.receivedAt !== 'number' || !Number.isFinite(p.receivedAt)) continue;
         const { project, receivedAt, ...rest } = p;
         const checked = validateProgress(rest);

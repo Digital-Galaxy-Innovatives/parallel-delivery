@@ -75,10 +75,12 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
   const onRemove = fanout('remove');
   const onDevice = fanout('device');
   const onProgress = fanout('progress');
+  const onProgressRemove = fanout('progress-remove');
   state.on('session', onSession);
   state.on('remove', onRemove);
   state.on('device', onDevice);
   state.on('progress', onProgress);
+  state.on('progress-remove', onProgressRemove);
   const beat = setInterval(() => clients.forEach((c) => c.write(': ping\n\n')), 15000);
   beat.unref?.();
 
@@ -197,11 +199,33 @@ function createHubServer({ cfg, registry, state, viewers, publicDir = PUBLIC_DIR
     state.off('remove', onRemove);
     state.off('device', onDevice);
     state.off('progress', onProgress);
+    state.off('progress-remove', onProgressRemove);
     for (const c of clients) c.end();
     clients.clear();
     server.closeAllConnections?.();
   };
   return server;
+}
+
+const allowedProjectsOf = (registry) =>
+  new Set(registry.list().filter((r) => r.kind === 'progress').map((r) => r.project));
+
+/**
+ * Re-read the device registry from disk and drop progress rows for any project without a token.
+ * Leaves both the registry and state untouched when the registry file cannot be read.
+ */
+function reloadRegistry({ registry, state, devicesFile, saver, onError = (e) => console.error(e.message) }) {
+  let next;
+  try {
+    next = new DeviceRegistry(devicesFile);
+  } catch (e) {
+    onError(e);
+    return false;
+  }
+  registry.records = next.records;
+  const dropped = state.pruneProgress(allowedProjectsOf(registry));
+  if (dropped > 0 && saver) saver.markDirty();
+  return true;
 }
 
 function serve(cfg) {
@@ -210,20 +234,18 @@ function serve(cfg) {
   const registry = new DeviceRegistry(cfg.devicesFile);
   const state = new HubState({ historyMs: cfg.historyMs });
   const allowedDeviceIds = new Set(registry.list().filter((r) => r.kind !== 'progress').map((r) => r.id));
+  const allowedProjects = allowedProjectsOf(registry);
   const saved = loadState(cfg.stateFile);
-  if (saved) state.restore(saved, { allowedDeviceIds });
+  if (saved) state.restore(saved, { allowedDeviceIds, allowedProjects });
   const saver = new StateSaver({ file: cfg.stateFile, state });
   saver.start();
+  if (saved && saved.progress.length !== state.progress().length) saver.markDirty();
   const server = createHubServer({ cfg, registry, state, viewers: new ViewerSessions() });
   const sweep = setInterval(() => state.sweep(), 15000);
   sweep.unref?.();
   // Re-read the registry so add-device / add-progress / revoke-device take effect without a restart.
   const reload = setInterval(() => {
-    try {
-      registry.records = new DeviceRegistry(cfg.devicesFile).records;
-    } catch (e) {
-      console.error(e.message);
-    }
+    reloadRegistry({ registry, state, devicesFile: cfg.devicesFile, saver });
   }, 5000);
   reload.unref?.();
   server.on('error', (e) => {
@@ -256,4 +278,4 @@ function serve(cfg) {
   return server;
 }
 
-module.exports = { createHubServer, checkListen, serve };
+module.exports = { createHubServer, checkListen, reloadRegistry, serve };

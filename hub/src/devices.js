@@ -40,9 +40,9 @@ class DeviceRegistry {
 
   /** Register a project progress token; returns its token, which is not stored and cannot be shown again. */
   addProgress(project) {
-    const name = typeof project === 'string' ? project.trim() : '';
+    const name = typeof project === 'string' ? project.trim().toLowerCase() : '';
     if (!name) throw new Error('add-progress needs a project name');
-    if (this.records.some((r) => (r.kind === 'progress' ? r.project === name : r.device === name))) throw new Error(`a device or progress token named ${name} exists`);
+    if (this.records.some((r) => (r.kind === 'progress' ? r.project.toLowerCase() === name : r.device === name))) throw new Error(`a device or progress token named ${name} exists`);
     const token = crypto.randomBytes(32).toString('base64url');
     this.records.push({ id: crypto.randomBytes(8).toString('hex'), kind: 'progress', project: name, tokenHash: sha(token), createdAt: Date.now() });
     this._save();
@@ -51,7 +51,8 @@ class DeviceRegistry {
 
   revoke(name) {
     const n = this.records.length;
-    this.records = this.records.filter((r) => (r.kind === 'progress' ? r.project !== name : r.device !== name));
+    const lower = typeof name === 'string' ? name.toLowerCase() : '';
+    this.records = this.records.filter((r) => (r.kind === 'progress' ? r.project.toLowerCase() !== lower : r.device !== name));
     if (this.records.length === n) return false;
     this._save();
     return true;

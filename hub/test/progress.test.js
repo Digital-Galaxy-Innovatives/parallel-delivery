@@ -8,8 +8,8 @@ const { execFileSync } = require('node:child_process');
 const { DeviceRegistry } = require('../src/devices');
 const { HubState } = require('../src/state');
 const { hashPassword, ViewerSessions } = require('../src/auth');
-const { createHubServer } = require('../src/server');
-const { loadState, writeStateAtomic } = require('../src/persist');
+const { createHubServer, reloadRegistry } = require('../src/server');
+const { loadState, writeStateAtomic, StateSaver } = require('../src/persist');
 
 const validBody = (extra = {}) => ({
   ready: 4,
@@ -268,6 +268,44 @@ test('CLI: add-progress, list-devices and revoke-device manage progress tokens',
   assert.equal(new DeviceRegistry(devicesFile).verify(token), null);
 });
 
+test('progress tokens are stored in lower case, reject other-case duplicates, and revoke case-insensitively', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-prog-case-'));
+  const devicesFile = path.join(dir, 'hub-devices.json');
+  const r = new DeviceRegistry(devicesFile);
+  const t = r.addProgress('  GitHub.com/Example/Shop  ');
+  assert.equal(r.verify(t).project, 'github.com/example/shop');
+  assert.equal(r.list()[0].project, 'github.com/example/shop');
+  assert.equal(new DeviceRegistry(devicesFile).verify(t).project, 'github.com/example/shop');
+  assert.throws(() => r.addProgress('github.com/example/shop'), /exists/);
+  assert.throws(() => r.addProgress('GITHUB.COM/EXAMPLE/SHOP'), /exists/);
+
+  // Device names keep matching exactly, as today.
+  const devTok = r.add('Asha', 'Laptop-Home');
+  assert.equal(r.revoke('laptop-home'), false);
+  assert.equal(r.verify(devTok).device, 'Laptop-Home');
+
+  // Revoke finds a progress token whatever capitals are typed.
+  assert.equal(r.revoke('GitHub.COM/example/SHOP'), true);
+  assert.equal(r.verify(t), null);
+  assert.equal(r.revoke('github.com/example/shop'), false);
+});
+
+test('CLI: add-progress prints lower-case project name and revoke-device matches any case', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-prog-case-cli-'));
+  const cfg = path.join(dir, 'hub.config.json');
+  fs.writeFileSync(cfg, '{}');
+  const cli = path.join(__dirname, '..', 'src', 'index.js');
+  const devicesFile = path.join(dir, 'hub-devices.json');
+
+  const out = execFileSync(process.execPath, [cli, 'add-progress', 'GitHub.com/Example/Shop', '--config', cfg], { encoding: 'utf8' });
+  assert.match(out, /Progress token for github\.com\/example\/shop added/);
+  const token = /token:\s*(\S+)/.exec(out)[1];
+  assert.equal(new DeviceRegistry(devicesFile).verify(token).project, 'github.com/example/shop');
+
+  execFileSync(process.execPath, [cli, 'revoke-device', 'GITHUB.COM/Example/Shop', '--config', cfg]);
+  assert.equal(new DeviceRegistry(devicesFile).verify(token), null);
+});
+
 test('event stream snapshot includes progress and emits progress events', async () => {
   const h = await boot();
   const ac = new AbortController();
@@ -294,5 +332,114 @@ test('event stream snapshot includes progress and emits progress events', async 
   } finally {
     ac.abort();
     h.close();
+  }
+});
+
+test('reloadRegistry drops revoked project progress, emits progress-remove on event stream, updates state file, and keeps valid projects', async () => {
+  const h = await boot();
+  const ac = new AbortController();
+  const devicesFile = path.join(h.dir, 'hub-devices.json');
+  const stateFile = path.join(h.dir, 'hub-state.json');
+  const saver = new StateSaver({ file: stateFile, state: h.state, intervalMs: 0 });
+  saver.start();
+  try {
+    const keepToken = h.registry.addProgress('github.com/example/keep');
+    assert.equal((await postProgress(h.base, h.progToken, validBody({ done: 2 }))).status, 200);
+    assert.equal((await postProgress(h.base, keepToken, validBody({ done: 5 }))).status, 200);
+    assert.equal(h.state.progress().length, 2);
+
+    const cookie = await loginCookie(h.base);
+    const res = await fetch(`${h.base}/api/events`, { headers: { Cookie: cookie }, signal: ac.signal });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const readUntil = async (needle) => {
+      while (!buf.includes(needle)) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`stream ended before ${needle}`);
+        buf += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil('event: snapshot');
+    await readUntil('"project":"github.com/example/shop"');
+    await readUntil('"project":"github.com/example/keep"');
+
+    // Revoke only shop on disk, then call reloadRegistry directly (no 5s wait).
+    new DeviceRegistry(devicesFile).revoke('github.com/example/shop');
+    const errors = [];
+    assert.equal(reloadRegistry({ registry: h.registry, state: h.state, devicesFile, saver, onError: (e) => errors.push(e) }), true);
+    assert.deepEqual(errors, []);
+
+    await readUntil('event: progress-remove');
+    await readUntil('{"project":"github.com/example/shop"}');
+
+    // shop is gone, keep remains, and saved state file no longer holds shop.
+    assert.deepEqual(h.state.progress().map((p) => p.project), ['github.com/example/keep']);
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.deepEqual(saved.progress.map((p) => p.project), ['github.com/example/keep']);
+  } finally {
+    saver.stop();
+    ac.abort();
+    h.close();
+  }
+});
+
+test('reloadRegistry drops nothing when the registry file cannot be read', () => {
+  const hDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-prog-unreadable-'));
+  const devicesFile = path.join(hDir, 'hub-devices.json');
+  const registry = new DeviceRegistry(devicesFile);
+  registry.addProgress('github.com/example/shop');
+  const state = new HubState({ historyMs: 3600000 });
+  state.setProgress('github.com/example/shop', validBody({ done: 3 }));
+  const removed = [];
+  state.on('progress-remove', (e) => removed.push(e));
+
+  fs.writeFileSync(devicesFile, '{not valid json');
+  const errors = [];
+  assert.equal(reloadRegistry({ registry, state, devicesFile, onError: (e) => errors.push(e) }), false);
+  assert.equal(errors.length, 1);
+  assert.deepEqual(state.progress().map((p) => p.project), ['github.com/example/shop']);
+  assert.deepEqual(removed, []);
+});
+
+test('revoked project progress is not restored after restart and is removed from the state file', async () => {
+  const { serve } = require('../src/server');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-prog-restart-'));
+  const devicesFile = path.join(dir, 'hub-devices.json');
+  const stateFile = path.join(dir, 'hub-state.json');
+  const registry = new DeviceRegistry(devicesFile);
+  const shopToken = registry.addProgress('github.com/example/shop');
+  registry.addProgress('github.com/example/keep');
+  const state1 = new HubState({ historyMs: 3600000 });
+  state1.setProgress('github.com/example/shop', validBody({ done: 4 }));
+  state1.setProgress('github.com/example/keep', validBody({ done: 8 }));
+  writeStateAtomic(stateFile, state1.snapshot());
+
+  // Revoke shop before restarting.
+  assert.equal(registry.revoke('github.com/example/shop'), true);
+  assert.equal(registry.verify(shopToken), null);
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    passwordHash: hashPassword('pw-123'),
+    tls: null,
+    behindProxy: false,
+    historyHours: 24,
+    historyMs: 24 * 3600000,
+    devicesFile,
+    stateFile,
+  };
+  const s = serve(cfg);
+  await new Promise((r) => (s.listening ? r() : s.once('listening', r)));
+  try {
+    const cookie = await loginCookie(`http://127.0.0.1:${s.address().port}`);
+    const snap = await (await fetch(`http://127.0.0.1:${s.address().port}/api/sessions`, { headers: { Cookie: cookie } })).json();
+    assert.deepEqual(snap.progress.map((p) => p.project), ['github.com/example/keep']);
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.deepEqual(saved.progress.map((p) => p.project), ['github.com/example/keep']);
+  } finally {
+    await s.shutdown();
   }
 });

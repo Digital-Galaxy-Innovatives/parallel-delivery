@@ -49,7 +49,8 @@ variable), and the project's `delivery.yml` names the hub (`team_hub: https://hu
 team hub" in the monitor's README for what is and is not sent.
 
 A progress token (`add-progress <project>`) belongs to one project, written as sessions show it (`host/owner/name`,
-for example `github.com/example/shop`). It can only post story counts to `POST /api/progress` and cannot access
+for example `github.com/example/shop`). The project name is stored in lower case, and `add-progress` and `revoke-device`
+match progress tokens without regard to case (device names still match exactly). It can only post story counts to `POST /api/progress` and cannot access
 `/api/ingest` or `/api/device`; an ordinary device token cannot post to `/api/progress`. The body must hold exactly
 `ready`, `inProgress`, `inReview`, `overlapping`, `needsDecision`, `needsAttention`, `done` (whole numbers `0` to
 `1000000`), `workingBranchGreen` (`true`, `false` or `null`), `lastMergeAt` and `lastDeployAt` (milliseconds since
@@ -74,7 +75,9 @@ Put `devicesFile` and `stateFile` inside `/var/lib/agent-hub`, keep `host` on `1
   latest progress post per project. No token and no hash are written here. It is written atomically (mode `0600`) at
   most once every 5 seconds after changes and once more on a clean stop.
 - On restart, restored devices stay **offline until they report again**, however recent their last-seen time; devices
-  no longer in `hub-devices.json` or silent longer than `historyHours` are not restored. A missing state file starts
+  no longer in `hub-devices.json` or silent longer than `historyHours` are not restored. Progress for a project with
+  no token in `hub-devices.json` is dropped when the registry is re-read (including for open viewers via a
+  `progress-remove` event), is not restored on restart, and is removed from `hub-state.json`. A missing state file starts
   empty; a corrupt or wrong-version file is kept as `hub-state.json.bad`, logged on stderr, and the hub starts empty.
 - Viewers are signed out by a restart.
 - A device not heard from for 3 minutes shows as offline, its cards greyed with when it was last seen.

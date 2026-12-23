@@ -214,6 +214,10 @@
       state.progress.set(p.project, p);
       schedule();
     });
+    es.addEventListener('progress-remove', (e) => {
+      state.progress.delete(JSON.parse(e.data).project);
+      schedule();
+    });
     es.addEventListener('session', (e) => {
       const s = JSON.parse(e.data);
       state.sessions.set(s.key, s);

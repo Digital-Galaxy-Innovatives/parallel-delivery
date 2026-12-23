@@ -34,7 +34,7 @@ async function main() {
   }
   if (cmd === 'add-progress') {
     const token = new DeviceRegistry(cfg.devicesFile).addProgress(args[0]);
-    console.log(`Progress token for ${args[0].trim()} added. Its token, shown only now:\n\ntoken: ${token}\n\nSend it as Authorization: Bearer <token> when posting to /api/progress.`);
+    console.log(`Progress token for ${args[0].trim().toLowerCase()} added. Its token, shown only now:\n\ntoken: ${token}\n\nSend it as Authorization: Bearer <token> when posting to /api/progress.`);
     return;
   }
   if (cmd === 'revoke-device') {
