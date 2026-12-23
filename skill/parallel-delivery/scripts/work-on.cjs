@@ -7,8 +7,11 @@ const { spawnSync } = require('node:child_process');
 const { slotFor } = require('./fleet-slot.cjs');
 
 const DEFAULT_WORKING_BRANCH = 'dev';
+const DEFAULT_RELEASE_BRANCH = 'main';
 const DEFAULT_BRANCH_PATTERN = 'feature/<initials>-<issue>-<slug>';
 const DEFAULT_NEEDS_DECISION = 'needs-decision';
+const SETUP_MARKER_FILE = 'fleet-setup-incomplete';
+const FETCH_REFSPEC = '+refs/heads/*:refs/remotes/origin/*';
 
 function usage() {
   return [
@@ -140,6 +143,7 @@ function parseDeliveryYml(text) {
 
   return {
     workingBranch: map.get('working_branch') || DEFAULT_WORKING_BRANCH,
+    releaseBranch: map.get('release_branch') || DEFAULT_RELEASE_BRANCH,
     branchPattern: map.get('branch_pattern') || DEFAULT_BRANCH_PATTERN,
     setupCommand: map.get('setup_command') || '',
     workModes,
@@ -162,30 +166,71 @@ function escapeRegex(text) {
 }
 
 function branchMatcher(pattern, issue) {
+  if (!String(pattern || '').includes('<issue>')) {
+    throw new Error(`branch_pattern (${pattern}) must contain <issue>.`);
+  }
   const tokens = /<(type|initials|issue|slug)>/g;
-  let regexText = '^';
+  const parts = [];
   let lastIndex = 0;
   let hasSlug = false;
   let m;
   while ((m = tokens.exec(pattern)) !== null) {
-    regexText += escapeRegex(pattern.slice(lastIndex, m.index));
-    const token = m[1];
-    if (token === 'issue') {
-      regexText += escapeRegex(String(issue));
-    } else if (token === 'type') {
-      regexText += '[A-Za-z0-9]+';
-    } else if (token === 'initials') {
-      regexText += '[A-Za-z0-9]+';
-    } else if (token === 'slug') {
-      regexText += '[A-Za-z0-9][A-Za-z0-9-]*';
-      hasSlug = true;
+    if (m.index > lastIndex) {
+      parts.push({ type: 'lit', value: pattern.slice(lastIndex, m.index) });
     }
+    const token = m[1];
+    if (token === 'slug') hasSlug = true;
+    parts.push({ type: 'tok', value: token });
     lastIndex = tokens.lastIndex;
   }
-  regexText += escapeRegex(pattern.slice(lastIndex));
+  if (lastIndex < pattern.length) {
+    parts.push({ type: 'lit', value: pattern.slice(lastIndex) });
+  }
+
+  let regexText = '^';
+  const endsWithSepSlug = parts.length >= 2
+    && parts[parts.length - 1].type === 'tok'
+    && parts[parts.length - 1].value === 'slug'
+    && parts[parts.length - 2].type === 'lit'
+    && /[-_./]$/.test(parts[parts.length - 2].value);
+
+  for (let i = 0; i < parts.length; i += 1) {
+    if (endsWithSepSlug && i === parts.length - 2) {
+      const lit = parts[i].value;
+      const prefix = lit.slice(0, -1);
+      const sep = lit.slice(-1);
+      regexText += escapeRegex(prefix);
+      regexText += `(?:${escapeRegex(sep)}[A-Za-z0-9][A-Za-z0-9._-]*)?`;
+      break;
+    }
+    const part = parts[i];
+    if (part.type === 'lit') {
+      regexText += escapeRegex(part.value);
+    } else if (part.value === 'issue') {
+      regexText += escapeRegex(String(issue));
+    } else if (part.value === 'type') {
+      regexText += '[A-Za-z0-9]+';
+    } else if (part.value === 'initials') {
+      regexText += '[A-Za-z0-9][A-Za-z0-9.]*';
+    } else if (part.value === 'slug') {
+      regexText += '[A-Za-z0-9][A-Za-z0-9._-]*';
+    }
+  }
+
   if (!hasSlug) regexText += '(?:-a[0-9]+)?';
   regexText += '$';
   return new RegExp(regexText);
+}
+
+function parseTmuxVersion(text) {
+  const m = /(?:next-)?(\d+)\.(\d+)/.exec(String(text || ''));
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]), raw: String(text || '').trim() };
+}
+
+function isTmuxAtLeast(version, reqMajor, reqMinor) {
+  if (!version) return true;
+  return version.major > reqMajor || (version.major === reqMajor && version.minor >= reqMinor);
 }
 
 function buildBranchName(pattern, { initials, issue, slug }) {
@@ -264,13 +309,16 @@ function parseArgs(argv) {
   return opts;
 }
 
-function defaultRun(cmd, args, opts) {
-  const result = spawnSync(cmd, args, { encoding: 'utf8', shell: false, timeout: 120000, ...opts });
-  return result;
+function defaultRun(cmd, args, opts, spawn = spawnSync) {
+  const merged = { encoding: 'utf8', shell: false, timeout: 120000, ...opts };
+  if (merged.timeout === 0 || merged.timeout === undefined) delete merged.timeout;
+  return spawn(cmd, args, merged);
 }
 
-function defaultRunShell(cmd, opts) {
-  return spawnSync(cmd, { encoding: 'utf8', shell: true, timeout: 300000, ...opts });
+function defaultRunShell(cmd, opts, spawn = spawnSync) {
+  const merged = { encoding: 'utf8', shell: true, timeout: 300000, ...opts };
+  if (merged.timeout === 0 || merged.timeout === undefined) delete merged.timeout;
+  return spawn(cmd, merged);
 }
 
 function workOn(argv = process.argv.slice(2), deps = {}) {
@@ -314,40 +362,92 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
 
   const git = (dir, args) => run('git', ['-C', dir, ...args], { env });
   const gh = (dir, args) => run('gh', args, { cwd: dir, env });
+  const fetchOrigin = (dir) => git(dir, ['fetch', '--no-write-fetch-head', 'origin', FETCH_REFSPEC]);
+  const gitErr = (res) => (res.error?.message || res.stderr || res.stdout || '').trim();
 
   // 1. Resolve repository and read delivery.yml
   let repoDir;
+  let repoCommonGitDir;
   let repoName;
   let worktreePath;
   let deliveryText;
+  let fetched = false;
 
   if (opts.common) {
     repoDir = path.resolve(cwd, opts.common);
     if (!fs.existsSync(repoDir)) {
       return fail(`Common repository does not exist: ${repoDir}`);
     }
-    const gitDirCheck = git(repoDir, ['rev-parse', '--git-dir']);
-    if (gitDirCheck.error || gitDirCheck.status !== 0) {
-      return fail(`Not a git repository: ${repoDir}`);
+    const repoCheck = git(repoDir, ['rev-parse', '--git-dir', '--git-common-dir', '--is-bare-repository', '--is-inside-git-dir']);
+    if (repoCheck.error || repoCheck.status !== 0) {
+      const detail = gitErr(repoCheck);
+      return fail(`Not a git repository: ${repoDir}${detail ? ` (${detail})` : ''}`);
     }
-    const bareCheck = git(repoDir, ['rev-parse', '--is-bare-repository']);
-    const isBare = bareCheck.status === 0 && bareCheck.stdout.trim() === 'true';
+    const checkLines = repoCheck.stdout.trim().split(/\r?\n/);
+    if (checkLines.length < 4) {
+      return fail(`Could not inspect git repository at ${repoDir}.`);
+    }
+    const [gitDirRaw, gitCommonRaw, isBareStr, isInsideGitDirStr] = checkLines;
+    const gitDirAbs = path.resolve(repoDir, gitDirRaw.trim());
+    const gitCommonAbs = path.resolve(repoDir, gitCommonRaw.trim());
+    const isBare = isBareStr.trim() === 'true';
+    const isInsideGitDir = isInsideGitDirStr.trim() === 'true';
+
+    if (normalizePathForCompare(gitDirAbs) !== normalizePathForCompare(gitCommonAbs)) {
+      return fail(`Refused: ${repoDir} is a worktree, not the top of a repository.`);
+    }
+    if (isBare) {
+      if (normalizePathForCompare(gitDirAbs) !== normalizePathForCompare(repoDir)) {
+        return fail(`Refused: ${repoDir} is a subfolder of a bare repository, not its top.`);
+      }
+    } else {
+      if (isInsideGitDir) {
+        return fail(`Refused: ${repoDir} is inside a .git folder, not the top of a repository.`);
+      }
+      const topRes = git(repoDir, ['rev-parse', '--show-toplevel']);
+      if (topRes.error || topRes.status !== 0) {
+        return fail(`Refused: ${repoDir} is not the top of a repository.`);
+      }
+      const topAbs = path.resolve(repoDir, topRes.stdout.trim());
+      if (normalizePathForCompare(topAbs) !== normalizePathForCompare(repoDir)) {
+        return fail(`Refused: ${repoDir} is a subfolder, not the top of a repository.`);
+      }
+    }
+
+    repoCommonGitDir = gitCommonAbs;
     const base = path.basename(repoDir);
     repoName = isBare && base.endsWith('.git') ? base.slice(0, -4) : base;
     worktreePath = path.join(path.dirname(repoDir), `${repoName}-${issue}`);
 
-    const show = git(repoDir, ['show', 'HEAD:delivery.yml']);
+    if (!fs.existsSync(worktreePath)) {
+      const fetchRes = fetchOrigin(repoDir);
+      if (fetchRes.error || fetchRes.status !== 0) {
+        return fail(`git fetch origin failed: ${gitErr(fetchRes)}`);
+      }
+      fetched = true;
+    }
+
+    const headRefRes = git(repoDir, ['symbolic-ref', '--short', 'HEAD']);
+    if (headRefRes.error || headRefRes.status !== 0 || !headRefRes.stdout.trim()) {
+      const detail = gitErr(headRefRes);
+      return fail(`Could not determine the branch HEAD names in ${repoDir}${detail ? `: ${detail}` : '.'}`);
+    }
+    const headBranch = headRefRes.stdout.trim();
+
+    const show = git(repoDir, ['show', `refs/remotes/origin/${headBranch}:delivery.yml`]);
     if (show.error || show.status !== 0) {
-      return fail(`Could not read delivery.yml from HEAD of ${repoDir}.`);
+      const detail = gitErr(show);
+      return fail(`Could not read delivery.yml from origin/${headBranch} of ${repoDir}${detail ? `: ${detail}` : '.'}`);
     }
     deliveryText = show.stdout;
   } else {
     const commonDirRes = git(cwd, ['rev-parse', '--git-common-dir']);
     if (commonDirRes.error || commonDirRes.status !== 0) {
-      return fail('Not inside a git repository.');
+      const detail = gitErr(commonDirRes);
+      return fail(`Not inside a git repository.${detail ? ` ${detail}` : ''}`);
     }
-    const commonGitDir = path.resolve(cwd, commonDirRes.stdout.trim());
-    repoDir = path.dirname(commonGitDir);
+    repoCommonGitDir = path.resolve(cwd, commonDirRes.stdout.trim());
+    repoDir = path.dirname(repoCommonGitDir);
     repoName = path.basename(repoDir);
     worktreePath = path.join(path.dirname(repoDir), `${repoName}-${issue}`);
 
@@ -359,6 +459,12 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   }
 
   const config = parseDeliveryYml(deliveryText);
+  if (!config.branchPattern.includes('<issue>')) {
+    return fail(`Refused: branch_pattern (${config.branchPattern}) must contain <issue>.`);
+  }
+  if (opts.branch && (opts.branch === config.workingBranch || opts.branch === config.releaseBranch)) {
+    return fail(`Refused: --branch cannot be the working branch (${config.workingBranch}) or release branch (${config.releaseBranch}).`);
+  }
   if (config.workModes) {
     if (opts.common) {
       if (!config.workModes.includes('server-common')) {
@@ -389,11 +495,11 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
     return fail(`Refused: issue #${issue} is closed.`);
   }
 
-  const labelNames = (issueData.labels || []).map((l) => (typeof l === 'string' ? l : l.name));
-  if (labelNames.includes(config.needsDecisionLabel) || labelNames.includes(DEFAULT_NEEDS_DECISION)) {
+  const labelNamesLower = (issueData.labels || []).map((l) => String(typeof l === 'string' ? l : l.name || '').toLowerCase());
+  if (labelNamesLower.includes(config.needsDecisionLabel.toLowerCase()) || labelNamesLower.includes(DEFAULT_NEEDS_DECISION.toLowerCase())) {
     return fail(`Refused: issue #${issue} is labelled ${config.needsDecisionLabel}.`);
   }
-  if (labelNames.includes('fleet')) {
+  if (labelNamesLower.includes('fleet')) {
     return fail(`Refused: issue #${issue} is labelled fleet (the fleet is building it).`);
   }
 
@@ -414,24 +520,36 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
 
   // 3. Claim issue (with race check)
   const alreadyMine = assigneeLogins(issueData).some((login) => login.toLowerCase() === meLower);
+  let claimedNow = false;
   if (!alreadyMine) {
     const assignRes = gh(repoDir, ['issue', 'edit', issue, '--add-assignee', me]);
     if (assignRes.error || assignRes.status !== 0) {
       return fail(`Could not assign issue #${issue} to ${me}: ${(assignRes.error?.message || assignRes.stderr || assignRes.stdout).trim()}`);
     }
+    claimedNow = true;
     const secondRead = readIssue();
-    if (secondRead.error) return fail(secondRead.error);
+    if (secondRead.error) return fail(`${secondRead.error} Issue #${issue} stays assigned to ${me}.`);
+    const meAfter = assigneeLogins(secondRead.data).some((login) => login.toLowerCase() === meLower);
+    if (!meAfter) {
+      return fail(`Refused: issue #${issue} does not show ${me} as assigned after assigning.`);
+    }
     const othersAfter = otherAssignees(secondRead.data);
     if (othersAfter.length > 0) {
-      gh(repoDir, ['issue', 'edit', issue, '--remove-assignee', me]);
+      const remRes = gh(repoDir, ['issue', 'edit', issue, '--remove-assignee', me]);
+      if (remRes.error || remRes.status !== 0) {
+        const detail = (remRes.error?.message || remRes.stderr || remRes.stdout || '').trim();
+        return fail(`Refused: issue #${issue} was also assigned to ${othersAfter.join(', ')}; could not remove ${me}'s assignment${detail ? ` (${detail})` : ''}, so ${me} is still assigned.`);
+      }
       return fail(`Refused: issue #${issue} was also assigned to ${othersAfter.join(', ')}; removed ${me}'s assignment.`);
     }
   }
 
+  const failAfterClaim = (msg, code = 1) => fail(claimedNow ? `${msg} Issue #${issue} stays assigned to ${me}.` : msg, code);
+
   // Inspect existing worktrees and target folder before deciding whether to create a new branch.
   const wtListRes = git(repoDir, ['worktree', 'list', '--porcelain']);
   if (wtListRes.error || wtListRes.status !== 0) {
-    return fail(`Could not list git worktrees: ${(wtListRes.error?.message || wtListRes.stderr || '').trim()}`);
+    return failAfterClaim(`Could not list git worktrees: ${gitErr(wtListRes)}`);
   }
   const worktrees = parseWorktrees(wtListRes.stdout);
   const wtNorm = normalizePathForCompare(worktreePath);
@@ -445,32 +563,66 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   if (fs.existsSync(worktreePath)) {
     const stat = fs.statSync(worktreePath);
     if (getUid && stat.uid !== getUid()) {
-      return fail(`Refused: ${worktreePath} belongs to another user.`);
+      return failAfterClaim(`Refused: ${worktreePath} belongs to another user.`);
+    }
+    const wtCommonRes = git(worktreePath, ['rev-parse', '--git-common-dir']);
+    if (wtCommonRes.error || wtCommonRes.status !== 0) {
+      return failAfterClaim(`Refused: ${worktreePath} already exists and is not a worktree of this repository.`);
+    }
+    const wtCommonAbs = path.resolve(worktreePath, wtCommonRes.stdout.trim());
+    if (normalizePathForCompare(wtCommonAbs) !== normalizePathForCompare(repoCommonGitDir)) {
+      return failAfterClaim(`Refused: ${worktreePath} belongs to another repository, not ${repoDir}.`);
     }
     if (!existingEntry) {
-      return fail(`Refused: ${worktreePath} already exists and is not a worktree of this repository.`);
+      return failAfterClaim(`Refused: ${worktreePath} already exists and is not a worktree of this repository.`);
     }
-    const checkedOutBranch = existingEntry.branch && existingEntry.branch.startsWith('refs/heads/')
+    let checkedOutBranch = existingEntry.branch && existingEntry.branch.startsWith('refs/heads/')
       ? existingEntry.branch.slice('refs/heads/'.length)
       : null;
+    if (!checkedOutBranch && existingEntry.detached) {
+      const wtGitDirRes = git(worktreePath, ['rev-parse', '--git-dir']);
+      if (!wtGitDirRes.error && wtGitDirRes.status === 0) {
+        const detachedGitDir = path.resolve(worktreePath, wtGitDirRes.stdout.trim());
+        for (const rebaseDir of ['rebase-merge', 'rebase-apply']) {
+          const headNamePath = path.join(detachedGitDir, rebaseDir, 'head-name');
+          if (fs.existsSync(headNamePath)) {
+            const headName = fs.readFileSync(headNamePath, 'utf8').trim();
+            if (headName.startsWith('refs/heads/')) {
+              checkedOutBranch = headName.slice('refs/heads/'.length);
+              break;
+            }
+          }
+        }
+      }
+    }
     if (!checkedOutBranch || !matcher.test(checkedOutBranch)) {
-      return fail(`Refused: ${worktreePath} is checked out to another branch (${checkedOutBranch || 'detached HEAD'}).`);
+      return failAfterClaim(`Refused: ${worktreePath} is checked out to another branch (${checkedOutBranch || 'detached HEAD'}).`);
+    }
+    if (checkedOutBranch === config.workingBranch || checkedOutBranch === config.releaseBranch) {
+      return failAfterClaim(`Refused: ${worktreePath} is checked out to the working or release branch (${checkedOutBranch}).`);
     }
     if (opts.branch && opts.branch !== checkedOutBranch) {
-      return fail(`Refused: ${worktreePath} is already checked out to ${checkedOutBranch}, not ${opts.branch}.`);
+      return failAfterClaim(`Refused: ${worktreePath} is already checked out to ${checkedOutBranch}, not ${opts.branch}.`);
     }
     targetBranch = checkedOutBranch;
     isNewWorktree = false;
   } else {
+    if (existingEntry) {
+      return failAfterClaim(`Refused: ${worktreePath} is a registered worktree whose folder is gone. Run git worktree prune to clean it up.`);
+    }
+
     // 4. Fetch and find pushed branches matching branch_pattern for this issue
-    const fetchRes = git(repoDir, ['fetch', 'origin']);
-    if (fetchRes.error || fetchRes.status !== 0) {
-      return fail(`git fetch origin failed: ${(fetchRes.error?.message || fetchRes.stderr || '').trim()}`);
+    if (!fetched) {
+      const fetchRes = fetchOrigin(repoDir);
+      if (fetchRes.error || fetchRes.status !== 0) {
+        return failAfterClaim(`git fetch origin failed: ${gitErr(fetchRes)}`);
+      }
+      fetched = true;
     }
 
     const lsRes = git(repoDir, ['ls-remote', '--heads', 'origin']);
     if (lsRes.error || lsRes.status !== 0) {
-      return fail(`git ls-remote failed: ${(lsRes.error?.message || lsRes.stderr || '').trim()}`);
+      return failAfterClaim(`git ls-remote failed: ${gitErr(lsRes)}`);
     }
 
     const remoteBranches = lsRes.stdout
@@ -483,14 +635,17 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
 
     if (opts.branch) {
       if (matching.length > 1 && !matching.includes(opts.branch)) {
-        return fail(`Refused: several branches match issue #${issue}:\n  ${matching.join('\n  ')}\nPass --branch with one of them.`);
+        return failAfterClaim(`Refused: several branches match issue #${issue}:\n  ${matching.join('\n  ')}\nPass --branch with one of them.`);
       }
       if (matching.includes(opts.branch)) {
         targetBranch = opts.branch;
         isNewBranch = false;
       } else if (matching.length === 1) {
-        return fail(`Refused: issue #${issue} already has pushed branch ${matching[0]}, not ${opts.branch}.`);
+        return failAfterClaim(`Refused: issue #${issue} already has pushed branch ${matching[0]}, not ${opts.branch}.`);
       } else {
+        if (!matcher.test(opts.branch)) {
+          return failAfterClaim(`Refused: new branch name ${opts.branch} does not match branch_pattern (${config.branchPattern}).`);
+        }
         targetBranch = opts.branch;
         isNewBranch = true;
       }
@@ -513,43 +668,95 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
       targetBranch = matching[0];
       isNewBranch = false;
     } else {
-      return fail(`Refused: several branches match issue #${issue}:\n  ${matching.join('\n  ')}\nRe-run with --branch <name>.`);
+      return failAfterClaim(`Refused: several branches match issue #${issue}:\n  ${matching.join('\n  ')}\nRe-run with --branch <name>.`);
+    }
+
+    if (targetBranch === config.workingBranch || targetBranch === config.releaseBranch) {
+      return failAfterClaim(`Refused: branch ${targetBranch} is the working branch (${config.workingBranch}) or release branch (${config.releaseBranch}).`);
     }
 
     const checkRef = git(repoDir, ['check-ref-format', '--branch', targetBranch]);
     if (checkRef.status !== 0) {
-      return fail(`Invalid branch name: ${targetBranch}`);
+      return failAfterClaim(`Invalid branch name: ${targetBranch}`);
     }
 
     // 5. Refuse if the branch is checked out in another worktree
     const elsewhere = worktrees.find((w) => w.branch === `refs/heads/${targetBranch}`);
     if (elsewhere) {
-      return fail(`Refused: branch ${targetBranch} is already checked out at ${elsewhere.worktree}.`);
+      const missingNote = fs.existsSync(elsewhere.worktree)
+        ? ''
+        : ' Its folder is gone; run git worktree prune if it was deleted.';
+      return failAfterClaim(`Refused: branch ${targetBranch} is already checked out at ${elsewhere.worktree}.${missingNote}`);
+    }
+
+    if (isNewBranch) {
+      const localRes = git(repoDir, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']);
+      if (!localRes.error && localRes.status === 0) {
+        const unpushedLocal = localRes.stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter((name) => name && matcher.test(name) && !remoteBranches.includes(name));
+        if (unpushedLocal.length > 0) {
+          err(`Note: unpushed local branch${unpushedLocal.length > 1 ? 'es' : ''} already exist${unpushedLocal.length > 1 ? '' : 's'} for issue #${issue}: ${unpushedLocal.join(', ')}.`);
+        }
+      }
     }
 
     const refExists = (ref) => git(repoDir, ['show-ref', '--verify', '--quiet', ref]).status === 0;
     const ensureRemoteTrackingRef = (branch) => {
       const tracking = `refs/remotes/origin/${branch}`;
       if (!refExists(tracking)) {
-        const f = git(repoDir, ['fetch', 'origin', `refs/heads/${branch}:${tracking}`]);
+        const f = git(repoDir, ['fetch', '--no-write-fetch-head', 'origin', `refs/heads/${branch}:${tracking}`]);
         if (f.error || f.status !== 0) {
-          return fail(`Could not fetch origin/${branch}: ${(f.error?.message || f.stderr || '').trim()}`);
+          return failAfterClaim(`Could not fetch origin/${branch}: ${gitErr(f)}`);
         }
       }
       return 0;
     };
 
     if (refExists(`refs/heads/${targetBranch}`)) {
+      if (!isNewBranch) {
+        if (ensureRemoteTrackingRef(targetBranch) !== 0) return 1;
+        const localShaRes = git(repoDir, ['rev-parse', `refs/heads/${targetBranch}`]);
+        const originShaRes = git(repoDir, ['rev-parse', `refs/remotes/origin/${targetBranch}`]);
+        if (localShaRes.error || localShaRes.status !== 0 || originShaRes.error || originShaRes.status !== 0) {
+          return failAfterClaim(`Could not compare ${targetBranch} with origin/${targetBranch}.`);
+        }
+        const localSha = localShaRes.stdout.trim();
+        const originSha = originShaRes.stdout.trim();
+        if (localSha !== originSha) {
+          const behindRes = git(repoDir, ['merge-base', '--is-ancestor', localSha, originSha]);
+          if (behindRes.error || (behindRes.status !== 0 && behindRes.status !== 1)) {
+            return failAfterClaim(`Could not compare ${targetBranch} with origin/${targetBranch}: ${gitErr(behindRes)}`);
+          }
+          if (behindRes.status === 0) {
+            const updateRes = git(repoDir, ['update-ref', `refs/heads/${targetBranch}`, originSha, localSha]);
+            if (updateRes.error || updateRes.status !== 0) {
+              return failAfterClaim(`Could not fast-forward local branch ${targetBranch} to origin/${targetBranch}: ${gitErr(updateRes)}`);
+            }
+          } else {
+            const aheadRes = git(repoDir, ['merge-base', '--is-ancestor', originSha, localSha]);
+            if (aheadRes.error || (aheadRes.status !== 0 && aheadRes.status !== 1)) {
+              return failAfterClaim(`Could not compare ${targetBranch} with origin/${targetBranch}: ${gitErr(aheadRes)}`);
+            }
+            if (aheadRes.status === 0) {
+              err(`Note: local branch ${targetBranch} is ahead of origin/${targetBranch} and has commits that are not pushed; using it as it is.`);
+            } else {
+              return failAfterClaim(`Refused: local branch ${targetBranch} (${localSha}) has parted from origin/${targetBranch} (${originSha}).`);
+            }
+          }
+        }
+      }
       const addRes = git(repoDir, ['worktree', 'add', worktreePath, targetBranch]);
       if (addRes.error || addRes.status !== 0) {
-        return fail(`Could not create worktree at ${worktreePath}: ${(addRes.error?.message || addRes.stderr || '').trim()}`);
+        return failAfterClaim(`Could not create worktree at ${worktreePath}: ${gitErr(addRes)}`);
       }
     } else {
       const baseBranch = isNewBranch ? config.workingBranch : targetBranch;
       if (ensureRemoteTrackingRef(baseBranch) !== 0) return 1;
       const addRes = git(repoDir, ['worktree', 'add', '-b', targetBranch, worktreePath, `refs/remotes/origin/${baseBranch}`]);
       if (addRes.error || addRes.status !== 0) {
-        return fail(`Could not create worktree at ${worktreePath}: ${(addRes.error?.message || addRes.stderr || '').trim()}`);
+        return failAfterClaim(`Could not create worktree at ${worktreePath}: ${gitErr(addRes)}`);
       }
     }
     isNewWorktree = true;
@@ -558,7 +765,7 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
     const setRemote = git(worktreePath, ['config', `branch.${targetBranch}.remote`, 'origin']);
     const setMerge = git(worktreePath, ['config', `branch.${targetBranch}.merge`, `refs/heads/${targetBranch}`]);
     if (setRemote.status !== 0 || setMerge.status !== 0) {
-      return fail(`Could not configure upstream tracking for ${targetBranch}.`);
+      return failAfterClaim(`Could not configure upstream tracking for ${targetBranch}.`);
     }
   }
 
@@ -567,7 +774,7 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   // 7. Write fleet-env inside the worktree's own git directory
   const wtGitDirRes = git(worktreePath, ['rev-parse', '--git-dir']);
   if (wtGitDirRes.error || wtGitDirRes.status !== 0) {
-    return fail(`Could not locate git directory for ${worktreePath}.`);
+    return failAfterClaim(`Could not locate git directory for ${worktreePath}.`);
   }
   const wtGitDir = path.resolve(worktreePath, wtGitDirRes.stdout.trim());
   const fleetEnvPath = path.join(wtGitDir, 'fleet-env');
@@ -577,12 +784,23 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   }
   err(`Slot environment: ${fleetEnvPath}`);
 
+  const setupMarkerPath = path.join(wtGitDir, SETUP_MARKER_FILE);
+  if (!isNewWorktree && fs.existsSync(setupMarkerPath)) {
+    const savedCmd = config.setupCommand || fs.readFileSync(setupMarkerPath, 'utf8').trim();
+    err(`Note: setup_command did not finish in ${worktreePath}. Run it there with the slot environment from ${fleetEnvPath}:`);
+    if (savedCmd) err(`  ${savedCmd}`);
+    err(`Then remove ${setupMarkerPath}.`);
+  }
+
   if (isNewWorktree && config.setupCommand) {
+    fs.writeFileSync(setupMarkerPath, `${config.setupCommand}\n`, 'utf8');
     const setupRes = runShell(config.setupCommand, {
       cwd: worktreePath,
       env: { ...env, ...slot.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 2, 2],
       encoding: 'utf8',
+      timeout: 0,
+      maxBuffer: Infinity,
     });
     if (setupRes.stdout) stderr.write(setupRes.stdout);
     if (setupRes.stderr) stderr.write(setupRes.stderr);
@@ -592,10 +810,26 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
       stdout.write(`${worktreePath}\n`);
       return 1;
     }
+    fs.rmSync(setupMarkerPath, { force: true });
   }
 
   // Optional --attach via tmux
   if (opts.attach) {
+    const verRes = run('tmux', ['-V'], { cwd: worktreePath, env });
+    if (verRes.error && verRes.error.code === 'ENOENT') {
+      err('tmux is not installed. Ask the administrator to install the tmux package (for example: sudo apt install tmux).');
+      stdout.write(`${worktreePath}\n`);
+      return 3;
+    }
+    if (!verRes.error && verRes.status === 0) {
+      const ver = parseTmuxVersion(verRes.stdout || verRes.stderr);
+      if (ver && !isTmuxAtLeast(ver, 3, 2)) {
+        err(`tmux ${ver.raw || 'older than 3.2'} is too old. --attach needs tmux 3.2 or later (new-session -e).`);
+        stdout.write(`${worktreePath}\n`);
+        return 3;
+      }
+    }
+
     const sessionName = `${repoName}-${issue}`;
     const tmuxArgs = [
       'new-session',
@@ -606,7 +840,7 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
       '-e', `FLEET_PORT_BASE=${slot.env.FLEET_PORT_BASE}`,
       '-e', `FLEET_DB_SUFFIX=${slot.env.FLEET_DB_SUFFIX}`,
     ];
-    const tmuxRes = run('tmux', tmuxArgs, { cwd: worktreePath, env, stdio: 'inherit' });
+    const tmuxRes = run('tmux', tmuxArgs, { cwd: worktreePath, env, stdio: 'inherit', timeout: 0 });
     if (tmuxRes.error && tmuxRes.error.code === 'ENOENT') {
       err('tmux is not installed. Ask the administrator to install the tmux package (for example: sudo apt install tmux).');
       stdout.write(`${worktreePath}\n`);
@@ -628,4 +862,4 @@ if (require.main === module) {
   process.exitCode = workOn();
 }
 
-module.exports = { workOn, parseDeliveryYml, slugify, branchMatcher };
+module.exports = { workOn, parseDeliveryYml, slugify, branchMatcher, parseTmuxVersion, isTmuxAtLeast, defaultRun, defaultRunShell };

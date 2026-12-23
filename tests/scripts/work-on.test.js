@@ -79,6 +79,8 @@ function makeFakeGh(initial = {}) {
       assignees: (initial.assignees ?? []).map((login) => (typeof login === 'string' ? { login } : login)),
     },
     raceAssignee: initial.raceAssignee ?? null,
+    removeFails: initial.removeFails ?? false,
+    dropAssigneeAfterAdd: initial.dropAssigneeAfterAdd ?? false,
     calls: [],
     viewCount: 0,
   };
@@ -95,6 +97,9 @@ function makeFakeGh(initial = {}) {
           state.issue.assignees.push({ login: state.raceAssignee });
         }
       }
+      if (state.dropAssigneeAfterAdd && state.viewCount === 2) {
+        state.issue.assignees = state.issue.assignees.filter((a) => a.login !== state.user);
+      }
       return { status: 0, stdout: JSON.stringify(state.issue) + '\n', stderr: '' };
     }
     if (args[0] === 'issue' && args[1] === 'edit') {
@@ -107,6 +112,9 @@ function makeFakeGh(initial = {}) {
       }
       const remIdx = args.indexOf('--remove-assignee');
       if (remIdx >= 0) {
+        if (state.removeFails) {
+          return { status: 1, stdout: '', stderr: 'HTTP 500: remove failed\n' };
+        }
         const login = args[remIdx + 1];
         state.issue.assignees = state.issue.assignees.filter((a) => a.login !== login);
       }
@@ -118,7 +126,7 @@ function makeFakeGh(initial = {}) {
   return { state, handle };
 }
 
-function makeFakeTmux({ missing = false } = {}) {
+function makeFakeTmux({ missing = false, version = 'tmux 3.4' } = {}) {
   const calls = [];
   function handle(args) {
     if (missing) {
@@ -127,15 +135,28 @@ function makeFakeTmux({ missing = false } = {}) {
       return { status: null, stdout: '', stderr: '', error: err };
     }
     calls.push(args);
+    if (args.length === 1 && args[0] === '-V') {
+      return { status: 0, stdout: `${version}\n`, stderr: '' };
+    }
     return { status: 0, stdout: '', stderr: '' };
   }
   return { calls, handle };
 }
 
-function makeRunner({ gh, tmux }) {
+function realPath(p) {
+  if (fs.existsSync(p)) return fs.realpathSync.native(p);
+  const parent = path.dirname(p);
+  return fs.existsSync(parent) ? path.join(fs.realpathSync.native(parent), path.basename(p)) : path.resolve(p);
+}
+
+function makeRunner({ gh, tmux, gitCalls, failFetch }) {
   return (cmd, args, opts) => {
     if (cmd === 'gh') return gh.handle(args);
     if (cmd === 'tmux') return tmux.handle(args);
+    if (cmd === 'git' && gitCalls) gitCalls.push(args);
+    if (cmd === 'git' && failFetch && args.includes('fetch')) {
+      return { status: 128, stdout: '', stderr: failFetch };
+    }
     return spawnSync(cmd, args, { encoding: 'utf8', shell: false, ...opts });
   };
 }
@@ -148,9 +169,10 @@ function pushRemoteBranch(p, branchName, fileName = 'branch.txt', content = 'fro
   git(other, 'add', fileName);
   git(other, 'commit', '-q', '-m', `work on ${branchName}`);
   git(other, 'push', '-q', 'origin', branchName);
+  return other;
 }
 
-function runWorkOn(args, { cwd, gh, tmux, env, getUid } = {}) {
+function runWorkOn(args, { cwd, gh, tmux, env, getUid, run, runShell, gitCalls, failFetch } = {}) {
   const { workOn } = require(workOnPath);
   const stdout = makeBuffer();
   const stderr = makeBuffer();
@@ -161,7 +183,8 @@ function runWorkOn(args, { cwd, gh, tmux, env, getUid } = {}) {
     env: { ...process.env, ...env },
     stdout,
     stderr,
-    run: makeRunner({ gh: usedGh, tmux: usedTmux }),
+    run: run ?? makeRunner({ gh: usedGh, tmux: usedTmux, gitCalls, failFetch }),
+    ...(runShell ? { runShell } : {}),
     ...(getUid ? { getUid } : {}),
   });
   return {
@@ -546,8 +569,10 @@ describe('work-on', () => {
       const r = runWorkOn(['26', '--attach'], { cwd: p.root, tmux });
       assert.equal(r.code, 0, r.stderr);
       const wt = lastLine(r.stdout);
-      assert.equal(tmux.calls.length, 1);
-      const args = tmux.calls[0];
+      const sessions = tmux.calls.filter((c) => c[0] === 'new-session');
+      assert.equal(sessions.length, 1);
+      assert.ok(tmux.calls.some((c) => c.length === 1 && c[0] === '-V'));
+      const args = sessions[0];
       assert.equal(args[0], 'new-session');
       assert.ok(args.includes('-A'));
       assert.deepEqual(args.slice(args.indexOf('-s'), args.indexOf('-s') + 2), ['-s', 'project-26']);
@@ -569,8 +594,9 @@ describe('work-on', () => {
       const r2 = runWorkOn(['26', '--attach'], { cwd: p.root, gh, tmux });
       assert.equal(r1.code, 0, r1.stderr);
       assert.equal(r2.code, 0, r2.stderr);
-      assert.equal(tmux.calls.length, 2);
-      assert.deepEqual(tmux.calls[0], tmux.calls[1]);
+      const sessions = tmux.calls.filter((c) => c[0] === 'new-session');
+      assert.equal(sessions.length, 2);
+      assert.deepEqual(sessions[0], sessions[1]);
     } finally {
       p.cleanup();
     }
@@ -645,6 +671,553 @@ describe('work-on', () => {
         assert.equal(code, 0, stderr.toString());
         assert.equal(lastLine(stdout.toString()), path.join(path.dirname(p.root), 'project-26'));
       }
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('stale_local_branch_behind_fast_forwards', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const other = pushRemoteBranch(p, 'feature/zz-26-stale', 'file.txt', 'v1\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-stale:refs/heads/feature/zz-26-stale');
+      fs.writeFileSync(path.join(other, 'file.txt'), 'v2\n');
+      git(other, 'add', 'file.txt');
+      git(other, 'commit', '-q', '-m', 'second commit');
+      git(other, 'push', '-q', 'origin', 'feature/zz-26-stale');
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 0, r.stderr);
+      const wt = lastLine(r.stdout);
+      assert.equal(realPath(wt), realPath(path.join(path.dirname(p.root), 'project-26')));
+      assert.equal(fs.readFileSync(path.join(wt, 'file.txt'), 'utf8').replace(/\r\n/g, '\n'), 'v2\n');
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('stale_local_branch_ahead_warns_and_keeps', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      pushRemoteBranch(p, 'feature/zz-26-ahead', 'file.txt', 'base\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-ahead:refs/heads/feature/zz-26-ahead');
+      const tempWt = path.join(p.tmp, 'temp-ahead');
+      p.git('worktree', 'add', '-q', tempWt, 'feature/zz-26-ahead');
+      fs.writeFileSync(path.join(tempWt, 'local.txt'), 'unpushed\n');
+      git(tempWt, 'add', 'local.txt');
+      git(tempWt, 'commit', '-q', '-m', 'local commit');
+      p.git('worktree', 'remove', tempWt);
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 0, r.stderr);
+      const wt = lastLine(r.stdout);
+      assert.equal(fs.readFileSync(path.join(wt, 'local.txt'), 'utf8').replace(/\r\n/g, '\n'), 'unpushed\n');
+      assert.match(r.stderr, /not pushed/i);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('stale_local_branch_parted_refuses', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const other = pushRemoteBranch(p, 'feature/zz-26-parted', 'file.txt', 'base\n');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-parted:refs/heads/feature/zz-26-parted');
+      const tempWt = path.join(p.tmp, 'temp-parted');
+      p.git('worktree', 'add', '-q', tempWt, 'feature/zz-26-parted');
+      fs.writeFileSync(path.join(tempWt, 'local.txt'), 'local\n');
+      git(tempWt, 'add', 'local.txt');
+      git(tempWt, 'commit', '-q', '-m', 'local diverge');
+      const localSha = git(tempWt, 'rev-parse', 'HEAD').trim();
+      p.git('worktree', 'remove', tempWt);
+
+      fs.writeFileSync(path.join(other, 'remote.txt'), 'remote\n');
+      git(other, 'add', 'remote.txt');
+      git(other, 'commit', '-q', '-m', 'remote diverge');
+      const originSha = git(other, 'rev-parse', 'HEAD').trim();
+      git(other, 'push', '-q', 'origin', 'feature/zz-26-parted');
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.ok(r.stderr.includes(localSha.slice(0, 7)), `stderr should name local sha ${localSha}: ${r.stderr}`);
+      assert.ok(r.stderr.includes(originSha.slice(0, 7)), `stderr should name origin sha ${originSha}: ${r.stderr}`);
+      assert.match(r.stderr, /stays assigned/i);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('fetches_with_no_write_fetch_head_and_refspec_and_skips_on_return', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const gitCalls = [];
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26', '--initials', 'ab'], { cwd: p.root, gh, gitCalls });
+      assert.equal(first.code, 0, first.stderr);
+      const fetchCall = gitCalls.find((a) => a.includes('fetch'));
+      assert.ok(fetchCall, 'expected a git fetch call');
+      assert.ok(fetchCall.includes('--no-write-fetch-head'), `expected --no-write-fetch-head in ${fetchCall.join(' ')}`);
+      assert.ok(fetchCall.includes('+refs/heads/*:refs/remotes/origin/*'), `expected refspec in ${fetchCall.join(' ')}`);
+      const fetchIdx = gitCalls.indexOf(fetchCall);
+      const lsIdx = gitCalls.findIndex((a) => a.includes('ls-remote'));
+      assert.ok(lsIdx === -1 || fetchIdx < lsIdx, 'fetch must happen before reading remote branches');
+
+      const returnCalls = [];
+      const second = runWorkOn(['26'], { cwd: p.root, gh, gitCalls: returnCalls });
+      assert.equal(second.code, 0, second.stderr);
+      assert.ok(!returnCalls.some((a) => a.includes('fetch')), 'returning to existing worktree must not fetch');
+    } finally {
+      p.cleanup();
+    }
+
+    const p2 = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const r = runWorkOn(['26'], { cwd: p2.root, failFetch: 'fatal: network down\n' });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /network down/);
+      assert.match(r.stderr, /stays assigned/i);
+    } finally {
+      p2.cleanup();
+    }
+  });
+
+  test('common_reads_delivery_from_origin_head_branch', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-user') });
+    try {
+      p.git('add', 'delivery.yml');
+      p.git('commit', '-q', '-m', 'initially disallow server-common');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const commonDir = path.join(p.tmp, 'shared');
+      fs.mkdirSync(commonDir);
+      const commonRepo = path.join(commonDir, 'demo.git');
+      git(commonDir, 'clone', '-q', '--bare', p.remote, commonRepo);
+
+      const content = fs.readFileSync(path.join(p.root, 'delivery.yml'), 'utf8')
+        .replace('work_modes: server-user', 'work_modes: server-common');
+      fs.writeFileSync(path.join(p.root, 'delivery.yml'), content);
+      p.git('add', 'delivery.yml');
+      p.git('commit', '-q', '-m', 'allow server-common on origin');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const r = runWorkOn(['26', '--common', commonRepo, '--initials', 'ab'], { cwd: p.tmp });
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(realPath(lastLine(r.stdout)), realPath(path.join(commonDir, 'demo-26')));
+    } finally {
+      p.cleanup();
+    }
+
+    const p2 = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
+    try {
+      p2.git('rm', '-f', 'delivery.yml');
+      p2.git('commit', '-q', '-m', 'remove delivery.yml');
+      p2.git('push', '-q', 'origin', 'dev');
+      const commonRepo = path.join(p2.tmp, 'missing-delivery.git');
+      git(p2.tmp, 'clone', '-q', '--bare', p2.remote, commonRepo);
+
+      const r = runWorkOn(['26', '--common', commonRepo], { cwd: p2.tmp });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /origin\/dev/);
+    } finally {
+      p2.cleanup();
+    }
+  });
+
+  test('branch_refuses_working_release_and_non_matching_and_pattern_without_issue', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const rDev = runWorkOn(['26', '--branch', 'dev'], { cwd: p.root });
+      assert.equal(rDev.code, 1);
+      assert.equal(rDev.stdout, '');
+      assert.match(rDev.stderr, /working branch|dev/i);
+
+      const rMain = runWorkOn(['26', '--branch', 'main'], { cwd: p.root });
+      assert.equal(rMain.code, 1);
+      assert.equal(rMain.stdout, '');
+      assert.match(rMain.stderr, /release branch|main/i);
+
+      const rBad = runWorkOn(['26', '--branch', 'random-name'], { cwd: p.root });
+      assert.equal(rBad.code, 1);
+      assert.equal(rBad.stdout, '');
+      assert.match(rBad.stderr, /branch_pattern/i);
+    } finally {
+      p.cleanup();
+    }
+
+    const p2 = makeProject({ deliveryExtra: 'branch_pattern: feature/<initials>-<slug>' });
+    try {
+      const rNoIssue = runWorkOn(['26'], { cwd: p2.root });
+      assert.equal(rNoIssue.code, 1);
+      assert.equal(rNoIssue.stdout, '');
+      assert.match(rNoIssue.stderr, /<issue>/);
+    } finally {
+      p2.cleanup();
+    }
+
+    const p3 = makeProject({ deliveryExtra: 'branch_pattern: <slug>' });
+    try {
+      const r = runWorkOn(['26'], { cwd: p3.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /<issue>/);
+    } finally {
+      p3.cleanup();
+    }
+
+    const p4 = makeProject({ deliveryExtra: 'branch_pattern: <slug>-<issue>' });
+    try {
+      // Rewrite working_branch to something matching the pattern so pushed branch equals working_branch.
+      const d = fs.readFileSync(path.join(p4.root, 'delivery.yml'), 'utf8')
+        .replace('working_branch: dev', 'working_branch: dev-26');
+      fs.writeFileSync(path.join(p4.root, 'delivery.yml'), d);
+      p4.git('branch', '-M', 'dev-26');
+      p4.git('push', '-q', 'origin', 'dev-26');
+      const r = runWorkOn(['26'], { cwd: p4.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /working branch|release branch/i);
+    } finally {
+      p4.cleanup();
+    }
+  });
+
+  test('attach_tmux_has_no_timeout_and_checks_version', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const { defaultRun } = require(workOnPath);
+      const gh = makeFakeGh({ user: 'dev1' });
+      const seenTmuxOpts = [];
+      const spySpawn = (cmd, args, opts) => {
+        if (cmd === 'tmux') {
+          if (args.length === 1 && args[0] === '-V') {
+            return { status: 0, stdout: 'tmux 3.4\n', stderr: '' };
+          }
+          seenTmuxOpts.push(opts);
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        return spawnSync(cmd, args, opts);
+      };
+      const run = (cmd, args, opts) => {
+        if (cmd === 'gh') return gh.handle(args);
+        return defaultRun(cmd, args, opts, spySpawn);
+      };
+      const r = runWorkOn(['26', '--attach'], { cwd: p.root, gh, run });
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(seenTmuxOpts.length, 1);
+      assert.ok(!seenTmuxOpts[0].timeout, `tmux must run without timeout, got ${seenTmuxOpts[0].timeout}`);
+      assert.equal(seenTmuxOpts[0].stdio, 'inherit');
+
+      const oldTmux = makeFakeTmux({ version: 'tmux 3.1c' });
+      const rOld = runWorkOn(['26', '--attach'], { cwd: p.root, gh, tmux: oldTmux });
+      assert.equal(rOld.code, 3);
+      assert.match(rOld.stderr, /3\.2/);
+      assert.match(rOld.stderr, /new-session -e/);
+      assert.ok(!oldTmux.calls.some((c) => c[0] === 'new-session'), 'must not start old tmux');
+      assert.equal(realPath(lastLine(rOld.stdout)), realPath(path.join(path.dirname(p.root), 'project-26')));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('setup_command_no_limits_and_stdio_stderr', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery('setup_command: node -e "process.exit(0)"') });
+    try {
+      const { defaultRunShell } = require(workOnPath);
+      const seenOpts = [];
+      const spySpawn = (cmd, opts) => {
+        seenOpts.push({ cmd, opts });
+        return { status: 0, stdout: null, stderr: null };
+      };
+      const runShell = (cmd, opts) => defaultRunShell(cmd, opts, spySpawn);
+      const r = runWorkOn(['26'], { cwd: p.root, runShell });
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(seenOpts.length, 1);
+      assert.ok(!seenOpts[0].opts.timeout, `setup_command must have no timeout, got ${seenOpts[0].opts.timeout}`);
+      assert.equal(seenOpts[0].opts.maxBuffer, Infinity, 'setup_command must have no output limit');
+      assert.deepEqual(seenOpts[0].opts.stdio, ['ignore', 2, 2]);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('branch_matcher_edge_cases', () => {
+    const { branchMatcher } = require(workOnPath);
+    const m = branchMatcher('feature/<initials>-<issue>-<slug>', 26);
+    assert.ok(m.test('feature/ab-26-my_slug.v2'));
+    assert.ok(m.test('feature/a.b-26-slug'));
+    assert.ok(m.test('feature/ab-26'));
+    assert.ok(m.test('feature/ab-26-a2'));
+    assert.ok(!m.test('feature/ab-25-fix-26-thing'));
+    assert.ok(!m.test('feature/ab-126-x'));
+    assert.ok(!m.test('feature/ab-260-x'));
+    assert.ok(!m.test('feature/a/b-26-x'));
+
+    const m2 = branchMatcher('<type>/<initials>-<issue>-<slug>', 26);
+    assert.ok(m2.test('fix/a.b-26-one_two.three'));
+    assert.ok(m2.test('fix/ab-26'));
+    assert.ok(!m2.test('fix-25/ab-26-x'));
+    assert.ok(!m2.test('fix/ab-25-26-x'));
+  });
+
+  test('claim_remove_failure_and_second_read_missing', () => {
+    const p1 = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const gh = makeFakeGh({ user: 'dev1', raceAssignee: 'dev2', removeFails: true });
+      const r = runWorkOn(['26'], { cwd: p1.root, gh });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /dev2/);
+      assert.match(r.stderr, /still assigned|still there/i);
+    } finally {
+      p1.cleanup();
+    }
+
+    const p2 = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const gh = makeFakeGh({ user: 'dev1', dropAssigneeAfterAdd: true });
+      const r = runWorkOn(['26'], { cwd: p2.root, gh });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /dev1/);
+      assert.match(r.stderr, /not.*assigned|does not show/i);
+    } finally {
+      p2.cleanup();
+    }
+  });
+
+  test('returning_another_clone_at_path_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const wt = path.join(path.dirname(p.root), 'project-26');
+      git(p.tmp, 'clone', '-q', p.remote, wt);
+      const beforeEntries = fs.readdirSync(wt).sort();
+      const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /not a worktree|another repository/i);
+      assert.deepEqual(fs.readdirSync(wt).sort(), beforeEntries);
+      assert.ok(!fs.existsSync(path.join(wtGitDir, 'fleet-env')));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('returning_during_rebase_accepted', () => {
+    for (const rebaseDirName of ['rebase-merge', 'rebase-apply']) {
+      const p = makeProject({ deliveryExtra: baseDelivery() });
+      try {
+        const gh = makeFakeGh({ user: 'dev1' });
+        const first = runWorkOn(['26', '--initials', 'ab'], { cwd: p.root, gh });
+        assert.equal(first.code, 0, first.stderr);
+        const wt = lastLine(first.stdout);
+        const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+        const headCommit = git(wt, 'rev-parse', 'HEAD').trim();
+        git(wt, 'checkout', '-q', '--detach', headCommit);
+        const rebaseDir = path.join(wtGitDir, rebaseDirName);
+        fs.mkdirSync(rebaseDir, { recursive: true });
+        fs.writeFileSync(path.join(rebaseDir, 'head-name'), 'refs/heads/feature/ab-26-add-work-on-script\n');
+
+        const second = runWorkOn(['26'], { cwd: p.root, gh });
+        assert.equal(second.code, 0, second.stderr);
+        assert.equal(realPath(lastLine(second.stdout)), realPath(wt));
+      } finally {
+        p.cleanup();
+      }
+    }
+  });
+
+  test('setup_incomplete_marker_reported_without_rerunning', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const countFile = path.join(p.outside, 'setup-count');
+      const countPathPosix = countFile.replace(/\\/g, '/');
+      const cmd = `node -e "const fs=require('fs');const p='${countPathPosix}';const n=(fs.existsSync(p)?Number(fs.readFileSync(p,'utf8')):0)+1;fs.writeFileSync(p,String(n));process.exit(n===1?2:0)"`;
+      fs.appendFileSync(path.join(p.root, 'delivery.yml'), `setup_command: ${cmd}\n`);
+      p.git('add', 'delivery.yml');
+      p.git('commit', '-q', '-m', 'flaky setup');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(first.code, 1);
+      const wt = lastLine(first.stdout);
+      assert.equal(fs.readFileSync(countFile, 'utf8'), '1');
+
+      const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+      const markerPath = path.join(wtGitDir, 'fleet-setup-incomplete');
+      assert.ok(fs.existsSync(markerPath), 'incomplete marker must stay after setup failure');
+
+      const second = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(second.code, 0, second.stderr);
+      assert.equal(realPath(lastLine(second.stdout)), realPath(wt));
+      assert.equal(fs.readFileSync(countFile, 'utf8'), '1', 'setup must not rerun on return');
+      assert.match(second.stderr, /setup.*did not finish/i);
+      assert.match(second.stderr, /fleet-env/);
+      assert.ok(fs.existsSync(markerPath), 'marker must remain until user clears it');
+    } finally {
+      p.cleanup();
+    }
+
+    const pOk = makeProject({ deliveryExtra: baseDelivery('setup_command: node -e "process.exit(0)"') });
+    try {
+      const r = runWorkOn(['26'], { cwd: pOk.root });
+      assert.equal(r.code, 0, r.stderr);
+      const wt = lastLine(r.stdout);
+      const wtGitDir = path.resolve(wt, git(wt, 'rev-parse', '--git-dir').trim());
+      assert.ok(!fs.existsSync(path.join(wtGitDir, 'fleet-setup-incomplete')), 'marker must be removed on success');
+    } finally {
+      pOk.cleanup();
+    }
+  });
+
+  test('small_items_common_labels_claim_prune_dubious_unpushed', () => {
+    // --common refuses worktree, .git folder, subfolder of ordinary repo, subfolder of bare repo
+    const p = makeProject({ deliveryExtra: baseDelivery('work_modes: server-common') });
+    try {
+      fs.mkdirSync(path.join(p.root, 'sub'));
+      p.git('add', 'delivery.yml');
+      p.git('commit', '-q', '-m', 'allow server-common');
+      p.git('push', '-q', 'origin', 'dev');
+      const bareRepo = path.join(p.tmp, 'bare.git');
+      git(p.tmp, 'clone', '-q', '--bare', p.remote, bareRepo);
+      const linkedWt = path.join(p.tmp, 'linked-wt');
+      p.git('worktree', 'add', '-q', '-b', 'tmp-wt', linkedWt);
+
+      for (const badPath of [linkedWt, path.join(p.root, '.git'), path.join(p.root, 'sub'), path.join(bareRepo, 'refs')]) {
+        const r = runWorkOn(['26', '--common', badPath], { cwd: p.tmp });
+        assert.equal(r.code, 1, `expected refusal for --common ${badPath}`);
+        assert.equal(r.stdout, '');
+      }
+    } finally {
+      p.cleanup();
+    }
+
+    const pNormal = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      // Labels case-insensitive
+      for (const [label, pattern] of [['Fleet', /fleet/i], ['NEEDS-DECISION', /needs-decision/i]]) {
+        const gh = makeFakeGh({ labels: [label] });
+        const r = runWorkOn(['26'], { cwd: pNormal.root, gh });
+        assert.equal(r.code, 1, `expected refusal for label ${label}`);
+        assert.equal(r.stdout, '');
+        assert.match(r.stderr, pattern);
+      }
+
+      // Registered worktree whose folder is gone names git worktree prune
+      const goneWt = path.join(path.dirname(pNormal.root), 'project-26');
+      pNormal.git('worktree', 'add', '-q', '-b', 'feature/ab-26-gone', goneWt);
+      fs.rmSync(goneWt, { recursive: true, force: true });
+      const rPrune = runWorkOn(['26'], { cwd: pNormal.root });
+      assert.equal(rPrune.code, 1);
+      assert.match(rPrune.stderr, /git worktree prune/);
+
+      // Clean up pruned worktree, then test unpushed local branch note
+      pNormal.git('worktree', 'prune');
+      const rNew = runWorkOn(['26', '--initials', 'cd'], { cwd: pNormal.root });
+      assert.equal(rNew.code, 0, rNew.stderr);
+      assert.match(rNew.stderr, /feature\/ab-26-gone/);
+
+      // "Not a git repository" shows git's own message
+      const notRepo = runWorkOn(['26'], { cwd: pNormal.outside });
+      assert.equal(notRepo.code, 1);
+      assert.match(notRepo.stderr, /not a git repository/i);
+      assert.match(notRepo.stderr, /fatal:/i);
+    } finally {
+      pNormal.cleanup();
+    }
+  });
+
+  test('folder_owned_by_another_user_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(first.code, 0, first.stderr);
+      const wt = lastLine(first.stdout);
+      const stat = fs.statSync(wt);
+      const second = runWorkOn(['26'], { cwd: p.root, gh, getUid: () => stat.uid + 1 });
+      assert.equal(second.code, 1);
+      assert.equal(second.stdout, '');
+      assert.match(second.stderr, /another user/i);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('branch_checked_out_elsewhere_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      pushRemoteBranch(p, 'feature/zz-26-elsewhere');
+      p.git('fetch', 'origin', 'refs/heads/feature/zz-26-elsewhere:refs/heads/feature/zz-26-elsewhere');
+      const otherWt = path.join(p.tmp, 'other-wt');
+      p.git('worktree', 'add', '-q', otherWt, 'feature/zz-26-elsewhere');
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /already checked out/i);
+      assert.ok(r.stderr.includes('other-wt'));
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('another_branch_in_story_worktree_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const wt = path.join(path.dirname(p.root), 'project-26');
+      p.git('worktree', 'add', '-q', '-b', 'feature/ab-99-wrong-story', wt);
+
+      const r = runWorkOn(['26'], { cwd: p.root });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /another branch|feature\/ab-99-wrong-story/i);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('branch_option_differs_from_existing_worktree_refused', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26', '--initials', 'ab'], { cwd: p.root, gh });
+      assert.equal(first.code, 0, first.stderr);
+
+      const second = runWorkOn(['26', '--branch', 'feature/zz-26-different'], { cwd: p.root, gh });
+      assert.equal(second.code, 1);
+      assert.equal(second.stdout, '');
+      assert.match(second.stderr, /already checked out/i);
+      assert.match(second.stderr, /feature\/zz-26-different/);
+    } finally {
+      p.cleanup();
+    }
+  });
+
+  test('setup_does_not_rerun_on_return', () => {
+    const p = makeProject({ deliveryExtra: baseDelivery() });
+    try {
+      const countFile = path.join(p.outside, 'run-count');
+      const countPathPosix = countFile.replace(/\\/g, '/');
+      const cmd = `node -e "const fs=require('fs');const p='${countPathPosix}';const n=(fs.existsSync(p)?Number(fs.readFileSync(p,'utf8')):0)+1;fs.writeFileSync(p,String(n))"`;
+      fs.appendFileSync(path.join(p.root, 'delivery.yml'), `setup_command: ${cmd}\n`);
+      p.git('add', 'delivery.yml');
+      p.git('commit', '-q', '-m', 'counting setup');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const gh = makeFakeGh({ user: 'dev1' });
+      const first = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(first.code, 0, first.stderr);
+      assert.equal(fs.readFileSync(countFile, 'utf8'), '1');
+
+      const second = runWorkOn(['26'], { cwd: p.root, gh });
+      assert.equal(second.code, 0, second.stderr);
+      assert.equal(fs.readFileSync(countFile, 'utf8'), '1', 'setup must not rerun on return');
     } finally {
       p.cleanup();
     }

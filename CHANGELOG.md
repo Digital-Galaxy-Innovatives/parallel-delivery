@@ -5,14 +5,28 @@
 - **Scripts:** new `fleet-slot.cjs` maps a positive issue number to an isolated slot (`issue % 600`), 20-port range
   (`20000 + slot * 20`, below 32000), and database suffix (`_s<slot>`), printing `FLEET_SLOT`, `FLEET_PORT_BASE` and
   `FLEET_DB_SUFFIX`.
-- **Scripts:** new `work-on.cjs` claims an open story issue (checking `work_modes`, `needs-decision`, `fleet`,
-  assignees, and claim races), fetches and continues matching pushed branches (including `-a<n>` attempts) or creates
-  one, sets up `<repo>-<issue>` beside the main or `--common` repository without resetting existing work, sets upstream
-  for plain `git push` without pushing, writes `fleet-env` inside the worktree's git directory, runs `setup_command`
-  with the slot environment, prints the worktree path alone on stdout, and optionally attaches a `tmux` session.
-- **Scripts:** new `fleet-server.cjs` checks Linux work server prerequisites (`check [--json]`, including a suggested
-  build-runner count and linger status) and prints read-only administrator commands for `user`, `runner`, and `common`
-  with strict name validation and placeholder tokens only. There is no `monitor` command yet.
+- **Scripts:** new `work-on.cjs` claims an open story issue (checking `work_modes`, `needs-decision`, `fleet`
+  case-insensitively, assignees, claim races, and verifying the assignment after claiming), fetches with
+  `--no-write-fetch-head origin "+refs/heads/*:refs/remotes/origin/*"` before reading branches (skipping fetch when
+  returning to an existing worktree), reads `delivery.yml` from `origin/<HEAD branch>` with `--common` (refusing paths
+  that are not the top of a repository), refuses `branch_pattern` without `<issue>` and `--branch` values naming the
+  working or release branch or failing the pattern, matches pushed branches with `.` in initials, `_`/`.` in slugs, or
+  no slug (without matching other issues), fast-forwards behind local branches, warns on ahead local branches, refuses
+  parted local branches naming both commits, notes unpushed local branches when starting a new one, verifies a returning
+  worktree's git common directory (accepting detached rebase states via `head-name`) and names `git worktree prune` when
+  a registered folder is gone, says when a claim stays assigned after a later refusal, shows git's own error on
+  "Not a git repository", writes `fleet-env` inside the worktree's git directory, runs `setup_command` with no time or
+  output limit straight to stderr with an incomplete marker left on failure and reported without rerunning on return,
+  prints the worktree path alone on stdout, and optionally attaches a `tmux` session (requiring 3.2+ and no timeout).
+- **Scripts:** new `fleet-server.cjs` checks Linux work server prerequisites (`check [--json]`, warning on `tmux`
+  older than 3.2, with suggested build-runner count and linger status) and prints read-only pasteable administrator
+  commands with strict validation and placeholder tokens only: `user` wraps setup in an idempotent `( set -e; ... )`
+  block that preserves `authorized_keys`; `runner` adds `--number <n>`, uses `<server>-<owner>-<repo>-<kind>-<n>`
+  (lower case, max 64 chars), checks a placeholder archive SHA-256 before unpacking, passes `--no-default-labels`, and
+  refuses `--tools` outside `--kind build`; `common` defaults to group `fleet-common`, refuses administrator groups,
+  restricts `--dir` below `/srv`, `/opt`, `/mnt`, or `/data` with no `.` or `..` segments, creates the folder with mode
+  `3770`, clones without `sudo` using `core.sharedRepository=group`, strips `.git` from repo names (refusing empty
+  names), closes the repo to other accounts, and adds `safe.directory`. There is no `monitor` command yet.
 
 ## 0.9.1 (22 December 2026)
 

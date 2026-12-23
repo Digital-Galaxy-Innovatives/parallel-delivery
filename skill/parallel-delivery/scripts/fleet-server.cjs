@@ -13,6 +13,14 @@ const SERVER_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const TOOL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const REPO_SEG_RE = /^[A-Za-z0-9_.-]+$/;
 const DIR_RE = /^\/[A-Za-z0-9._/-]+$/;
+const NUMBER_RE = /^[1-9][0-9]*$/;
+const DEFAULT_COMMON_GROUP = 'fleet-common';
+const ALLOWED_DIR_ROOTS = ['/srv/', '/opt/', '/mnt/', '/data/'];
+const REFUSED_GROUPS = new Set([
+  'root', 'sudo', 'admin', 'adm', 'wheel',
+  'docker', 'podman', 'lxd', 'incus',
+  'libvirt', 'kvm', 'disk', 'shadow', 'systemd-journal',
+]);
 
 function usage() {
   return [
@@ -21,7 +29,7 @@ function usage() {
     'Commands (read-only: prints commands for the administrator, changes nothing):',
     '  check [--json]',
     '  user <name>',
-    '  runner --repo <owner/name> --server <name> --kind build|check|supervisor [--tools a,b]',
+    '  runner --repo <owner/name> --server <name> --kind build|check|supervisor [--number <n>] [--tools a,b]',
     '  common <owner/name> [--group <group>] [--dir <folder>]',
     '',
     'There is no monitor command yet: the monitor report-only mode (piece D) does not exist yet.',
@@ -31,6 +39,9 @@ function usage() {
 function validateUserOrGroup(value, label) {
   if (!value || !NAME_RE.test(value)) {
     throw new Error(`Invalid ${label}: ${String(value)}`);
+  }
+  if (label === 'group name' && REFUSED_GROUPS.has(value)) {
+    throw new Error(`Refused ${label} (gives administrator or device rights): ${value}`);
   }
   return value;
 }
@@ -49,6 +60,13 @@ function validateTool(value) {
   return value;
 }
 
+function validateNumber(value) {
+  if (!value || !NUMBER_RE.test(String(value))) {
+    throw new Error(`Invalid runner number (expected positive integer): ${String(value)}`);
+  }
+  return String(value);
+}
+
 function validateRepo(value) {
   if (!value || typeof value !== 'string') {
     throw new Error(`Invalid repository: ${String(value)}`);
@@ -62,17 +80,38 @@ function validateRepo(value) {
       throw new Error(`Invalid repository: ${value}`);
     }
   }
-  return value;
+  const [owner, rawName] = parts;
+  const repoName = rawName.endsWith('.git') ? rawName.slice(0, -4) : rawName;
+  if (!repoName || repoName === '.' || repoName === '..') {
+    throw new Error(`Invalid repository (empty name): ${value}`);
+  }
+  return `${owner}/${repoName}`;
 }
 
 function validateDir(value) {
   if (!value || !DIR_RE.test(value)) {
     throw new Error(`Invalid directory path: ${String(value)}`);
   }
-  if (value.includes('//') || value.split('/').includes('..')) {
+  const segments = value.split('/');
+  if (value.includes('//') || segments.includes('.') || segments.includes('..')) {
     throw new Error(`Invalid directory path: ${value}`);
   }
-  return value.length > 1 && value.endsWith('/') ? value.slice(0, -1) : value;
+  const normalized = value.length > 1 && value.endsWith('/') ? value.slice(0, -1) : value;
+  if (!ALLOWED_DIR_ROOTS.some((root) => normalized.startsWith(root) && normalized.length > root.length)) {
+    throw new Error(`Invalid directory path (must be below /srv, /opt, /mnt or /data): ${value}`);
+  }
+  return normalized;
+}
+
+function parseTmuxVersion(text) {
+  const m = /(?:next-)?(\d+)\.(\d+)/.exec(String(text || ''));
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]), raw: String(text || '').trim() };
+}
+
+function isTmuxAtLeast(version, reqMajor, reqMinor) {
+  if (!version) return true;
+  return version.major > reqMajor || (version.major === reqMajor && version.minor >= reqMinor);
 }
 
 function suggestBuildRunners(totalMemBytes, cpuCount) {
@@ -187,7 +226,13 @@ function checkServer(args, deps) {
   // tmux
   const tmuxRes = run('tmux', ['-V'], { env });
   if (!tmuxRes.error && tmuxRes.status === 0) {
-    add('OK', 'tmux', tmuxRes.stdout.trim() || 'installed');
+    const tmuxOut = (tmuxRes.stdout || tmuxRes.stderr || '').trim();
+    const ver = parseTmuxVersion(tmuxOut);
+    if (ver && !isTmuxAtLeast(ver, 3, 2)) {
+      add('WARN', 'tmux', `${tmuxOut} is older than 3.2 (--attach needs 3.2 for new-session -e)`, 'install tmux 3.2 or later');
+    } else {
+      add('OK', 'tmux', tmuxOut || 'installed');
+    }
   } else {
     add('FAIL', 'tmux', 'tmux is not installed', 'sudo apt install tmux');
   }
@@ -264,12 +309,21 @@ function userCommands(args, stdout) {
   const name = validateUserOrGroup(args[0], 'user name');
   const lines = [
     `# Commands for the administrator (not run). Creates ${name} with no sudo, docker or podman rights.`,
-    `sudo useradd --create-home --shell /bin/bash ${name}`,
-    `sudo chmod 700 /home/${name}`,
-    `sudo install -d -m 700 -o ${name} -g ${name} /home/${name}/.ssh`,
-    `# Replace <path-to-public-key-file> with the user's SSH public key file:`,
-    `sudo install -m 600 -o ${name} -g ${name} <path-to-public-key-file> /home/${name}/.ssh/authorized_keys`,
-    `sudo loginctl enable-linger ${name}`,
+    `# Does nothing if ${name} already exists. To add a second key later:`,
+    `#   sudo tee -a /home/${name}/.ssh/authorized_keys < <path-to-second-key-file> >/dev/null`,
+    `(`,
+    `  set -e`,
+    `  if id -u ${name} >/dev/null 2>&1; then`,
+    `    echo "User ${name} already exists; nothing done."`,
+    `  else`,
+    `    sudo useradd --create-home --shell /bin/bash ${name}`,
+    `    sudo chmod 700 /home/${name}`,
+    `    sudo install -d -m 700 -o ${name} -g ${name} /home/${name}/.ssh`,
+    `    # Replace <path-to-public-key-file> with the user's SSH public key file:`,
+    `    sudo test -e /home/${name}/.ssh/authorized_keys || sudo install -m 600 -o ${name} -g ${name} <path-to-public-key-file> /home/${name}/.ssh/authorized_keys`,
+    `    sudo loginctl enable-linger ${name}`,
+    `  fi`,
+    `)`,
   ];
   stdout.write(lines.join('\n') + '\n');
   return 0;
@@ -279,16 +333,18 @@ function runnerCommands(args, stdout) {
   let repo = null;
   let server = null;
   let kind = null;
-  let toolsRaw = '';
+  let number = '1';
+  let toolsRaw = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === '--repo' || arg === '--server' || arg === '--kind' || arg === '--tools') {
+    if (arg === '--repo' || arg === '--server' || arg === '--kind' || arg === '--number' || arg === '--tools') {
       const value = args[i + 1];
       if (!value || value.startsWith('--')) throw new Error(`Missing value for ${arg}.`);
       if (arg === '--repo') repo = value;
       else if (arg === '--server') server = value;
       else if (arg === '--kind') kind = value;
+      else if (arg === '--number') number = value;
       else if (arg === '--tools') toolsRaw = value;
       i += 1;
     } else {
@@ -297,13 +353,17 @@ function runnerCommands(args, stdout) {
   }
 
   if (!repo || !server || !kind) {
-    throw new Error('Usage: node fleet-server.cjs runner --repo <owner/name> --server <name> --kind build|check|supervisor [--tools a,b]');
+    throw new Error('Usage: node fleet-server.cjs runner --repo <owner/name> --server <name> --kind build|check|supervisor [--number <n>] [--tools a,b]');
   }
 
   const validRepo = validateRepo(repo);
   const validServer = validateServer(server);
+  const validNumber = validateNumber(number);
   if (kind !== 'build' && kind !== 'check' && kind !== 'supervisor') {
     throw new Error(`Invalid runner kind (expected build, check or supervisor): ${kind}`);
+  }
+  if (toolsRaw !== null && kind !== 'build') {
+    throw new Error(`--tools is only allowed with --kind build, not --kind ${kind}.`);
   }
 
   const tools = toolsRaw
@@ -319,31 +379,37 @@ function runnerCommands(args, stdout) {
     labels = ['supervisor'];
   }
 
-  const runnerName = `${validServer}-${kind}`;
+  const [owner, repoName] = validRepo.split('/');
+  const runnerName = `${validServer}-${owner}-${repoName}-${kind}-${validNumber}`.toLowerCase();
+  if (runnerName.length > 64) {
+    throw new Error(`Runner name is ${runnerName.length} characters (maximum 64): ${runnerName}`);
+  }
   const runnerDir = `/home/fleet/actions-runner-${runnerName}`;
   const tokenUrl = `https://github.com/${validRepo}/settings/actions/runners/new`;
 
   const lines = [
-    `WARNING: ${validRepo} MUST be private. Self-hosted runners execute workflow and pull-request code; on a public repository anyone could run arbitrary code on this server.`,
+    `# WARNING: ${validRepo} MUST be private. Self-hosted runners execute workflow and pull-request code; on a public repository anyone could run arbitrary code on this server.`,
     '',
-    `# Get <RUNNER_REGISTRATION_TOKEN> in GitHub at:`,
+    `# Get <RUNNER_REGISTRATION_TOKEN>, <RUNNER_ARCHIVE_URL> and <RUNNER_ARCHIVE_SHA256> in GitHub at:`,
     `#   ${tokenUrl}`,
     `# (Repository Settings -> Actions -> Runners -> New self-hosted runner)`,
     `# Run as an administrator after creating the fleet user.`,
-    `sudo -u fleet mkdir -p ${runnerDir}`,
-    `cd ${runnerDir}`,
-    `# Download and extract the Linux runner archive listed on ${tokenUrl} as user fleet.`,
-    `sudo -u fleet ./config.sh --url https://github.com/${validRepo} --token <RUNNER_REGISTRATION_TOKEN> --name ${runnerName} --labels ${labels.join(',')} --unattended`,
-    `sudo ./svc.sh install fleet`,
-    `sudo ./svc.sh start`,
   ];
+  if (kind === 'build' && tools.length === 0) {
+    lines.push('# Note: no --tools given, so no agent label is set.');
+  }
+  lines.push(
+    `sudo -u fleet -H bash -c 'mkdir -p ${runnerDir} && cd ${runnerDir} && curl -fsSL -o actions-runner.tar.gz <RUNNER_ARCHIVE_URL> && echo "<RUNNER_ARCHIVE_SHA256>  actions-runner.tar.gz" | sha256sum -c - && tar xzf actions-runner.tar.gz && rm -f actions-runner.tar.gz'`,
+    `sudo -u fleet -H bash -c 'cd ${runnerDir} && ./config.sh --url https://github.com/${validRepo} --token <RUNNER_REGISTRATION_TOKEN> --name ${runnerName} --labels ${labels.join(',')} --no-default-labels --unattended'`,
+    `sudo bash -c 'cd ${runnerDir} && ./svc.sh install fleet && ./svc.sh start'`,
+  );
   stdout.write(lines.join('\n') + '\n');
   return 0;
 }
 
 function commonCommands(args, stdout) {
   let repo = null;
-  let group = 'fleet';
+  let group = DEFAULT_COMMON_GROUP;
   let dir = '/srv/fleet';
 
   for (let i = 0; i < args.length; i += 1) {
@@ -370,21 +436,22 @@ function commonCommands(args, stdout) {
   const validRepo = validateRepo(repo);
   const validGroup = validateUserOrGroup(group, 'group name');
   const validDir = validateDir(dir);
-  const rawName = validRepo.split('/')[1];
-  const repoName = rawName.endsWith('.git') ? rawName.slice(0, -4) : rawName;
+  const repoName = validRepo.split('/')[1];
   const repoPath = `${validDir}/${repoName}.git`;
 
   const lines = [
     `# Commands for the administrator (not run). Creates a shared bare repository at ${repoPath}.`,
     `sudo groupadd -f ${validGroup}`,
     `# Add each person who shares the repository: sudo usermod -aG ${validGroup} <user>`,
-    `sudo install -d -m 2775 -g ${validGroup} ${validDir}`,
-    `sudo git clone --bare git@github.com:${validRepo}.git ${repoPath}`,
-    `sudo git -C ${repoPath} config core.sharedRepository group`,
-    `sudo git -C ${repoPath} config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"`,
+    `test -d ${validDir} || sudo install -d -m 3770 -o "$(id -un)" -g ${validGroup} ${validDir}`,
+    `test -d ${repoPath} || git clone --bare -c core.sharedRepository=group git@github.com:${validRepo}.git ${repoPath}`,
+    `git -C ${repoPath} config core.sharedRepository group`,
+    `git -C ${repoPath} config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"`,
     `sudo chgrp -R ${validGroup} ${repoPath}`,
-    `sudo chmod -R g+rwX ${repoPath}`,
+    `sudo chmod -R g+rwX,o-rwx ${repoPath}`,
     `sudo find ${repoPath} -type d -exec chmod g+s {} +`,
+    `# Git needs safe.directory because the people using this repository do not own it.`,
+    `sudo git config --system --add safe.directory ${repoPath}`,
   ];
   stdout.write(lines.join('\n') + '\n');
   return 0;

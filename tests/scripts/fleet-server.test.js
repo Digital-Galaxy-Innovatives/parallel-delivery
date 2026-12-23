@@ -220,22 +220,24 @@ describe('fleet-server', () => {
     assert.equal(build.code, 0, build.stderr);
     assert.equal(build.calls.length, 0);
     const lines = build.stdout.split(/\r?\n/);
-    assert.match(lines[0], /private/i);
+    assert.match(lines[0], /^#.*private/i);
     assert.match(build.stdout, /--labels fleet,server-work-1,agent-claude,agent-codex(?:\s|$)/);
+    assert.match(build.stdout, /--no-default-labels/);
     assert.match(build.stdout, /<RUNNER_REGISTRATION_TOKEN>/);
     assert.match(build.stdout, /https:\/\/github\.com\/acme\/app\/settings\/actions\/runners\/new/);
-    assert.match(build.stdout, /sudo -u fleet \.\/config\.sh/);
-    assert.match(build.stdout, /sudo \.\/svc\.sh install fleet/);
-    assert.match(build.stdout, /sudo \.\/svc\.sh start/);
+    assert.match(build.stdout, /sudo -u fleet -H bash -c 'cd \/home\/fleet\/actions-runner-work-1-acme-app-build-1 && \.\/config\.sh/);
+    assert.match(build.stdout, /sudo bash -c 'cd \/home\/fleet\/actions-runner-work-1-acme-app-build-1 && \.\/svc\.sh install fleet && \.\/svc\.sh start'/);
 
     const check = invoke(['runner', '--repo', 'acme/app', '--server', 'work-1', '--kind', 'check']);
     assert.equal(check.code, 0, check.stderr);
     assert.match(check.stdout, /--labels fleet,server-work-1,fleet-check(?:\s|$)/);
+    assert.match(check.stdout, /--no-default-labels/);
     assert.match(check.stdout, /<RUNNER_REGISTRATION_TOKEN>/);
 
     const sup = invoke(['runner', '--repo', 'acme/app', '--server', 'work-1', '--kind', 'supervisor']);
     assert.equal(sup.code, 0, sup.stderr);
     assert.match(sup.stdout, /--labels supervisor(?:\s|$)/);
+    assert.match(sup.stdout, /--no-default-labels/);
     assert.doesNotMatch(sup.stdout, /--labels .*fleet/);
   });
 
@@ -256,12 +258,145 @@ describe('fleet-server', () => {
     assert.equal(r.code, 0, r.stderr);
     assert.equal(r.calls.length, 0);
     assert.match(r.stdout, /groupadd -f devs/);
-    assert.match(r.stdout, /install -d -m 2775 -g devs \/srv\/shared/);
-    assert.match(r.stdout, /git clone --bare git@github\.com:acme\/app\.git \/srv\/shared\/app\.git/);
+    assert.match(r.stdout, /sudo install -d -m 3770 -o "\$\(id -un\)" -g devs \/srv\/shared/);
+    assert.match(r.stdout, /git clone --bare -c core\.sharedRepository=group git@github\.com:acme\/app\.git \/srv\/shared\/app\.git/);
+    assert.doesNotMatch(r.stdout, /sudo git clone/);
     assert.match(r.stdout, /core\.sharedRepository group/);
     assert.match(r.stdout, /remote\.origin\.fetch/);
-    assert.match(r.stdout, /chmod -R g\+rwX/);
+    assert.match(r.stdout, /chmod -R g\+rwX,o-rwx/);
     assert.match(r.stdout, /chmod g\+s/);
+    assert.match(r.stdout, /sudo git config --system --add safe\.directory \/srv\/shared\/app\.git/);
+  });
+
+  test('common_repeatable_group_modes_non_sudo_clone_safe_directory', () => {
+    const def = invoke(['common', 'acme/app.git']);
+    assert.equal(def.code, 0, def.stderr);
+    assert.match(def.stdout, /groupadd -f fleet-common/);
+    assert.match(def.stdout, /test -d \/srv\/fleet \|\| sudo install -d -m 3770 -o "\$\(id -un\)" -g fleet-common \/srv\/fleet/);
+    assert.match(def.stdout, /git clone --bare -c core\.sharedRepository=group git@github\.com:acme\/app\.git \/srv\/fleet\/app\.git/);
+    assert.doesNotMatch(def.stdout, /app\.git\.git/);
+    assert.match(def.stdout, /#.*do not own/i);
+    assert.match(def.stdout, /sudo git config --system --add safe\.directory \/srv\/fleet\/app\.git/);
+
+    const emptyName = invoke(['common', 'acme/.git']);
+    assert.equal(emptyName.code, 1);
+    assert.equal(emptyName.stdout, '');
+  });
+
+  test('common_dir_and_group_restrictions', () => {
+    const refusedGroups = [
+      'root', 'sudo', 'admin', 'adm', 'wheel',
+      'docker', 'podman', 'lxd', 'incus',
+      'libvirt', 'kvm', 'disk', 'shadow', 'systemd-journal',
+    ];
+    for (const g of refusedGroups) {
+      const r = invoke(['common', 'acme/app', '--group', g]);
+      assert.equal(r.code, 1, `group ${g} must be refused`);
+      assert.equal(r.stdout, '');
+    }
+
+    for (const okDir of ['/srv/repos', '/opt/fleet', '/mnt/work', '/data/shared']) {
+      const r = invoke(['common', 'acme/app', '--dir', okDir]);
+      assert.equal(r.code, 0, `dir ${okDir} should be accepted: ${r.stderr}`);
+    }
+
+    for (const badDir of ['/srv', '/opt', '/mnt', '/data', '/tmp/fleet', '/home/fleet', '/etc/fleet', '/srv2/fleet', '/srv/./fleet', '/srv/a/../b']) {
+      const r = invoke(['common', 'acme/app', '--dir', badDir]);
+      assert.equal(r.code, 1, `dir ${badDir} must be refused`);
+      assert.equal(r.stdout, '');
+    }
+  });
+
+  test('user_idempotent_block_preserves_authorized_keys', () => {
+    const r = invoke(['user', 'bob']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /\(\s*\n\s*set -e/);
+    assert.match(r.stdout, /if id -u bob/);
+    assert.match(r.stdout, /test -e \/home\/bob\/\.ssh\/authorized_keys \|\| sudo install -m 600 -o bob -g bob <path-to-public-key-file> \/home\/bob\/\.ssh\/authorized_keys/);
+    assert.match(r.stdout, /#.*second key/i);
+  });
+
+  test('user_ssh_dir_mode_is_700', () => {
+    const r = invoke(['user', 'bob']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /install -d -m 700 -o bob -g bob \/home\/bob\/\.ssh(?:\s|$)/);
+  });
+
+  test('runner_number_repo_name_pasteable_checksum_labels_tools', () => {
+    const r = invoke(['runner', '--repo', 'Acme/MyApp', '--server', 'srv-1', '--kind', 'build', '--number', '2']);
+    assert.equal(r.code, 0, r.stderr);
+    const lines = r.stdout.split(/\r?\n/);
+    assert.match(lines[0], /^#.*private/i);
+    assert.match(r.stdout, /#.*no agent label/i);
+    assert.match(r.stdout, /--name srv-1-acme-myapp-build-2(?:\s|$)/);
+    assert.match(r.stdout, /\/home\/fleet\/actions-runner-srv-1-acme-myapp-build-2/);
+    assert.match(r.stdout, /<RUNNER_ARCHIVE_URL>/);
+    assert.match(r.stdout, /<RUNNER_ARCHIVE_SHA256>/);
+    const shaIdx = r.stdout.indexOf('sha256sum -c');
+    const tarIdx = r.stdout.indexOf('tar xzf');
+    assert.ok(shaIdx > 0 && tarIdx > shaIdx, 'checksum must be verified before unpacking');
+    assert.match(r.stdout, /sudo -u fleet -H bash -c 'mkdir -p \/home\/fleet\/actions-runner-srv-1-acme-myapp-build-2 && cd \/home\/fleet\/actions-runner-srv-1-acme-myapp-build-2/);
+    assert.match(r.stdout, /--no-default-labels/);
+    assert.match(r.stdout, /sudo bash -c 'cd \/home\/fleet\/actions-runner-srv-1-acme-myapp-build-2 && \.\/svc\.sh install fleet && \.\/svc\.sh start'/);
+
+    const tooLong = invoke(['runner', '--repo', 'averylongownername/averylongrepositorynameforrunnerlimit', '--server', 'work-server-1', '--kind', 'supervisor', '--number', '10']);
+    assert.equal(tooLong.code, 1);
+    assert.equal(tooLong.stdout, '');
+    assert.match(tooLong.stderr, /64/);
+
+    const toolsOnCheck = invoke(['runner', '--repo', 'acme/app', '--server', 's1', '--kind', 'check', '--tools', 'claude']);
+    assert.equal(toolsOnCheck.code, 1);
+    assert.equal(toolsOnCheck.stdout, '');
+
+    const toolsOnSup = invoke(['runner', '--repo', 'acme/app', '--server', 's1', '--kind', 'supervisor', '--tools', 'claude']);
+    assert.equal(toolsOnSup.code, 1);
+    assert.equal(toolsOnSup.stdout, '');
+  });
+
+  test('check_old_tmux_is_warn_with_reason', () => {
+    const r = invoke(['check'], {
+      tools: {
+        git: { status: 0, stdout: 'git version 2.43.0\n', stderr: '' },
+        gh: { status: 0, stdout: 'gh version 2.60.0\n', stderr: '' },
+        tmux: { status: 0, stdout: 'tmux 3.1c\n', stderr: '' },
+        claude: { status: 0, stdout: '1.0.0\n', stderr: '' },
+        codex: { status: 0, stdout: '1.0.0\n', stderr: '' },
+        agy: { status: 0, stdout: '1.0.0\n', stderr: '' },
+      },
+    });
+    assert.equal(r.code, 0, r.stdout);
+    assert.match(r.stdout, /^WARN\s+tmux:.*3\.2.*new-session -e/m);
+  });
+
+  test('check_missing_gh_is_fail', () => {
+    const r = invoke(['check'], {
+      tools: {
+        git: { status: 0, stdout: 'git version 2.43.0\n', stderr: '' },
+        gh: null,
+        tmux: { status: 0, stdout: 'tmux 3.4\n', stderr: '' },
+        claude: { status: 0, stdout: '1.0.0\n', stderr: '' },
+        codex: { status: 0, stdout: '1.0.0\n', stderr: '' },
+        agy: { status: 0, stdout: '1.0.0\n', stderr: '' },
+      },
+    });
+    assert.equal(r.code, 1);
+    assert.match(r.stdout, /^FAIL\s+gh:/m);
+  });
+
+  test('check_linger_not_verified_is_warn', () => {
+    const r = invoke(['check'], {
+      linger: { status: 1, stdout: '', stderr: 'Failed to get user\n' },
+    });
+    assert.equal(r.code, 0, r.stdout);
+    assert.match(r.stdout, /^WARN\s+linger:.*could not verify/im);
+  });
+
+  test('check_low_disk_is_warn', () => {
+    const r = invoke(['check'], {
+      freeDiskBytes: 10 * GB,
+    });
+    assert.equal(r.code, 0, r.stdout);
+    assert.match(r.stdout, /^WARN\s+disk:.*10\.0 GB/m);
   });
 
   test('bad names and options are refused without printing commands', () => {
