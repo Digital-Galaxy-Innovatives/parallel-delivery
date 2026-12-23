@@ -394,7 +394,7 @@ function plan(s, answer) {
     const place = (entry && pick({ only: exactly(entry) })) || pick({ only: allowed });
     if (!place) { notes.push(`The review of #${p.number} waits: no current server has room and allowance for it.`); continue; }
     busy(place.server);
-    actions.push({ type: 'review', pr: p.number, issue: p.story, server: place.server, tool: place.tool, model: place.model,
+    actions.push({ type: 'review', pr: p.number, issue: issue ? p.story : null, server: place.server, tool: place.tool, model: place.model,
       effort: entry?.effort ?? 'medium', runner: runnerOf(place.server), head: p.head, round, tries: tries + 1, account: place.account });
   }
 

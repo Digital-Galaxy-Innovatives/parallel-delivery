@@ -1,0 +1,297 @@
+'use strict';
+// Whole runs of fleet-pass.cjs with a fake gh, fake agent tools and a fake wait-and-merge. Nothing real is called.
+const { test, describe } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const h = require('./fleet-pass-helpers');
+const { startHealthServer, fakeTool } = require('./harness');
+
+const { project, statusBody, marker, ghComment, ghIssue, ghPr, ciRun, cardComment, iso, HOUR, DAY } = h;
+const MARKED = (n) => ghIssue(1, { title: 'Delivery status', comments: n });
+const HEAD = 'b'.repeat(40);
+const passed = { 34: [ghComment(20, `Review: pass at ${HEAD.slice(0, 7)}\n\nnone`)] };
+const startAnswer = (o = {}) => ({ start: [{ issue: 12, brief: 'Build it.', tool: 'codex', model: 'model-b', effort: 'high', reason: 'alone', ...o }] });
+const readyBoard = (o = {}) => ({ issues: [MARKED(1), ghIssue(12, { labels: [{ name: 'agent-ready' }], ...o })] });
+const statusState = (body) => JSON.parse(/^<!-- fleet:status (.*) -->/.exec(body)[1]);
+const statusComment = (state) => ghComment(11, marker('status', { deployedSha: null, deployTriedSha: null, ...state }));
+
+function using(t, opts) {
+  const p = project(opts);
+  t.after(() => p.cleanup());
+  return p;
+}
+
+describe('fleet-pass', { concurrency: 4 }, () => {
+  test('fleet: off exits 0 and calls nothing', async (t) => {
+    const p = using(t, { fleet: 'off' });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(r.stdout, /fleet is off/);
+    assert.equal(p.gh(), '');
+  });
+
+  test('no delivery.yml, or gh not answering, exits 1; --help exits 0', async (t) => {
+    const p = using(t, {});
+    assert.match((await p.run(['--help'])).stdout, /Usage: node fleet-pass\.cjs/);
+    fs.writeFileSync(path.join(p.outside, 'gh-rules.json'), '[]');
+    const down = await p.run();
+    assert.equal(down.code, 1, down.all);
+    fs.rmSync(path.join(p.root, 'delivery.yml'));
+    const none = await p.run();
+    assert.equal(none.code, 1, none.all);
+    assert.match(none.all, /delivery\.yml/);
+  });
+
+  test('a quiet board does nothing', async (t) => {
+    const p = using(t, { board: {} });
+    p.setBoard({ comments: { 1: [cardComment(), statusComment({ deployedSha: p.sha, deployTriedSha: p.sha })] } });
+    const first = await p.run();
+    assert.equal(first.code, 0, first.all);
+    const body = statusBody(p.gh());
+    assert.ok(body, p.gh());
+    p.setBoard({ comments: { 1: [cardComment(), ghComment(11, body)] } });
+    const second = await p.run();
+    assert.equal(second.code, 0, second.all);
+    assert.deepEqual(p.writes(), []);
+    assert.equal(p.read('claude-log') + p.read('merge-log') + p.read('deploy-log'), '');
+  });
+
+  test('a board with no status issue gets one', async (t) => {
+    const p = using(t, { board: { issues: [] } });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.gh(), /api -X POST repos\/\{owner\}\/\{repo\}\/issues -f title=Delivery status/);
+  });
+
+  test('--dry-run writes nothing', async (t) => {
+    const p = using(t, { answer: startAnswer(), board: { ...readyBoard(), comments: passed, prs: [ghPr(34, HEAD), ghPr(35, 'c'.repeat(40))] } });
+    const lock = path.join(p.root, '.git', 'parallel-delivery-check.lock');
+    fs.writeFileSync(lock, '7 999999999 1\n');
+    const r = await p.run(['--dry-run']);
+    assert.equal(r.code, 0, r.all);
+    for (const line of [/would: remove the stale check lock/, /would: deploy/, /would: merge #34/, /would: review #35/, /would: start build for #12/]) {
+      assert.match(r.stdout, line);
+    }
+    assert.deepEqual(p.writes(), []);
+    assert.equal(p.read('merge-log') + p.read('deploy-log'), '');
+    assert.ok(fs.existsSync(lock));
+  });
+
+  test('a whole pass claims, briefs, builds, reviews, merges, deploys and records it', async (t) => {
+    const health = await startHealthServer(200);
+    t.after(health.stop);
+    const p = using(t, { answer: startAnswer({ brief: 'Build the list.' }), settingsExtra: [`health_url: ${health.url}`] });
+    // The first health_url line wins, and makeProject writes an empty one.
+    const yml = path.join(p.root, 'delivery.yml');
+    fs.writeFileSync(yml, fs.readFileSync(yml, 'utf8').replace('health_url:\n', ''));
+    p.setBoard({ ...readyBoard(), comments: passed, prs: [ghPr(34, HEAD), ghPr(35, 'c'.repeat(40))] });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    const log = p.gh();
+    assert.match(log, /api -X POST repos\/\{owner\}\/\{repo\}\/issues\/12\/assignees -f assignees\[\]=fleet-bot/);
+    assert.match(log, /issues\/12\/labels -f labels\[\]=fleet -f labels\[\]=in-progress/);
+    assert.match(log, /issues\/12\/comments -f body=<!-- fleet:brief \{"issue":12,"attempt":1,"kind":"build"/);
+    assert.match(log, /workflow run fleet-build\.yml -f issue=12 -f attempt=1 -f kind=build -f tool=codex -f model=model-b -f effort=high -f runner=\["self-hosted","one"\] -f brief=900 -f branch=feature\/fleet-12-story-12-a1 -f from=dev/);
+    assert.match(log, new RegExp(`workflow run fleet-review\\.yml -f pr=35 -f issue= -f tool=claude -f model=model-a -f effort=medium -f runner=\\["self-hosted","one"\\] -f head=${'c'.repeat(40)} -f round=1`));
+    assert.equal(p.read('merge-log').trim().replace(/\s+/g, ' '), '34 --no-wait --no-check');
+    assert.equal(p.read('deploy-log'), 'deployed\n');
+    const state = statusState(statusBody(log));
+    assert.equal(state.deployedSha, p.sha);
+    assert.ok(state.lastDeployAt > 0 && state.lastMergeAt > 0);
+    assert.equal(state.waits.reviews['35'].tool, 'claude');
+    assert.match(r.stdout, /^merge #34: merged$/m);
+    assert.match(r.stdout, /^deploy [0-9a-f]{7}: passed$/m);
+    assert.doesNotMatch(r.stdout, /Story 12|Do the thing|Build the list/);
+  });
+
+  test('it runs from a project whose package.json says "type": "module"', async (t) => {
+    const p = using(t, { board: {} });
+    fs.writeFileSync(path.join(p.root, 'package.json'), '{ "type": "module" }\n');
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+  });
+
+  test('claim_race_backs_off', async (t) => {
+    const board = readyBoard();
+    board.reread = { 12: ghIssue(12, { assignees: [{ login: 'fleet-bot' }, { login: 'someone' }] }) };
+    const p = using(t, { answer: startAnswer(), board });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.gh(), /api -X DELETE repos\/\{owner\}\/\{repo\}\/issues\/12\/assignees -f assignees\[\]=fleet-bot/);
+    assert.match(p.gh(), /DELETE repos\/\{owner\}\/\{repo\}\/issues\/12\/labels\/fleet/);
+    assert.doesNotMatch(p.gh(), /workflow run|fleet:brief/);
+    assert.match(r.stdout, /#12: someone else claimed it/);
+  });
+
+  test('issue_text_never_reaches_a_shell', async (t) => {
+    const nasty = 'x"; touch pwned-a; $(touch pwned-b) `touch pwned-c` & echo > pwned-d | type nul > pwned-e %PATH%';
+    const p = using(t, { answer: startAnswer({ brief: `Build it. ${nasty}` }), board: readyBoard({ title: nasty, body: nasty }) });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.deepEqual(fs.readdirSync(p.root).filter((f) => f.startsWith('pwned')), []);
+    const args = JSON.parse(p.read('claude-log').split('\n')[0]);
+    assert.deepEqual(args.slice(0, 4), ['-p', '--restricted', '--model', 'model-a']);
+    assert.equal(args.length, 5);
+    assert.ok(args[4].includes(JSON.stringify(nasty)), 'the text reaches the agent whole, as quoted data');
+    assert.match(p.gh(), /-f branch=feature\/fleet-12-x-touch-pwned-a-[a-z0-9-]+-a1 -f from=dev\n/);
+    assert.ok(p.gh().includes(`Build it. ${nasty}`));
+    assert.doesNotMatch(r.stdout, /pwned-[a-e];/);
+  });
+
+  test('the coordinator is asked with the built-in read-only command of its tool, and another tool is refused', async (t) => {
+    const p = using(t, { board: readyBoard(), answer: startAnswer() });
+    const yml = path.join(p.root, 'delivery.yml');
+    const use = (agent) => fs.writeFileSync(yml, fs.readFileSync(yml, 'utf8').replace(/coordinator_agent: .*/, `coordinator_agent: ${agent}`));
+    use('codex:model-b');
+    await p.run(['--dry-run']);
+    assert.deepEqual(JSON.parse(p.read('codex-log').split('\n')[0]).slice(0, 5), ['exec', '--sandbox', 'read-only', '-m', 'model-b']);
+    use('agy:model-c');
+    await p.run(['--dry-run']);
+    assert.deepEqual(JSON.parse(p.read('agy-log').split('\n')[0]).slice(0, 5), ['--mode', 'plan', '--model', 'model-c', '-p']);
+    use('aider:model-d');
+    const r = await p.run(['--dry-run']);
+    assert.equal(r.code, 0, r.all);
+    assert.match(r.stdout, /coordinator_agent aider is not supported: use claude, codex or agy/);
+    assert.doesNotMatch(r.stdout, /start build/);
+  });
+
+  test('coordinator_down_still_merges_and_reviews', async (t) => {
+    const p = using(t, { board: { ...readyBoard(), comments: passed, prs: [ghPr(34, HEAD), ghPr(35, 'c'.repeat(40))] } });
+    const r = await p.run([], { GH_TOKEN: 'ghp_not_a_real_token', FLEET_HUB_TOKEN: 'not-a-real-hub-token' });
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.read('merge-log'), /^34 /);
+    assert.match(p.gh(), /workflow run fleet-review\.yml -f pr=35/);
+    assert.doesNotMatch(p.gh(), /fleet-build/);
+    assert.match(statusBody(p.gh()), /The coordinator gave no usable answer: new stories wait\./);
+    // The agent is given no token.
+    const names = JSON.parse(p.read('claude-env'));
+    assert.deepEqual(names.filter((n) => n === 'GH_TOKEN' || n === 'FLEET_HUB_TOKEN'), []);
+  });
+
+  test('an answer outside the shape is refused and recorded in the status comment', async (t) => {
+    const p = using(t, { board: readyBoard(), answer: startAnswer({ tool: 'other' }) });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.doesNotMatch(p.gh(), /workflow run/);
+    assert.match(statusBody(p.gh()), /### Refused this pass\n- start entry 1:/);
+  });
+
+  test('a lost job is noted and a stale attempt is closed', async (t) => {
+    const brief = (id, o) => ghComment(id, marker('brief', { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev',
+      tool: 'codex', model: 'model-b', effort: 'high', runner: ['self-hosted', 'one'], counts: true, ...o }, 'Build it.'), { created_at: iso(DAY) });
+    const p = using(t, { answer: { retries: [{ issue: 12, again: true, note: 'again' }] } });
+    p.git('push', '-q', 'origin', 'dev:feature/x-12-a1', 'dev:feature/x-12-a2');
+    p.setBoard({
+      issues: [MARKED(1), ghIssue(12, { labels: [{ name: 'fleet' }], assignees: [{ login: 'fleet-bot' }], comments: 2 })],
+      comments: { 12: [brief(100), brief(101, { attempt: 2, branch: 'feature/x-12-a2' })] },
+      prs: [ghPr(34, HEAD, { headRefName: 'feature/x-12-a1' })],
+      jobRuns: [{ id: 5, path: '.github/workflows/fleet-build.yml', display_title: 'fleet-build issue=12 brief=101', status: 'completed', conclusion: 'failure', created_at: iso(HOUR) }],
+    });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.gh(), /pr close 34/);
+    assert.match(p.gh(), /api -X DELETE repos\/\{owner\}\/\{repo\}\/git\/refs\/heads\/feature\/x-12-a1/);
+    // Two counted attempts have been used.
+    assert.match(p.gh(), /issues\/12\/labels -f labels\[\]=needs-attention/);
+    assert.match(p.gh(), /comments -f body=Needs attention: The job failed/);
+    assert.doesNotMatch(p.gh(), /workflow run/);
+  });
+
+  test('two story branches that change one file are told', async (t) => {
+    const p = using(t, {});
+    for (const [branch, file] of [['feature/aa-12-x', 'shared.js'], ['feature/bb-14-y', 'shared.js']]) {
+      p.git('checkout', '-q', '-b', branch, 'dev');
+      fs.writeFileSync(path.join(p.root, file), `${branch}\n`);
+      p.git('add', file);
+      p.git('commit', '-q', '-m', branch);
+      p.git('push', '-q', 'origin', branch);
+      p.git('checkout', '-q', 'dev');
+    }
+    const taken = (n) => ghIssue(n, { assignees: [{ login: 'p' }] });
+    p.setBoard({ issues: [MARKED(1), taken(12), taken(14)] });
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(p.gh(), /issues\/12\/comments -f body=Overlap with #14: both change `shared\.js`/);
+    assert.match(p.gh(), /issues\/14\/comments -f body=Overlap with #12: both change `shared\.js`/);
+    assert.match(p.gh(), /issues\/14\/labels -f labels\[\]=overlap/);
+  });
+
+  test('live_lock_is_left_alone, and a dead one is removed and recorded', async (t) => {
+    const p = using(t, { board: {} });
+    const lock = path.join(p.root, '.git', 'parallel-delivery-check.lock');
+    fs.writeFileSync(lock, `7 ${process.pid} 1\n`);
+    assert.equal((await p.run()).code, 0);
+    assert.ok(fs.existsSync(lock));
+    fs.writeFileSync(lock, '7 999999999 1\n');
+    p.setBoard({});
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.ok(!fs.existsSync(lock));
+    assert.match(statusBody(p.gh()), /A stale check lock \(#7, process 999999999\) was removed/);
+  });
+
+  test('a failed deploy is tried once per commit and put in the status comment', async (t) => {
+    const p = using(t, { board: {} });
+    fs.writeFileSync(path.join(p.root, 'deploy.js'), 'process.exit(1);\n');
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(r.stdout, /^deploy [0-9a-f]{7}: failed$/m);
+    const body = statusBody(p.gh());
+    assert.match(body, /The deploy of [0-9a-f]{7} failed/);
+    assert.equal(statusState(body).deployedSha ?? null, null);
+    p.setBoard({ comments: { 1: [cardComment(), ghComment(11, body)] } });
+    assert.doesNotMatch((await p.run()).stdout, /^deploy /m);
+  });
+
+  test('a refused merge and a workflow that will not start are reported and the pass goes on', async (t) => {
+    const p = using(t, { board: { comments: passed, prs: [ghPr(34, HEAD), ghPr(35, 'c'.repeat(40))], workflowFails: true } });
+    p.write('merge-exit', '1');
+    const r = await p.run();
+    assert.equal(r.code, 0, r.all);
+    assert.match(r.stdout, /^merge #34: refused \(exit 1\)$/m);
+    assert.match(statusBody(p.gh()), /### Refused this pass\n(?:- .*\n)*- merge #34: refused/);
+  });
+
+  test('hub_token_never_printed', async (t) => {
+    const token = 'not-a-real-hub-token-1234';
+    const p = using(t, { board: {} });
+    const hub = await h.startHub(p.outside, 500);
+    t.after(hub.stop);
+    const yml = path.join(p.root, 'delivery.yml');
+    const original = fs.readFileSync(yml, 'utf8');
+    const use = (url) => fs.writeFileSync(yml, `${original}team_hub: ${url}\n`);
+    use(`${hub.url}/`);
+    const r = await p.run([], { FLEET_HUB_TOKEN: token });
+    assert.equal(r.code, 0, r.all);
+    assert.match(r.stdout, /^progress: the hub answered 500$/m);
+    assert.ok(!r.all.includes(token) && !p.gh().includes(token));
+    const sent = JSON.parse(p.read('hub-log').split('\n')[0]);
+    assert.deepEqual([sent.method, sent.url, sent.auth], ['POST', '/api/progress', `Bearer ${token}`]);
+    const body = JSON.parse(sent.body);
+    assert.deepEqual(Object.keys(body), ['ready', 'inProgress', 'inReview', 'overlapping', 'needsDecision', 'needsAttention', 'done',
+      'workingBranchGreen', 'lastMergeAt', 'lastDeployAt']);
+    assert.equal(body.workingBranchGreen, true);
+    assert.equal(body.ready, 0);
+    // A token no header can hold, and a plain http address that is not this machine.
+    const bad = await p.run([], { FLEET_HUB_TOKEN: `${token}\nsecond-line` });
+    assert.ok(!bad.all.includes(token) && !bad.all.includes('second-line'), bad.all);
+    use('http://hub.example.invalid');
+    const plain = await p.run([], { FLEET_HUB_TOKEN: token });
+    assert.match(plain.stdout, /^progress: not sent, team_hub must be an https address$/m);
+    assert.ok(!plain.all.includes(token));
+  });
+});
+
+// By itself: it changes this process's PATH, which the tests above read.
+test('a coordinator that does not answer in time is stopped', async (t) => {
+  const p = using(t, {});
+  p.write('hang', '');
+  const keep = process.env.PATH;
+  process.env.PATH = h.minimalPath(p.bin);
+  t.after(() => { process.env.PATH = keep; });
+  const started = Date.now();
+  const answer = await h.load('coordinator').ask({ tool: 'claude', model: 'model-a' }, 'a prompt', { cwd: p.root, timeoutMs: 3000 });
+  assert.match(answer.error, /did not answer within/);
+  assert.ok(Date.now() - started < 30000);
+});
