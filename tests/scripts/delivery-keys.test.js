@@ -54,6 +54,17 @@ function setup(kind, script, lines, { eol = '\n', scenario = {}, agent = 'fakeok
   return { ...p, run: () => runScript(kind, ARGS[script]?.(kind) ?? [], { root: p.root, bin, script, env }) };
 }
 
+// A file saved as "UTF-8 with BOM" starts with this mark, before the key of its first line.
+const BOM = '\ufeff';
+// For each script: a first line, and what the script prints only when it has read it.
+const FIRST_LINE = {
+  'wait-and-merge': ['review_record: off', /Review record was not checked/],
+  'release-check': ['owner_review_paths: [zz/]', /^(?![^]*No owner_review_paths configured)/],
+  status: ['health_url: http://127.0.0.1:9/', /Test server health: /],
+  usage: ['agents: claude', /^claude unknown/m],
+  preflight: ['check_command: nosuchprogram run', /^FAIL check: .*nosuchprogram/m],
+};
+
 const textLines = (text) => text.split(/\r?\n/).filter(Boolean);
 // What a script says about the key written as `wrote` (spaces included) on this line.
 const refusal = (number, wrote, key) =>
@@ -103,6 +114,19 @@ for (const [script, keys] of Object.entries(SETTINGS)) {
           else assert.deepEqual(textLines(r.stderr), [refusal(at, `${keys[0]} `, keys[0])]);
         });
 
+      scenario('misspelt_first_line_after_a_byte_order_mark_refused', [`${BOM}${keys[0]} : x`, ...GOOD], {}, (r) => {
+        assert.equal(r.code, 1, r.all);
+        if (script === 'preflight') assert.deepEqual(problems(r.stdout), problem('settings', 1, `${keys[0]} `, keys[0]));
+        else assert.deepEqual(textLines(r.stderr), [refusal(1, `${keys[0]} `, keys[0])]);
+      });
+
+      const [first, shows] = FIRST_LINE[script];
+      scenario('first_line_after_a_byte_order_mark_is_read', [BOM + first, ...GOOD.filter((l) => l.split(':')[0] !== first.split(':')[0])],
+        { scenario: { comments: [] } }, (r) => {
+          assert.match(r.stdout, shows, r.all);
+          assert.doesNotMatch(r.all, /is not read/);
+        });
+
       // Lines that hold no setting of the scripts: another key, a comment, an indented line, a value with a colon.
       scenario('normal_spelling_and_other_lines_run', [...GOOD, 'Notes : ours', 'JIRA_KEY: X', `# ${keys[0]} : x`, 'ours:',
         `  ${keys[0]} : x`, `  - ${keys[0]} : x`, `see ${keys[0]} : x`, `note: ${keys[0]} : x`], {}, (r) => {
@@ -145,12 +169,22 @@ for (const kind of ['sh', 'ps1']) {
       });
 
     scenario('preflight refuses a misspelt label name', 'preflight',
-      [...GOOD, 'labels:', '  agent_ready : agent-ready', '# a note', '  Human_Only: human-only', '  needs_decision: needs-decision',
-        'ours:', '  agent_ready : x'], {}, (r) => {
+      [...GOOD, 'labels:', '  agent_ready : agent-ready', '# a note', '  Human_Only: human-only', '  needs_decision\t: needs-decision',
+        'ours:', '  agent_ready : x', 'labels.agent_ready : x'], {}, (r) => {
         assert.equal(r.code, 1, r.all);
         assert.deepEqual(problems(r.stdout), [
           ...problem('settings', GOOD.length + 2, 'agent_ready ', 'agent_ready'),
           ...problem('settings', GOOD.length + 4, 'Human_Only', 'human_only'),
+          ...problem('settings', GOOD.length + 5, 'needs_decision\t', 'needs_decision'),
+        ]);
+      });
+
+    scenario('preflight reads the label names under a misspelt labels line too', 'preflight',
+      [...GOOD, 'Labels :', '  agent_ready : agent-ready'], {}, (r) => {
+        assert.equal(r.code, 1, r.all);
+        assert.deepEqual(problems(r.stdout), [
+          ...problem('settings', GOOD.length + 1, 'Labels ', 'labels'),
+          ...problem('settings', GOOD.length + 2, 'agent_ready ', 'agent_ready'),
         ]);
       });
 

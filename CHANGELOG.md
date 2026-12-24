@@ -3,11 +3,12 @@
 ## Unreleased
 
 - **Scripts:** the bash and PowerShell versions of `wait-and-merge`, `preflight`, `release-check`, `status` and `usage`
-  read the settings in `delivery.yml` alike: `key:` exactly, in small letters. A line that has one of their settings in
-  other letter case or with a space or tab before the colon (`review_record : off`, `REVIEW_RECORD: off`) is refused with
-  its line number and the right spelling; pre-flight reports it as a FAIL and goes on. PowerShell used to read such a
-  line, so `review_record : off` skipped the review there, and bash passed over it without a word. **To do when
-  updating:** run pre-flight, and correct the lines it names.
+  read the settings in `delivery.yml` alike: `key:` exactly. A line that has one of their settings in other letter case
+  or with a space or tab before the colon (`review_record : off`, `REVIEW_RECORD: off`) is refused with its line number
+  and the right spelling; pre-flight reports it as a FAIL and goes on. PowerShell used to read such a line, so
+  `review_record : off` skipped the review there, and bash passed over it without a word. Bash now also reads a setting
+  on the first line of a file saved with a byte order mark, as PowerShell did. **To do when updating:** run pre-flight,
+  and correct the lines it names.
 - **Scripts:** `wait-and-merge` counts a `Review: pass at <commit>` comment only when its author is the repository's
   owner, a member or a collaborator, or the account the script runs as, and says so when only other accounts wrote one.
   Both versions refuse an unknown option, or a second pull request number, before `gh` is called; the bash version used

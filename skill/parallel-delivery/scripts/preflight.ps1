@@ -59,14 +59,14 @@ function Get-Label([string]$Key) {
 }
 # Reports each line that has one of these keys in other letter case or with a space before the colon, and answers whether
 # there was none. A setting is read as "key:" exactly, so such a line would be passed over without a word. The same in
-# every script and its twin. labels.x is the name x under labels:.
+# every script and its twin. labels/x is the name x under labels:.
 function Test-Spelling([string]$Area, [string[]]$Keys) {
   $right = @{}; foreach ($k in $Keys) { $right[$k] = $k }
   $n = 0; $inside = $false; $ok = $true
   foreach ($l in $lines) {
     $n++
-    if ($l -match '^[^ \t#]') { $inside = $l -cmatch '^labels:' }
-    $text = $l -replace '^[ \t]+', ''; $under = if ($text.Length -lt $l.Length) { 'labels.' } else { '' }
+    if ($l -match '^[^ \t#]') { $inside = $l -match '^labels[ \t]*:' }
+    $text = $l -replace '^[ \t]+', ''; $under = if ($text.Length -lt $l.Length) { 'labels/' } else { '' }
     if (($under -and -not $inside) -or $text -cnotmatch '^([A-Za-z0-9_.-]+)[ \t]*:') { continue }
     $key = $text.Substring(0, $text.IndexOf(':')); $want = $right[$under + $Matches[1]]
     if (-not $want -or "$under$key" -ceq $want) { continue }
@@ -86,8 +86,8 @@ $spellingOk = Test-Spelling settings @(
   'project', 'working_branch', 'release_branch', 'release_branch_by', 'check_command', 'setup_command', 'agents',
   'usage_limit', 'preflight_timeout_seconds', 'merge_method', 'checks_timeout_minutes', 'review_record',
   'check_database_prefix', 'check_database_variable', 'check_database_from', 'check_database_drop_command',
-  'check_machine_errors', 'merge_working_branch_by', 'labels', 'labels.agent_ready', 'labels.human_only',
-  'labels.needs_decision', 'owner_review_paths', 'owner_approved_label', 'deploy_command', 'health_url',
+  'check_machine_errors', 'merge_working_branch_by', 'labels', 'labels/agent_ready', 'labels/human_only',
+  'labels/needs_decision', 'owner_review_paths', 'owner_approved_label', 'deploy_command', 'health_url',
   'defect_form')
 $missing = @('working_branch', 'release_branch', 'check_command', 'merge_working_branch_by') | Where-Object { -not (Get-Setting $_) }
 if ($missing) {

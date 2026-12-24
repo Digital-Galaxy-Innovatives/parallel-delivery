@@ -28,14 +28,16 @@ done
 root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not inside a git repository."
 cfg="$root/delivery.yml"
 [ -f "$cfg" ] || die "No delivery.yml at $root: fill it in first (delivery.example.yml)."
-# tr -d '\r': a delivery.yml saved with Windows line endings would otherwise give values ending in a carriage return.
+# delivery.yml without the byte order mark and carriage returns some Windows editors save: the mark would hide the key on
+# the first line, and each value would end in a carriage return.
+settings() { LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$cfg" | tr -d '\r'; }
 # A value that is only a comment (key:   # note) is empty.
-get() { tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/^#.*$//; s/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1; }
+get() { settings | sed -n "s/^$1:[[:space:]]*//p" | sed 's/^#.*$//; s/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1; }
 
 # Names each line that has one of these keys in other letter case or with a space before the colon. A setting is read as
 # "key:" exactly, so such a line would be passed over without a word. The same in every script and its twin.
 misspelt() {
-  tr -d '\r' < "$cfg" | LC_ALL=C awk -v keys="$*" '
+  settings | LC_ALL=C awk -v keys="$*" '
     BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) right[tolower(k[i])] = k[i] }
     match($0, /^[A-Za-z0-9_.-]+[ \t]*:/) {
       key = name = substr($0, 1, RLENGTH - 1); sub(/[ \t]+$/, "", name); name = tolower(name)
@@ -52,8 +54,7 @@ label=$(get owner_approved_label); label=${label:-owner-approved}
 
 owner_paths=()
 in_paths=0
-while IFS= read -r raw || [ -n "$raw" ]; do
-  line=${raw%$'\r'}
+while IFS= read -r line || [ -n "$line" ]; do
   if [ "$in_paths" = 0 ]; then
     case "$line" in
       owner_review_paths:*)
@@ -81,7 +82,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
       [^[:space:]]*) break ;;
     esac
   fi
-done < "$cfg"
+done < <(settings)
 
 if [ "${#owner_paths[@]}" -eq 0 ]; then
   echo "No owner_review_paths configured in delivery.yml: nothing to check."
