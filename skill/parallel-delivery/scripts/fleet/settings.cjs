@@ -3,6 +3,30 @@
 
 const TEXT_KEYS = ['coordinator_agent', 'working_branch', 'release_branch', 'merge_working_branch_by', 'branch_pattern', 'deploy_command',
   'health_url', 'team_hub'];
+// Every setting parse() reads; labels/x is the name x under labels:.
+const KEYS = [...TEXT_KEYS, 'fleet', 'agents', 'fleet_max_attempts', 'fleet_max_review_rounds', 'fleet_card_days',
+  'fleet_job_timeout_minutes', 'overlap_ignore', 'labels', 'labels/agent_ready', 'labels/needs_decision', 'labels/human_only'];
+
+// The lines of delivery.yml without the byte order mark some Windows editors save: it would hide the key on the first line.
+const linesOf = (text) => String(text ?? '').replace(/^\uFEFF/, '').split(/\r\n?|\n/);
+
+// Names each line that has one of these keys in other letter case or with a space before the colon. A setting is read as
+// "key:" exactly, so such a line would be passed over without a word. The same words and rules as in the shell scripts.
+function misspelt(text, keys) {
+  const right = new Map(keys.map((k) => [k.toLowerCase(), k]));
+  const found = [];
+  let inside = false;
+  linesOf(text).forEach((line, i) => {
+    if (/^[^ \t#]/.test(line)) inside = /^labels[ \t]*:/i.test(line);
+    const under = /^[ \t]/.test(line) ? 'labels/' : '';
+    const key = /^[ \t]*([A-Za-z0-9_.-]+[ \t]*):/.exec(line)?.[1];
+    if (key === undefined || (under && !inside)) return;
+    const want = right.get(under + key.trimEnd().toLowerCase());
+    if (want === undefined || under + key === want) return;
+    found.push(`delivery.yml line ${i + 1}: '${key}:' is not read. Write '${want.slice(under.length)}:', in this letter case and with no space before the colon.`);
+  });
+  return found;
+}
 
 function value(lines, key) {
   const line = lines.find((l) => l.startsWith(`${key}:`));
@@ -35,7 +59,7 @@ function labelNames(lines) {
 }
 
 function parse(text) {
-  const lines = String(text).split(/\r?\n/);
+  const lines = linesOf(text);
   const get = (key) => value(lines, key);
   const number = (key, fallback) => (/^\d+$/.test(get(key)) ? Number(get(key)) : fallback);
   const cfg = Object.fromEntries(TEXT_KEYS.map((k) => [k, get(k)]));
@@ -53,4 +77,4 @@ function parse(text) {
   };
 }
 
-module.exports = { parse };
+module.exports = { KEYS, linesOf, misspelt, parse };

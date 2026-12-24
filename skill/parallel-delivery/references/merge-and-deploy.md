@@ -6,8 +6,8 @@
 run from the project root, does the safe sequence below. An option it does not know, or a second number, is refused at
 once with exit `1`, before `gh` is called. So is a `delivery.yml` that has one of the script's settings in other letter
 case or with a space before the colon, such as `REVIEW_RECORD:` or `review_record :`: settings are read as `key:` exactly,
-and the message names the line. `release-check`, `status` and `usage` do the same for theirs, and pre-flight reports
-them all.
+and the message names the line. `release-check`, `status`, `usage`, `fleet-pass`, `work-on` and `fleet-server check` do
+the same for theirs, and pre-flight reports them all.
 
 1. refuses a pull request whose base is not the working branch;
 2. waits for every check, and stops if one fails, none ran, or one is still pending after `checks_timeout_minutes`

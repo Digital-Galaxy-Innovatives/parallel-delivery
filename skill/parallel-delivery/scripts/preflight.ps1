@@ -81,14 +81,16 @@ if (-not (Test-Path $cfg)) {
   Write-Line FAIL settings "no delivery.yml at $root" "copy delivery.example.yml from the skill's folder and fill it in"
   Write-Summary
 }
-# The settings of the other scripts too, so that they are put right before one of those refuses to run.
+# The settings of the other scripts too, the Node programs among them, so that they are put right before one of those
+# refuses to run.
 $spellingOk = Test-Spelling settings @(
   'project', 'working_branch', 'release_branch', 'release_branch_by', 'check_command', 'setup_command', 'agents',
   'usage_limit', 'preflight_timeout_seconds', 'merge_method', 'checks_timeout_minutes', 'review_record',
   'check_database_prefix', 'check_database_variable', 'check_database_from', 'check_database_drop_command',
   'check_machine_errors', 'merge_working_branch_by', 'labels', 'labels/agent_ready', 'labels/human_only',
   'labels/needs_decision', 'owner_review_paths', 'owner_approved_label', 'deploy_command', 'health_url',
-  'defect_form')
+  'defect_form', 'branch_pattern', 'work_modes', 'fleet', 'coordinator_agent', 'team_hub', 'fleet_max_attempts',
+  'fleet_max_review_rounds', 'fleet_card_days', 'fleet_job_timeout_minutes', 'overlap_ignore')
 $missing = @('working_branch', 'release_branch', 'check_command', 'merge_working_branch_by') | Where-Object { -not (Get-Setting $_) }
 if ($missing) {
   Write-Line FAIL settings "delivery.yml leaves empty: $($missing -join ' ')" 'fill them in (delivery.example.yml explains each)'

@@ -35,7 +35,11 @@ async function main(args) {
   const root = top.code === 0 ? top.stdout.trim() : process.cwd();
   const file = path.join(root, 'delivery.yml');
   if (!fs.existsSync(file)) { process.stderr.write('No delivery.yml at the project root: nothing to work from.\n'); return 1; }
-  const cfg = settings.parse(fs.readFileSync(file, 'utf8'));
+  const text = fs.readFileSync(file, 'utf8');
+  // Before fleet: is looked at: "fleet : on" must not read as a fleet that is off.
+  const wrong = settings.misspelt(text, settings.KEYS);
+  if (wrong.length) { process.stderr.write(`${wrong.join('\n')}\n`); return 1; }
+  const cfg = settings.parse(text);
   if (cfg.fleet !== 'on') { say('fleet is off in delivery.yml: nothing done.'); return 0; }
   if (!cfg.working_branch) { process.stderr.write('No working_branch in delivery.yml.\n'); return 1; }
 
