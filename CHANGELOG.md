@@ -21,11 +21,13 @@
   when `merge_working_branch_by` is `coordinator`, and otherwise lists what is ready for a person. Its jobs ask for
   runners labelled `fleet`, `server-<name>` and `agent-<tool>`. One pass at a time runs in a checkout (a file per pass
   in the git directory), and `deploy_command` runs only when the checkout stands at the commit being deployed. It needs `gh`
-  2.48 or later, `wait-and-merge --no-check`, and the `fleet-build.yml` and `fleet-review.yml` workflows.
+  2.48 or later, `wait-and-merge --no-check`, and the `fleet-build.yml` and `fleet-review.yml` workflows. A story
+  branch's checks on the working branch's head commit no longer count as the working branch's.
 - **Fleet workflows:** new `fleet-job.cjs` runs unattended build, review, preflight, and check jobs on self-hosted
   servers, with five matching workflow templates in `skill/parallel-delivery/templates/workflows/` (no default runner
-  labels). It strips workflow tokens from child environments, refuses permission-skipping flags in
-  `agent_command_<tool>`, pushes work periodically, and posts results or server cards.
+  labels). It strips workflow tokens from child environments, refuses the known permission-skipping flags in
+  `agent_command_<tool>` (no list knows every flag, so read this setting yourself), pushes work periodically, and posts
+  results or server cards.
 - **Installers:** `install.sh` and `install.ps1` refuse an unknown option. When `delivery.yml` has `fleet: on`, they
   check for Node 22+ and a private or internal repository (unless `--public-repository-is-safe` /
   `-PublicRepositoryIsSafe` is passed), then call `fleet-workflows.cjs` to install or update unmodified fleet workflows
@@ -44,8 +46,9 @@
   local branches; a `server-common`-only setup; and a branch in use elsewhere or one that has parted from `origin`.
   It never removes or resets anything.
 - **Scripts:** new `fleet-server.cjs` checks a Linux work server (`check`, optional `--json`; warns on `tmux` older
-  than 3.2) and prints administrator commands for `user` and `runner`. It only prints commands, changes nothing
-  itself, and never asks for a token. There is no `monitor` command yet.
+  than 3.2, fails on a `gh` older than 2.48, and says what its capacity line does not count) and prints administrator
+  commands for `user` and `runner` (check runners get their own user, `fleet-check`). It only prints commands, changes
+  nothing itself, and never asks for a token. There is no `monitor` command yet.
 - **Scripts:** pre-flight supports Antigravity (`agy`) with the built-in command `agy --mode auto --model {model} -p`,
   sign-in check `agy login --status` (fix: `agy login`), and model check via `agy models` before probing (also with
   `--quick`; if the list cannot be read or is empty, the probe decides). `usage` reports `unknown` for `agy` and

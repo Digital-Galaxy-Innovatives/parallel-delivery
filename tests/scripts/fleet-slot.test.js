@@ -152,4 +152,45 @@ describe('fleet-slot', () => {
     assert.match(help.stdout, /20000/);
     assert.match(help.stdout, /1024/);
   });
+
+  test('slotFor_check_option_uses_check_slot_ports_and_db_suffix', () => {
+    const { slotFor } = require(scriptPath);
+    assert.deepEqual(slotFor(26, undefined, { check: true }), {
+      slot: 626,
+      portBase: 20530,
+      dbSuffix: '_c26',
+      env: {
+        FLEET_SLOT: '626',
+        FLEET_PORT_BASE: '20530',
+        FLEET_DB_SUFFIX: '_c26',
+      },
+    });
+    assert.deepEqual(slotFor(600, undefined, { check: true }), {
+      slot: 600,
+      portBase: 20010,
+      dbSuffix: '_c0',
+      env: {
+        FLEET_SLOT: '600',
+        FLEET_PORT_BASE: '20010',
+        FLEET_DB_SUFFIX: '_c0',
+      },
+    });
+    // Without the option, nothing changes.
+    assert.deepEqual(slotFor(26, undefined, { check: false }), slotFor(26));
+    assert.deepEqual(slotFor(26), {
+      slot: 26,
+      portBase: 20520,
+      dbSuffix: '_s26',
+      env: {
+        FLEET_SLOT: '26',
+        FLEET_PORT_BASE: '20520',
+        FLEET_DB_SUFFIX: '_s26',
+      },
+    });
+    // Build and check ports split each 20-port slot cleanly: first 10 vs last 10.
+    const build = slotFor(599);
+    const check = slotFor(599, undefined, { check: true });
+    assert.equal(check.portBase - build.portBase, 10);
+    assert.ok(check.portBase + 9 < 32000);
+  });
 });

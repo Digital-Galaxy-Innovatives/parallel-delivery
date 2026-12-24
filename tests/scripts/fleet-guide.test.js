@@ -177,8 +177,9 @@ describe('references/fleet.md matches the repository', () => {
       assert.ok(fs.existsSync(path.join(scriptsDir, name)), `guide names missing script: ${name}`);
     }
 
-    // Workflow files
-    const wfNames = [...new Set([...guide.matchAll(/\b(fleet-[a-z-]+\.yml)\b/g)].map((m) => m[1]))];
+    // Workflow files (excluding fleet-ci.yml, which the guide names as an example of a project's own workflow)
+    const wfNames = [...new Set([...guide.matchAll(/\b(fleet-[a-z-]+\.yml)\b/g)].map((m) => m[1]))]
+      .filter((wf) => wf !== 'fleet-ci.yml');
     assert.ok(wfNames.length >= 4, `expected workflow files named in guide, found: ${wfNames.join(', ')}`);
     for (const wf of wfNames) {
       assert.ok(fs.existsSync(path.join(workflowsDir, wf)), `guide names missing workflow template: ${wf}`);
@@ -242,6 +243,56 @@ describe('references/fleet.md matches the repository', () => {
         assert.deepEqual(meta.inputs, [], `${file} gained workflow_dispatch inputs; document them in references/fleet.md`);
       }
     }
+  });
+
+  test('guide documents trust limits, check rule, slots, tools, kept branches, setup order and runner commands', () => {
+    const guide = read(guidePath);
+    const section = (num) => {
+      const m = new RegExp(`^## ${num}\\. [^\\n]*\\n([\\s\\S]*?)(?=^## \\d+\\. |(?![\\s\\S]))`, 'm').exec(guide);
+      assert.ok(m, `missing section ${num}`);
+      return m[1];
+    };
+
+    // Sections 3 and 13: push-access risk for self-hosted fleet runners.
+    for (const n of [3, 13]) {
+      const s = section(n);
+      assert.match(s, /push a workflow file/i, `section ${n} should warn about pushing workflow files`);
+      assert.match(s, /fleet-check/, `section ${n} should clarify what fleet-check does not stop`);
+      assert.match(s, /trust\s+with\s+the\s+`fleet`\s+account/i, `section ${n} should limit push access to trusted people`);
+    }
+
+    // Section 4: git, Node 22+ and tmux installed before fleet-server.cjs check.
+    const s4 = section(4);
+    assert.ok(s4.indexOf('Node 22+') < s4.indexOf('fleet-server.cjs check'), 'section 4 must install Node 22+ before calling fleet-server.cjs check');
+    assert.match(s4, /clone of the project/i);
+
+    // Section 7: five template names, unlimited push/pull_request, whole command.
+    const s7 = section(7);
+    assert.match(s7, /fleet-ci\.yml/);
+    assert.match(s7, /unlimited/i);
+    assert.match(s7, /branches:\s*\['\*\*'\]/);
+    assert.match(s7, /whole command/i);
+
+    // Section 9: check workflow slot and suffix.
+    const s9 = section(9);
+    assert.match(s9, /600 \+ issue % 600/);
+    assert.match(s9, /_c<slot>/);
+    assert.match(s9, /run number/i);
+
+    // Section 12 and 14: fleet-kept, sudo svc.sh, non-root config.sh remove.
+    const s12 = section(12);
+    assert.match(s12, /fleet-kept\/<issue>-<brief>/);
+    assert.match(s12, /sudo \.\/svc\.sh status/);
+    const s14 = section(14);
+    assert.match(s14, /sudo bash -c 'cd \/home\/<user>\/actions-runner-<name> && \.\/svc\.sh stop'/);
+    assert.match(s14, /sudo -u <user> -H bash -c 'cd \/home\/<user>\/actions-runner-<name> && \.\/config\.sh remove --token <REMOVE_TOKEN>'/);
+
+    // Section 13: tools, agent_command caveat, Claude user settings.
+    const s13 = section(13);
+    assert.match(s13, /only `claude`, `codex` and `agy`/i);
+    assert.match(s13, /no list knows every flag/i);
+    assert.match(s13, /\.claude\/settings\.json/);
+    assert.match(s13, /AGENTS\.md/);
   });
 });
 

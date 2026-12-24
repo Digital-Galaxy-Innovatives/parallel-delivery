@@ -2,6 +2,7 @@
 'use strict';
 // What one fleet job (build, review, preflight or check) does on a work server.
 // Loaded and delivery.yml/usage.sh copied before any branch is switched, so a story branch cannot change what runs.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -14,12 +15,16 @@ const { slotFor } = require('./fleet-slot.cjs');
 
 const REPO = 'repos/{owner}/{repo}';
 const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+// Only these tools can both build and review as fleet jobs; shared by runPreflight and buildAgentCommand.
+const SUPPORTED_TOOLS = ['claude', 'codex', 'agy'];
 const MAX_COMMENT = 60000;
 // One Windows command-line argument holds 32767 characters after quoting.
 const MAX_PROMPT_BYTES = process.platform === 'win32' ? 28000 : 100000;
 const PUSH_INTERVAL_MS = 2 * 60000;
+const CLOSE_GRACE_MS = 5000;
 const FORBIDDEN_AGENT = /(dangerously|skip-permissions|bypasspermissions|yolo|danger-full-access)/i;
-const CONFLICT_MARKER = /^(<{7}|={7}|>{7}|\|{7})(?: |$)/m;
+// Seven or more <, > or | (covers custom conflict-marker-size), or exactly seven = (longer = runs are heading underlines).
+const CONFLICT_MARKER = /^(?:<{7,}|>{7,}|\|{7,}|={7})(?: |$)/m;
 const SHORTEN_NOTE = '\n\n[shortened to fit prompt limit]';
 
 // Same input shapes as board.cjs and fleet-server.cjs.
@@ -127,8 +132,40 @@ function lastLines(text, count) {
 }
 
 function hasConflictMarker(file) {
-  if (!fs.existsSync(file)) return false;
-  return CONFLICT_MARKER.test(readFileSafe(file));
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) return false;
+    return CONFLICT_MARKER.test(fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
+  } catch {
+    return false;
+  }
+}
+
+function diskState(file) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink()) {
+      return `link:${crypto.createHash('sha256').update(fs.readlinkSync(file)).digest('hex')}`;
+    }
+    if (!stat.isFile()) return 'other';
+    return `file:${crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`;
+  } catch {
+    return 'absent';
+  }
+}
+
+function listUnmerged(client) {
+  return client.git('diff', '--name-only', '-z', '--diff-filter=U').split('\0').filter((f) => f.length > 0);
+}
+
+// A list cannot know every tool's flags, so the guide asks the owner to read agent_command_<tool>.
+const FORBIDDEN_ARG = /^(?:-y|--yes|--force|--allow-all.*|--profile(?:=.*)?)$/;
+function findForbiddenArg(args, isCodex = false) {
+  for (const arg of args) {
+    if (FORBIDDEN_AGENT.test(arg) || FORBIDDEN_ARG.test(arg)) return arg;
+    if (isCodex && arg === '-p') return arg;
+  }
+  return null;
 }
 
 function killTree(child) {
@@ -153,6 +190,16 @@ function runCaptured(argv, { cwd, env, timeoutMs, stream = false }) {
     let stdout = '';
     let output = '';
     let timedOut = false;
+    let settled = false;
+    let closeTimer = null;
+    const timer = timeoutMs ? setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs) : null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (closeTimer) clearTimeout(closeTimer);
+      resolve(result);
+    };
     const append = (chunk, isOut) => {
       if (stream) (isOut ? process.stdout : process.stderr).write(chunk);
       if (isOut && stdout.length < 8e6) stdout += chunk;
@@ -160,14 +207,20 @@ function runCaptured(argv, { cwd, env, timeoutMs, stream = false }) {
     };
     child.stdout.setEncoding('utf8').on('data', (d) => append(d, true));
     child.stderr.setEncoding('utf8').on('data', (d) => append(d, false));
-    const timer = timeoutMs ? setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs) : null;
     child.once('error', (e) => {
+      finish({ code: null, stdout, output, error: e.code || 'could not start', timedOut });
+    });
+    child.once('exit', (code) => {
       if (timer) clearTimeout(timer);
-      resolve({ code: null, stdout, output, error: e.code || 'could not start', timedOut });
+      // A background child started by setup_command may keep pipes open; do not kill it or wait past 5s.
+      closeTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish({ code: timedOut ? null : code, stdout, output, timedOut });
+      }, CLOSE_GRACE_MS);
     });
     child.once('close', (code) => {
-      if (timer) clearTimeout(timer);
-      resolve({ code: timedOut ? null : code, stdout, output, timedOut });
+      finish({ code: timedOut ? null : code, stdout, output, timedOut });
     });
   });
 }
@@ -394,28 +447,32 @@ function buildAgentCommand({ mode, tool, model, effort, prompt, cfg }) {
       codex: ['exec', '--sandbox', 'read-only', '-m', model, prompt],
       agy: ['--mode', 'plan', '--model', model, '-p', prompt],
     };
-    if (!Object.hasOwn(readonly, tool)) return { error: `Unknown tool "${tool}" for review.` };
+    if (!SUPPORTED_TOOLS.includes(tool)) return { error: `Unknown tool "${tool}" for review.` };
     const args = readonly[tool];
     const nonPrompt = args.filter((a) => a !== prompt);
-    if (nonPrompt.some((a) => FORBIDDEN_AGENT.test(a))) {
-      return { error: `Refused agent command for ${tool}: it skips permissions or the sandbox.` };
+    const refused = findForbiddenArg(nonPrompt, tool === 'codex');
+    if (refused) {
+      return { error: `Refused agent command for ${tool}: argument "${refused}" skips permissions or the sandbox.` };
     }
     return { argv: [...command(tool), ...args] };
   }
 
   const custom = cfg.agentCommand(tool);
   if (custom) {
-    if (FORBIDDEN_AGENT.test(custom)) {
-      return { error: `Refused agent_command_${tool}: it contains an option that skips permissions or the sandbox.` };
-    }
     const parts = splitTemplate(custom, model, effort);
     if (!parts.length) return { error: `agent_command_${tool} is empty.` };
-    if (parts.some((a) => FORBIDDEN_AGENT.test(a))) {
-      return { error: `Refused agent_command_${tool}: it contains an option that skips permissions or the sandbox.` };
+    const isCodex = tool === 'codex' || path.basename(parts[0]).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase() === 'codex';
+    const refused = findForbiddenArg(parts, isCodex)
+      || (FORBIDDEN_AGENT.test(custom) ? custom.match(FORBIDDEN_AGENT)[0] : null);
+    if (refused) {
+      return { error: `Refused agent_command_${tool}: argument "${refused}" skips permissions or the sandbox.` };
     }
     return { argv: [...command(parts[0]), ...parts.slice(1), prompt] };
   }
 
+  if (!SUPPORTED_TOOLS.includes(tool)) {
+    return { error: `Unknown tool "${tool}" and no agent_command_${tool} in delivery.yml.` };
+  }
   if (tool === 'claude') {
     const allow = [];
     const seen = new Set();
@@ -430,16 +487,21 @@ function buildAgentCommand({ mode, tool, model, effort, prompt, cfg }) {
       'Bash(git commit:*)',
     ]) add(e);
     return {
-      argv: [...command('claude'), '-p', prompt, '--model', model, '--permission-mode', 'acceptEdits', '--allowedTools', ...allow],
+      argv: [
+        ...command('claude'),
+        '-p', prompt,
+        '--model', model,
+        // Ignore hooks and allow rules from a story branch's .claude folder; AGENTS.md is already in the prompt.
+        '--setting-sources', 'user',
+        '--permission-mode', 'acceptEdits',
+        '--allowedTools', ...allow,
+      ],
     };
   }
   if (tool === 'codex') {
     return { argv: [...command('codex'), 'exec', '--sandbox', 'workspace-write', '-m', model, prompt] };
   }
-  if (tool === 'agy') {
-    return { argv: [...command('agy'), '--mode', 'auto', '--model', model, '-p', prompt] };
-  }
-  return { error: `Unknown tool "${tool}" and no agent_command_${tool} in delivery.yml.` };
+  return { argv: [...command('agy'), '--mode', 'auto', '--model', model, '-p', prompt] };
 }
 
 function sameArray(a, b) {
@@ -613,7 +675,7 @@ function formatBuildPrompt({ briefText, issueData, issueBody, agentsMd, branch, 
     `Effort: ${effort}`,
     `Check command: ${checkCommand || 'none'}`,
     '',
-    'Rules: commit after each step, do not push, do not touch another branch.',
+    'Rules: commit after each step, do not push, do not touch another branch. Never amend, rebase or reset, because commits are pushed while you work.',
     'Your last message becomes the pull request\'s text; follow this template:',
     prTemplate,
   );
@@ -734,6 +796,7 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
 
     // For kind update, the job itself merges origin/<working_branch> before any agent runs.
     let conflictFiles = null;
+    let conflictState = null;
     let skipAgent = false;
     if (inputs.kind === 'update') {
       const merge = client.gitResult('merge', '--no-edit', `origin/${cfg.working_branch}`);
@@ -741,15 +804,13 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
         client.git('push', 'origin', inputs.branch);
         skipAgent = true;
       } else {
-        const unmerged = client.git('diff', '--name-only', '--diff-filter=U')
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
+        const unmerged = listUnmerged(client);
         if (!unmerged.length) {
           const first = (merge.stderr || merge.stdout || '').trim().split(/\r?\n/)[0] || `exit ${merge.code}`;
           return { outcome: 'failed', text: `git merge failed: ${first.slice(0, 200)}` };
         }
         conflictFiles = unmerged;
+        conflictState = new Map(unmerged.map((f) => [f, diskState(path.join(root, f))]));
       }
     }
 
@@ -757,6 +818,25 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
       if (conflictFiles && client.gitOk('rev-parse', '--verify', '--quiet', 'MERGE_HEAD')) {
         client.gitOk('merge', '--abort');
       }
+    };
+
+    const keptBranch = `fleet-kept/${inputs.issue}-${inputs.brief}`;
+    const pushOrKeep = () => {
+      const pushed = client.gitResult('push', 'origin', inputs.branch);
+      if (pushed.code === 0) return null;
+      const reason = (pushed.stderr || pushed.stdout || '').trim().split(/\r?\n/)[0] || `exit ${pushed.code}`;
+      const kept = client.gitResult('push', 'origin', `HEAD:refs/heads/${keptBranch}`);
+      if (kept.code === 0) {
+        return {
+          outcome: 'failed',
+          text: `Push to ${inputs.branch} was refused (${reason.slice(0, 200)}). Work was saved on branch ${keptBranch}.`,
+        };
+      }
+      const keptReason = (kept.stderr || kept.stdout || '').trim().split(/\r?\n/)[0] || `exit ${kept.code}`;
+      return {
+        outcome: 'failed',
+        text: `Push to ${inputs.branch} was refused (${reason.slice(0, 200)}). Saving work on branch ${keptBranch} also failed (${keptReason.slice(0, 200)}).`,
+      };
     };
 
     // Step 5: run the agent unattended while pushing new commits periodically (skipped for a clean update merge).
@@ -803,47 +883,70 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
         }
       };
       const interval = pushIntervalMs ?? PUSH_INTERVAL_MS;
-      pushTimer = setInterval(pushIfAhead, interval);
+      // Do not push while a conflict is being solved, or a half-solved merge committed by the agent goes out unjudged.
+      if (!conflictFiles) pushTimer = setInterval(pushIfAhead, interval);
       let agentRes;
       try {
         agentRes = await runLong(built.argv, { cwd: root, env: jobEnv, timeoutMs: left });
       } finally {
-        clearInterval(pushTimer);
+        if (pushTimer) clearInterval(pushTimer);
       }
 
       // Refuse to commit or push if the agent switched away from the story branch.
       const currentBranch = client.git('branch', '--show-current').trim();
       if (currentBranch !== inputs.branch) {
+        const saved = client.gitResult('push', 'origin', `refs/heads/${inputs.branch}:refs/heads/${inputs.branch}`);
+        let note = '';
+        if (saved.code !== 0) {
+          const reason = (saved.stderr || saved.stdout || '').trim().split(/\r?\n/)[0] || `exit ${saved.code}`;
+          note = ` Pushing ${inputs.branch} was refused (${reason.slice(0, 200)}).`;
+        }
         return {
           outcome: 'failed',
-          text: `The agent left branch ${inputs.branch} (now on ${currentBranch || 'detached HEAD'}). Nothing was committed.`,
+          text: `The agent left branch ${inputs.branch} (now on ${currentBranch || 'detached HEAD'}). Nothing was committed.${note}`,
         };
       }
 
-      // Push what is already committed before attempting to commit the rest.
-      client.git('push', 'origin', inputs.branch);
-
       if (conflictFiles) {
         if (agentRes.timedOut) { abortMergeIfActive(); return outOfTime('The agent'); }
-        const remaining = conflictFiles.filter((f) => hasConflictMarker(path.join(root, f)));
-        if (remaining.length) {
+        if (agentRes.code !== 0) {
           abortMergeIfActive();
-          return { outcome: 'failed', text: `Merge conflicts remain in: ${remaining.join(', ')}.` };
+          const after = checkUsage(inputs.tool, inputs.model, usageDir, env, cfg, { checkLimits: false, timeoutMs: timeLeft() });
+          if (after.over) {
+            return { outcome: 'over', text: `Tool ${inputs.tool} hit its usage limit during the run.`, resetAt: after.resetAt };
+          }
+          return { outcome: 'failed', text: `The agent ${inputs.tool} failed (${agentRes.error || `exit ${agentRes.code}`}).` };
         }
+        const stillUnmerged = new Set(listUnmerged(client));
+        const unsolved = conflictFiles.filter((f) => {
+          const fullPath = path.join(root, f);
+          const changedOrStaged = !stillUnmerged.has(f) || diskState(fullPath) !== conflictState.get(f);
+          return !changedOrStaged || hasConflictMarker(fullPath);
+        });
+        if (unsolved.length) {
+          abortMergeIfActive();
+          return { outcome: 'failed', text: `Merge conflicts remain in: ${unsolved.join(', ')}.` };
+        }
+        // No first push here: an unjudged merge must not go out; pushOrKeep saves the committed merge.
         const dirty = client.git('status', '--porcelain').trim();
         const merging = client.gitOk('rev-parse', '--verify', '--quiet', 'MERGE_HEAD');
         if (merging || dirty) {
           client.git('add', '-A');
           client.git('commit', '-m', `Story #${inputs.issue}: merge ${cfg.working_branch}`);
-          client.git('push', 'origin', inputs.branch);
         }
+        const pushFailed = pushOrKeep();
+        if (pushFailed) return pushFailed;
       } else {
+        // Push already-committed work first (ignoring refusal) in case committing the rest fails.
+        client.gitResult('push', 'origin', inputs.branch);
+
         const dirty = client.git('status', '--porcelain').trim();
         if (dirty) {
           client.git('add', '-A');
           client.git('commit', '-m', `Story #${inputs.issue}: ${inputs.kind}`);
-          client.git('push', 'origin', inputs.branch);
         }
+        const pushFailed = pushOrKeep();
+        if (pushFailed) return pushFailed;
       }
 
       if (agentRes.timedOut) return outOfTime('The agent');
@@ -856,19 +959,27 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
         return { outcome: 'failed', text: `The agent ${inputs.tool} failed (${agentRes.error || `exit ${agentRes.code}`}).` };
       }
 
-      const baseRef = inputs.kind === 'build' ? `origin/${inputs.from}` : startSha;
-      const commitCount = Number(client.git('rev-list', '--count', `${baseRef}..HEAD`).trim());
-      if (commitCount <= 0) {
-        const after = checkUsage(inputs.tool, inputs.model, usageDir, env, cfg, { checkLimits: false, timeoutMs: timeLeft() });
-        if (after.over) {
-          return { outcome: 'over', text: `Tool ${inputs.tool} hit its usage limit during the run.`, resetAt: after.resetAt };
+      if (inputs.kind === 'build') {
+        const newCommits = Number(client.git('rev-list', '--count', `${startSha}..HEAD`).trim());
+        const beyondWorking = Number(client.git('rev-list', '--count', `origin/${cfg.working_branch}..HEAD`).trim());
+        if (newCommits <= 0) {
+          const after = checkUsage(inputs.tool, inputs.model, usageDir, env, cfg, { checkLimits: false, timeoutMs: timeLeft() });
+          if (after.over) {
+            return { outcome: 'over', text: `Tool ${inputs.tool} hit its usage limit during the run.`, resetAt: after.resetAt };
+          }
         }
-        return {
-          outcome: 'failed',
-          text: inputs.kind === 'build'
-            ? `No commit beyond ${inputs.from} on branch ${inputs.branch}.`
-            : `No new commit on branch ${inputs.branch}.`,
-        };
+        if (beyondWorking <= 0) {
+          return { outcome: 'failed', text: `No commit beyond ${cfg.working_branch} on branch ${inputs.branch}.` };
+        }
+      } else {
+        const commitCount = Number(client.git('rev-list', '--count', `${startSha}..HEAD`).trim());
+        if (commitCount <= 0) {
+          const after = checkUsage(inputs.tool, inputs.model, usageDir, env, cfg, { checkLimits: false, timeoutMs: timeLeft() });
+          if (after.over) {
+            return { outcome: 'over', text: `Tool ${inputs.tool} hit its usage limit during the run.`, resetAt: after.resetAt };
+          }
+          return { outcome: 'failed', text: `No new commit on branch ${inputs.branch}.` };
+        }
       }
       agentSummary = agentRes.stdout || '';
     }
@@ -1029,7 +1140,12 @@ async function runPreflight({ root, env, inputs, client }) {
   const res = await runCaptured([...command('bash'), preflightScript], { cwd: root, env, stream: true });
   const { tools, skipped } = parsePreflightOutput(res.stdout);
   const cardTools = [];
+  const unsupported = [];
   for (const [tool, models] of tools) {
+    if (!SUPPORTED_TOOLS.includes(tool)) {
+      unsupported.push(tool);
+      continue;
+    }
     const account = inputs.accounts.get(tool) || `${inputs.server}-${tool}`;
     cardTools.push({ tool, models, account });
   }
@@ -1056,6 +1172,10 @@ async function runPreflight({ root, env, inputs, client }) {
   if (skipped.length) {
     lines.push(`Left out (no model listed): ${skipped.join(', ')}.`);
   }
+  if (unsupported.length) {
+    const allowedList = `${SUPPORTED_TOOLS.slice(0, -1).join(', ')} and ${SUPPORTED_TOOLS[SUPPORTED_TOOLS.length - 1]}`;
+    lines.push(`Left out (fleet jobs run only ${allowedList}): ${unsupported.join(', ')}.`);
+  }
   client.postComment(status, lines.join('\n'));
   return 0;
 }
@@ -1069,7 +1189,7 @@ async function runCheck({ root, cfg, env }) {
     process.stderr.write('Refused: no issue number in GITHUB_REF_NAME and no valid GITHUB_RUN_NUMBER.\n');
     return 1;
   }
-  const checkEnv = { ...env, ...slotFor(slotKey).env };
+  const checkEnv = { ...env, ...slotFor(slotKey, undefined, { check: true }).env };
   if (cfg.setupCommand) {
     const setupCode = await runInherit([...command('bash'), '-c', cfg.setupCommand], { cwd: root, env: checkEnv });
     if (setupCode !== 0) return setupCode;

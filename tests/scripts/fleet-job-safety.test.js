@@ -461,4 +461,45 @@ describe('fleet-job', () => {
     assert.match(prompt, /^--- BEGIN ISSUE.*---$/m);
     assert.match(prompt, /^--- END ISSUE ---$/m);
   });
+
+  test('agent_command_refuses_extra_flags_and_allows_prompt_p_for_claude_and_agy', () => {
+    const job = require('../../skill/parallel-delivery/scripts/fleet-job.cjs');
+    const cases = [
+      { tool: 'claude', cmd: 'claude -y --model {model}', bad: '-y' },
+      { tool: 'claude', cmd: 'claude --yes --model {model}', bad: '--yes' },
+      { tool: 'claude', cmd: 'claude --force --model {model}', bad: '--force' },
+      { tool: 'mytool', cmd: 'mytool --allow-all --model {model}', bad: '--allow-all' },
+      { tool: 'mytool', cmd: 'mytool --allow-all-tools --model {model}', bad: '--allow-all-tools' },
+      { tool: 'mytool', cmd: 'mytool --profile prod --model {model}', bad: '--profile' },
+      { tool: 'mytool', cmd: 'mytool --profile=prod --model {model}', bad: '--profile=prod' },
+      { tool: 'codex', cmd: 'codex exec -p work -m {model}', bad: '-p' },
+      { tool: 'claude', cmd: 'codex exec -p work -m {model}', bad: '-p' },
+    ];
+    for (const c of cases) {
+      const cfg = job.parseConfig(`working_branch: dev\nagent_command_${c.tool}: ${c.cmd}\n`);
+      const res = job.buildAgentCommand({ mode: 'build', tool: c.tool, model: 'm1', effort: 'high', prompt: 'GO', cfg });
+      assert.ok(res.error, `expected refusal for ${c.tool}: ${c.cmd}`);
+      assert.ok(res.error.includes(c.bad), `expected error "${res.error}" to name "${c.bad}"`);
+    }
+    // claude and agy use -p for the prompt: stays allowed.
+    for (const tool of ['claude', 'agy']) {
+      const cfg = job.parseConfig(`working_branch: dev\nagent_command_${tool}: ${tool} -p --model {model}\n`);
+      const res = job.buildAgentCommand({ mode: 'build', tool, model: 'm1', effort: 'high', prompt: 'GO', cfg });
+      assert.equal(res.error, undefined, `expected ${tool} -p to stay allowed, got: ${res.error}`);
+    }
+    // Substrings like --profiler or --my-yes are not refused as whole flags.
+    const okCfg = job.parseConfig('working_branch: dev\nagent_command_mytool: mytool --profiler foo --model {model}\n');
+    assert.equal(job.buildAgentCommand({ mode: 'build', tool: 'mytool', model: 'm1', effort: 'high', prompt: 'GO', cfg: okCfg }).error, undefined);
+  });
+
+  test('claude_build_uses_setting_sources_user', () => {
+    const job = require('../../skill/parallel-delivery/scripts/fleet-job.cjs');
+    const cfg = job.parseConfig('working_branch: dev\ncheck_command: npm test\n');
+    const res = job.buildAgentCommand({ mode: 'build', tool: 'claude', model: 'm1', effort: 'high', prompt: 'GO', cfg });
+    assert.equal(res.error, undefined);
+    const idx = res.argv.indexOf('--setting-sources');
+    assert.ok(idx >= 0, `expected --setting-sources in ${res.argv.join(' ')}`);
+    assert.equal(res.argv[idx + 1], 'user');
+    assert.ok(idx < res.argv.indexOf('--allowedTools'), '--setting-sources must precede --allowedTools');
+  });
 });

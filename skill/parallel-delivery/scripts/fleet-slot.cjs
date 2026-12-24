@@ -54,12 +54,15 @@ function resolvePortStart(portStartFile = DEFAULT_PORT_START_FILE) {
   return parsePortStart(firstLine, portStartFile);
 }
 
-function slotFor(issue, portStartFile = DEFAULT_PORT_START_FILE) {
+function slotFor(issue, portStartFile = DEFAULT_PORT_START_FILE, { check = false } = {}) {
   const n = parseIssue(issue);
   const portStart = resolvePortStart(portStartFile);
-  const slot = n % SLOTS;
-  const portBase = portStart + slot * PORT_STRIDE;
-  const dbSuffix = `_s${slot}`;
+  const baseSlot = n % SLOTS;
+  // Of each issue's 20 ports, the first 10 belong to whoever builds and the last 10 to the check workflow,
+  // so both can run at once for the same issue on one server without colliding on ports or databases.
+  const slot = check ? SLOTS + baseSlot : baseSlot;
+  const portBase = portStart + baseSlot * PORT_STRIDE + (check ? 10 : 0);
+  const dbSuffix = check ? `_c${baseSlot}` : `_s${baseSlot}`;
   return {
     slot,
     portBase,

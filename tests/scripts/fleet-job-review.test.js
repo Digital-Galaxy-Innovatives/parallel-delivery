@@ -333,17 +333,46 @@ describe('fleet-job', () => {
 
   test('check_uses_branch_issue_slot_or_run_number', (t) => {
     const p = setupJob(t, {
-      deliveryExtra: 'setup_command: echo setup-slot-$FLEET_SLOT\n',
-      checkCommand: 'echo check-slot-$FLEET_SLOT',
+      deliveryExtra: 'setup_command: echo setup-$FLEET_SLOT-$FLEET_PORT_BASE-$FLEET_DB_SUFFIX\n',
+      checkCommand: 'echo check-$FLEET_SLOT-$FLEET_PORT_BASE-$FLEET_DB_SUFFIX',
     });
     const r1 = p.runCli('check', { GITHUB_REF_NAME: 'feature/sk-42-something', GITHUB_RUN_NUMBER: '7' });
     assert.equal(r1.status, 0, r1.stderr);
-    assert.match(r1.stdout, /setup-slot-42/);
-    assert.match(r1.stdout, /check-slot-42/);
+    assert.match(r1.stdout, /setup-642-20850-_c42/);
+    assert.match(r1.stdout, /check-642-20850-_c42/);
     const r2 = p.runCli('check', { GITHUB_REF_NAME: 'dev', GITHUB_RUN_NUMBER: '7' });
     assert.equal(r2.status, 0, r2.stderr);
-    assert.match(r2.stdout, /setup-slot-7/);
-    assert.match(r2.stdout, /check-slot-7/);
+    assert.match(r2.stdout, /setup-607-20150-_c7/);
+    assert.match(r2.stdout, /check-607-20150-_c7/);
+  });
+
+  test('card_leaves_out_unsupported_tools', (t) => {
+    const preflightOut = [
+      'OK   agent claude:claude-sonnet: installed (1.0), signed in, probe passed',
+      'OK   agent gemini:gemini-2.5: installed (1.0), signed in, probe passed',
+      'OK   agent agy:agy-1: installed (1.0), signed in, probe passed',
+    ].join('\n') + '\n';
+    const p = setupJob(t, {
+      ghState: {
+        openIssues: [{ number: 1, title: 'Delivery status', user: { login: ME }, author_association: 'OWNER', labels: [] }],
+      },
+      bashCfg: { preflightOut, preflightCode: 0 },
+    });
+    const r = p.runCli('preflight', {
+      FLEET_INPUT_SERVER: 'server-one',
+      FLEET_INPUT_JOBS: '4',
+      FLEET_INPUT_ACCOUNTS: '',
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    const m = /^<!-- fleet:card (.*) -->/.exec(posted.body);
+    assert.ok(m, posted.body);
+    const card = JSON.parse(m[1]);
+    assert.deepEqual(card.tools.map((x) => x.tool), ['claude', 'agy']);
+    assert.ok(
+      posted.body.split('\n').includes('Left out (fleet jobs run only claude, codex and agy): gemini.'),
+      `expected exact left-out line in:\n${posted.body}`,
+    );
   });
 });
 
@@ -525,10 +554,16 @@ describe('fleet-job helpers', () => {
     try {
       const f1 = path.join(tmpMarker, 'conflict.txt');
       const f2 = path.join(tmpMarker, 'clean.txt');
+      const f3 = path.join(tmpMarker, 'heading.txt');
+      const f4 = path.join(tmpMarker, 'wide.txt');
       fs.writeFileSync(f1, 'a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> origin/dev\n');
       fs.writeFileSync(f2, 'a\nb\nc\n');
+      fs.writeFileSync(f3, 'Title\n====================\nBody\n');
+      fs.writeFileSync(f4, 'a\n<<<<<<<<<<<<<<<<<<<< HEAD\nb\n');
       assert.equal(job.hasConflictMarker(f1), true);
       assert.equal(job.hasConflictMarker(f2), false);
+      assert.equal(job.hasConflictMarker(f3), false);
+      assert.equal(job.hasConflictMarker(f4), true);
       assert.equal(job.hasConflictMarker(path.join(tmpMarker, 'missing.txt')), false);
     } finally {
       fs.rmSync(tmpMarker, { recursive: true, force: true });

@@ -523,6 +523,14 @@ describe('drift against act.cjs, board.cjs, rules.cjs, fleet-server.cjs', () => 
     }
   });
 
+  test('each template workflow name equals its file name without .yml', () => {
+    for (const name of templateFiles()) {
+      const { doc } = readTemplate(name);
+      const expected = name.replace(/\.yml$/, '');
+      assert.equal(doc.name, expected, `${name}: workflow name must equal ${expected}`);
+    }
+  });
+
   test('fleet-check is read as a working-branch check; the other four are ignored by board.cjs', () => {
     const board = h.load('board');
     for (const name of BOARD_IGNORED_TEMPLATES) {
@@ -534,7 +542,7 @@ describe('drift against act.cjs, board.cjs, rules.cjs, fleet-server.cjs', () => 
         prs: [],
         merged: [],
         head: h.SHA,
-        headRuns: [{ id: 1, name: base, path: `.github/workflows/${name}`, status: 'completed', conclusion: 'failure', event: 'workflow_dispatch' }],
+        headRuns: [{ id: 1, name: base, path: `.github/workflows/${name}`, status: 'completed', conclusion: 'failure', head_branch: 'dev', event: 'workflow_dispatch' }],
         remoteBranches: [],
         lock: null,
         jobRuns: [],
@@ -549,7 +557,7 @@ describe('drift against act.cjs, board.cjs, rules.cjs, fleet-server.cjs', () => 
       prs: [],
       merged: [],
       head: h.SHA,
-      headRuns: [{ id: 2, name: 'fleet-check', path: '.github/workflows/fleet-check.yml', status: 'completed', conclusion: 'failure', event: 'push' }],
+      headRuns: [{ id: 2, name: 'fleet-check', path: '.github/workflows/fleet-check.yml', status: 'completed', conclusion: 'failure', head_branch: 'dev', event: 'push' }],
       remoteBranches: [],
       lock: null,
       jobRuns: [],
@@ -823,14 +831,19 @@ describe('fleet-workflows.cjs', () => {
     const checkCmd = 'npm run check';
     const baseDelivery = (extra = []) => fleetDelivery([`check_command: ${checkCmd}`, ...extra]);
 
-    // Existing workflow triggers on push/pull_request in each form (and with quoted "on" / 'on') holding check_command -> skip.
+    // Existing workflow triggers on unlimited push/pull_request in each form (and with quoted "on" / 'on') holding whole check_command -> skip.
     const matchingWorkflows = [
       ['ci-scalar.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
-      ['ci-list.yml', 'on: [push, workflow_dispatch]\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
-      ['ci-block-list.yml', 'on:\n  - pull_request\n  - workflow_dispatch\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
-      ['ci-map.yaml', 'on:\n  pull_request:\n    branches: [dev]\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
-      ['ci-quoted-double.yml', '"on":\n  push:\n    branches: [dev]\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['ci-list.yml', 'on: [push, workflow_dispatch]\njobs:\n  t:\n    steps:\n      - run: npm ci && npm run check\n'],
+      ['ci-block-list.yml', 'on:\n  - pull_request\n  - workflow_dispatch\njobs:\n  t:\n    steps:\n      - run: npm run check; echo done\n'],
+      ['ci-map.yaml', 'on:\n  pull_request:\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['ci-quoted-double.yml', '"on":\n  push:\n    branches: [\'**\']\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
       ['ci-quoted-single.yml', "'on': [pull_request]\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['ci-block-star.yml', "on:\n  push:\n    branches:\n      - '**'\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['ci-flow-star.yml', "on: { push: { branches: ['**'] }, workflow_dispatch: {} }\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['ci-mixed-one-unlimited.yml', 'on:\n  push:\n    branches: [dev]\n  pull_request:\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['ci-after-longer.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check-links && npm run check\n'],
+      ['fleet-ci.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
     ];
     for (const [file, body] of matchingWorkflows) {
       const p = makeTempRepo({
@@ -845,6 +858,76 @@ describe('fleet-workflows.cjs', () => {
       } finally {
         p.cleanup();
       }
+    }
+
+    // A project's own fleet-ci.yml without check_command still causes "cannot tell".
+    const ownFleetCi = makeTempRepo({
+      delivery: baseDelivery(),
+      extraFiles: { '.github/workflows/fleet-ci.yml': 'on: push\njobs:\n  t:\n    steps:\n      - run: echo hi\n' },
+    });
+    try {
+      const r = runWorkflowsCli([ownFleetCi.root], { bin: ownFleetCi.bin });
+      assert.equal(r.code, 1, r.all);
+      assert.equal(
+        r.stderr.trim(),
+        'Workflow(s) that start on push or pull_request, but do not clearly run check_command from delivery.yml on every one: fleet-ci.yml. ' +
+        'Cannot tell whether to install fleet-check.yml; set fleet_check_workflow: own or fleet in delivery.yml.',
+      );
+      assert.equal(Object.hasOwn(installedWorkflows(ownFleetCi.root), 'fleet-build.yml'), false, 'must stop before writing');
+    } finally {
+      ownFleetCi.cleanup();
+    }
+
+    // Limited or unclear push/pull_request triggers, or partial command matches, are "cannot tell" when no other clear check exists.
+    const cannotTellWorkflows = [
+      ['limited-branches.yml', 'on:\n  push:\n    branches: [dev]\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['limited-branches-ignore.yml', 'on:\n  push:\n    branches-ignore: [wip]\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['limited-tags.yml', "on:\n  push:\n    tags: ['v*']\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['limited-tags-ignore.yml', "on:\n  push:\n    tags-ignore: ['v*']\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['limited-paths.yml', "on:\n  push:\n    paths: ['src/**']\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['limited-paths-ignore.yml', "on:\n  push:\n    paths-ignore: ['docs/**']\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['limited-pr-types.yml', 'on:\n  pull_request:\n    types: [opened]\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['limited-star-plus-paths.yml', "on:\n  push:\n    branches: ['**']\n    paths: ['src/**']\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['limited-star-plus-neg.yml', "on:\n  push:\n    branches: ['**', '!docs']\njobs:\n  t:\n    steps:\n      - run: npm run check\n"],
+      ['limited-flow.yml', 'on: { push: { branches: [dev] } }\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['unclear-unknown-key.yml', 'on:\n  push:\n    other: value\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['unclear-alias.yml', 'on:\n  push: *common\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
+      ['partial-dash.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check-links\n'],
+      ['partial-colon.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check:all\n'],
+    ];
+    for (const [file, body] of cannotTellWorkflows) {
+      const p = makeTempRepo({
+        delivery: baseDelivery(),
+        extraFiles: { [`.github/workflows/${file}`]: body },
+      });
+      try {
+        const r = runWorkflowsCli([p.root], { bin: p.bin });
+        assert.equal(r.code, 1, `${file}: ${r.all}`);
+        assert.match(r.stderr, new RegExp(file.replace('.', '\\.')), file);
+        assert.match(r.stderr, /fleet_check_workflow:\s*own/, file);
+        assert.match(r.stderr, /fleet/, file);
+        assert.equal(Object.hasOwn(installedWorkflows(p.root), 'fleet-build.yml'), false, `${file}: must stop before writing`);
+      } finally {
+        p.cleanup();
+      }
+    }
+
+    // When another workflow IS a clear check, a limited or unclear workflow does not block skipping fleet-check.yml.
+    const withClearCheck = makeTempRepo({
+      delivery: baseDelivery(),
+      extraFiles: {
+        '.github/workflows/ci.yml': 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check\n',
+        '.github/workflows/docs.yml': "on:\n  push:\n    paths: ['docs/**']\njobs:\n  t:\n    steps:\n      - run: npm run check\n",
+        '.github/workflows/alias.yml': 'on:\n  push: *common\njobs:\n  t:\n    steps:\n      - run: echo hi\n',
+      },
+    });
+    try {
+      const r = runWorkflowsCli([withClearCheck.root], { bin: withClearCheck.bin });
+      assert.equal(r.code, 0, r.all);
+      assert.match(r.all, /ci\.yml/);
+      assert.equal(Object.hasOwn(installedWorkflows(withClearCheck.root), 'fleet-check.yml'), false);
+    } finally {
+      withClearCheck.cleanup();
     }
 
     // Commented-out event or check_command does not count.

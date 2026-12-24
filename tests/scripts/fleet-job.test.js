@@ -206,6 +206,58 @@ describe('fleet-job', () => {
     assert.equal(parseResult(p.state().postedComments[0].body).outcome, 'failed');
   });
 
+  test('second_build_attempt_checks_commits_against_working_branch', (t) => {
+    const branch = 'feature/fleet-12-attempt2';
+    const brief = baseBrief({ attempt: 2, kind: 'build', branch, from: branch });
+
+    // 1. Existing commit beyond dev, agent adds nothing, usage ok -> proceeds to check & PR (done).
+    const pDone = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      bashCfg: { usage: 'claude ok  5h 10%  week 10%\n' },
+      agents: { claude: 'console.log("Nothing left to add.");' },
+    });
+    pushBranchFromClone(pDone, branch, 'first.txt', 'already done\n');
+    const rDone = pDone.runCli('build', inputsForBuild(brief));
+    assert.equal(rDone.status, 0, rDone.stderr);
+    assert.equal(parseResult(pDone.state().postedComments[0].body).outcome, 'done', pDone.state().postedComments[0].body);
+    assert.match(pDone.read('check-log'), /ran/);
+    assert.equal(pDone.state().createdPrs.length, 1);
+
+    // 2. Existing commit beyond dev, agent adds nothing, usage over -> still returns over first.
+    const reset = '2026-12-24T17:00:00Z';
+    const pOver = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      bashCfg: {
+        usage: [
+          'claude ok  5h 10%  week 10%\n',
+          `claude over  5h 100%  limit hit until ${reset}\n`,
+        ],
+      },
+      agents: { claude: 'console.log("Hit limit before committing.");' },
+    });
+    pushBranchFromClone(pOver, branch, 'first.txt', 'already done\n');
+    const rOver = pOver.runCli('build', inputsForBuild(brief));
+    assert.equal(rOver.status, 0, rOver.stderr);
+    assert.equal(parseResult(pOver.state().postedComments[0].body).outcome, 'over');
+    assert.equal(parseResult(pOver.state().postedComments[0].body).resetAt, Date.parse(reset));
+
+    // 3. No commit beyond dev (story branch matches dev), agent adds nothing, usage ok -> failed.
+    const branchEmpty = 'feature/fleet-12-empty';
+    const emptyBrief = baseBrief({ attempt: 2, kind: 'build', branch: branchEmpty, from: branchEmpty });
+    const pEmpty = setupJob(t, {
+      ghState: { briefComment: briefComment(emptyBrief) },
+      bashCfg: { usage: 'claude ok  5h 10%  week 10%\n' },
+      agents: { claude: 'console.log("Nothing committed.");' },
+    });
+    pEmpty.git('branch', branchEmpty, 'origin/dev');
+    pEmpty.git('push', '-q', 'origin', branchEmpty);
+    const rEmpty = pEmpty.runCli('build', inputsForBuild(emptyBrief));
+    assert.equal(rEmpty.status, 0, rEmpty.stderr);
+    const emptyPosted = pEmpty.state().postedComments[0];
+    assert.equal(parseResult(emptyPosted.body).outcome, 'failed');
+    assert.match(emptyPosted.body, /dev/);
+  });
+
   test('failing_check_is_failed', (t) => {
     const brief = baseBrief();
     const p = setupJob(t, {

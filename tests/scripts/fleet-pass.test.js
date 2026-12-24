@@ -805,7 +805,7 @@ describe('what GitHub\'s answers become', () => {
 
   test('own_workflow_run_is_not_a_check', () => {
     const run = (name, conclusion, o = {}) => ({ id: 1, name, path: `.github/workflows/${name}.yml`, status: conclusion ? 'completed' : 'in_progress',
-      conclusion, head_sha: SHA, event: 'push', created_at: new Date(NOW).toISOString(), ...o });
+      conclusion, head_sha: SHA, head_branch: 'dev', event: 'push', created_at: new Date(NOW).toISOString(), ...o });
     const ours = ['fleet-supervise', 'fleet-build', 'fleet-review', 'fleet-preflight'];
     assert.equal(read(raw({ headRuns: ours.map((n) => run(n, null)) })).working.check, 'missing');
     assert.equal(read(raw({ headRuns: [run('ci', 'success'), ...ours.map((n) => run(n, 'failure'))] })).working.check, 'green');
@@ -818,6 +818,19 @@ describe('what GitHub\'s answers become', () => {
         { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'ci', detailsUrl: 'https://example.invalid/1' },
         { __typename: 'StatusContext', context: 'other', state: 'PENDING', targetUrl: 'javascript:x' }] }] })).prs[0].checks;
     assert.deepEqual(checks.map((c) => [c.name, c.state, c.url]), [['test', 'pass', 'https://example.invalid/1'], ['other', 'pending', '']]);
+  });
+
+  test('working_check_counts_only_runs_of_the_working_branch', () => {
+    const run = (name, conclusion, o = {}) => ({ id: 1, name, path: `.github/workflows/${name}.yml`, status: conclusion ? 'completed' : 'in_progress',
+      conclusion, head_sha: SHA, head_branch: 'dev', event: 'push', created_at: new Date(NOW).toISOString(), ...o });
+    const story = (conclusion, id, name = 'ci') => run(name, conclusion, { id, head_branch: 'feature/aa-12-new' });
+    // Cancelled, failed and running story-branch runs on the same commit leave a green working branch green.
+    assert.equal(read(raw({ headRuns: [run('ci', 'success'), story('cancelled', 2), story('failure', 3, 'lint'), story(null, 4, 'test')] })).working.check, 'green');
+    // A failed run on the working branch itself still makes it red.
+    assert.equal(read(raw({ headRuns: [run('ci', 'failure'), story('success', 2)] })).working.check, 'red');
+    // Only runs of other branches (or with no head_branch) is missing.
+    assert.equal(read(raw({ headRuns: [story('success', 2), story('failure', 3, 'lint')] })).working.check, 'missing');
+    assert.equal(read(raw({ headRuns: [run('ci', 'success', { head_branch: undefined })] })).working.check, 'missing');
   });
 
   test('the claim of a story that only a pull request names is read, and a branch git cannot compare is passed over', () => {

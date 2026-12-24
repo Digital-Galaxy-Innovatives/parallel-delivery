@@ -78,7 +78,7 @@ const ghPr = (number, head, o = {}) => ({ number, headRefName: `feature/x-${numb
   mergeable: 'MERGEABLE', isDraft: false, isCrossRepository: false, createdAt: iso(DAY),
   statusCheckRollup: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'ci', detailsUrl: 'https://example.invalid/1' }], ...o });
 const ciRun = (sha, o = {}) => ({ id: 1, name: 'ci', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: sha,
-  event: 'push', created_at: iso(HOUR), ...o });
+  head_branch: 'dev', event: 'push', created_at: iso(HOUR), ...o });
 const cardComment = () => ghComment(10, marker('card', { server: 'one', jobs: 3, at: iso(), tools: BOTH }));
 
 const agentScript = (outside, name) => `const fs = require('fs'); const o = ${JSON.stringify(posix(outside))};

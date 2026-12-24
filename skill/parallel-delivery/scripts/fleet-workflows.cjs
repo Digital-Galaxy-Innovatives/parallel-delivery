@@ -20,6 +20,10 @@ const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const CHECK_TEMPLATE = 'fleet-check.yml';
 const ALLOWED_CHECK_MODES = ['', 'fleet', 'own'];
 const EVENT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const PUSH_FILTERS = new Set(['branches', 'branches-ignore', 'tags', 'tags-ignore', 'paths', 'paths-ignore']);
+const PR_FILTERS = new Set([...PUSH_FILTERS, 'types']);
+const BEFORE_CMD_RE = /[\s;&|(`'"]/;
+const AFTER_CMD_RE = /[\s;&|)><`'"]/;
 
 const USAGE = 'Usage: node fleet-workflows.cjs <project folder> [--public-repository-is-safe]\n';
 const HELP = [
@@ -36,13 +40,18 @@ const HELP = [
   'How fleet-check.yml is decided (optional fleet_check_workflow line in delivery.yml):',
   '  fleet  Write fleet-check.yml.',
   '  own    Do not write fleet-check.yml.',
-  '  empty  Look at every .yml and .yaml file in .github/workflows/ except fleet-*.yml.',
+  '  empty  Look at every .yml and .yaml file in .github/workflows/ except the five fleet',
+  '         template files (fleet-build.yml, fleet-check.yml, fleet-preflight.yml,',
+  '         fleet-review.yml, fleet-supervise.yml).',
   '         - If none starts on push or pull_request, write fleet-check.yml.',
-  '         - If one starts on push or pull_request and holds check_command from delivery.yml,',
+  '         - If one runs check_command as a whole command on an unlimited push or pull_request',
+  '           (no branches, branches-ignore, tags, tags-ignore, paths, paths-ignore, or',
+  '           pull_request types filter; branches: [\'**\'] alone counts as unlimited),',
   '           skip fleet-check.yml and name that file.',
-  '         - If one starts on push or pull_request and none holds check_command, or a file\'s',
-  '           events cannot be read, stop with exit 1 before writing anything, name the files,',
-  '           and ask you to set fleet_check_workflow: own or fleet in delivery.yml.',
+  '         - Otherwise, if one starts on push or pull_request (including a limited or unclear',
+  '           trigger), or a file\'s events cannot be read, stop with exit 1 before writing',
+  '           anything, name the files, and ask you to set fleet_check_workflow: own or fleet',
+  '           in delivery.yml.',
   '',
   'If fleet-check.yml is skipped or set to own and an older fleet-check.yml is already there,',
   'it is left alone with a warning that both would run and how to remove it.',
@@ -215,8 +224,102 @@ function collectFlow(rawLines, startIdx, initialText, open, close) {
   return null;
 }
 
-// Reads trigger event names from a workflow's top-level on: ("on":, 'on':) in scalar, list, or mapping form.
-function parseWorkflowEvents(content) {
+function parseFlowSequenceItems(lines) {
+  const flow = collectFlow(lines, 0, lines[0], '[', ']');
+  if (!flow) return null;
+  const inner = flow.slice(1, -1).trim();
+  if (!inner) return [];
+  const parts = splitTopLevelCommas(inner);
+  if (!parts) return null;
+  const items = [];
+  for (const part of parts) {
+    const val = unquoteScalar(part);
+    if (val === null) return null;
+    items.push(val);
+  }
+  return items;
+}
+
+// Returns false (unlimited), true (limited), or 'unknown' (cannot tell whether limited).
+function checkTriggerFilter(eventName, inlineVal, subLines) {
+  if (eventName !== 'push' && eventName !== 'pull_request') return false;
+  const known = eventName === 'pull_request' ? PR_FILTERS : PUSH_FILTERS;
+
+  if (inlineVal) {
+    if (inlineVal === 'null' || inlineVal === '~') return subLines.length === 0 ? false : 'unknown';
+    if (inlineVal.startsWith('{')) {
+      const flow = collectFlow([inlineVal, ...subLines.map((l) => l.text)], 0, inlineVal, '{', '}');
+      if (!flow) return 'unknown';
+      const inner = flow.slice(1, -1).trim();
+      if (!inner) return false;
+      const parts = splitTopLevelCommas(inner);
+      if (!parts || parts.length === 0) return 'unknown';
+      const seen = new Set();
+      const entries = [];
+      for (const part of parts) {
+        const pair = splitColon(part);
+        if (!pair) return 'unknown';
+        const key = unquoteScalar(pair[0]);
+        if (!key || seen.has(key)) return 'unknown';
+        seen.add(key);
+        entries.push({ key, val: pair[1] });
+      }
+      if (!entries.every((e) => known.has(e.key))) return 'unknown';
+      if (entries.length === 1 && entries[0].key === 'branches') {
+        const items = parseFlowSequenceItems([entries[0].val]);
+        if (!items) return 'unknown';
+        return items.length === 1 && items[0] === '**' ? false : true;
+      }
+      return true;
+    }
+    return 'unknown';
+  }
+
+  if (subLines.length === 0) return false;
+  const subIndent = subLines[0].indent;
+  const seen = new Set();
+  const entries = [];
+  for (const line of subLines) {
+    if (line.indent < subIndent) return 'unknown';
+    if (line.indent === subIndent) {
+      if (line.text.startsWith('- ') || line.text === '-') return 'unknown';
+      const pair = splitColon(line.text);
+      if (!pair) return 'unknown';
+      const key = unquoteScalar(pair[0]);
+      if (!key || seen.has(key)) return 'unknown';
+      seen.add(key);
+      entries.push({ key, val: pair[1], children: [] });
+    } else if (entries.length === 0) {
+      return 'unknown';
+    } else {
+      entries[entries.length - 1].children.push(line);
+    }
+  }
+  if (entries.length === 0 || !entries.every((e) => known.has(e.key))) return 'unknown';
+  if (entries.length === 1 && entries[0].key === 'branches') {
+    const { val, children } = entries[0];
+    if (val) {
+      if (!val.startsWith('[')) return 'unknown';
+      const items = parseFlowSequenceItems([val, ...children.map((c) => c.text)]);
+      if (!items) return 'unknown';
+      return items.length === 1 && items[0] === '**' ? false : true;
+    }
+    if (children.length === 0) return 'unknown';
+    const itemIndent = children[0].indent;
+    const items = [];
+    for (const c of children) {
+      if (c.indent !== itemIndent || !c.text.startsWith('- ')) return 'unknown';
+      const item = unquoteScalar(c.text.slice(2));
+      if (item === null) return 'unknown';
+      items.push(item);
+    }
+    return items.length === 1 && items[0] === '**' ? false : true;
+  }
+  return true;
+}
+
+// Reads triggers from a workflow's top-level on: ("on":, 'on':) as { name, limited } entries.
+function parseWorkflowTriggers(content) {
   const text = toLf(content).replace(/^\uFEFF/, '');
   const rawLines = text.split('\n');
   let onIdx = -1;
@@ -252,24 +355,25 @@ function parseWorkflowEvents(content) {
       if (!inner) return null;
       const parts = splitTopLevelCommas(inner);
       if (!parts || parts.length === 0) return null;
-      const events = [];
+      const triggers = [];
       for (const part of parts) {
-        let name;
         if (open === '[') {
-          name = unquoteScalar(part);
+          const name = unquoteScalar(part);
+          if (!name || !EVENT_NAME_RE.test(name)) return null;
+          triggers.push({ name, limited: false });
         } else {
           const pair = splitColon(part);
           if (!pair) return null;
-          name = unquoteScalar(pair[0]);
+          const name = unquoteScalar(pair[0]);
+          if (!name || !EVENT_NAME_RE.test(name)) return null;
+          triggers.push({ name, limited: checkTriggerFilter(name, pair[1], []) });
         }
-        if (!name || !EVENT_NAME_RE.test(name)) return null;
-        events.push(name);
       }
-      return events;
+      return triggers;
     }
     const single = unquoteScalar(onVal);
     if (!single || !EVENT_NAME_RE.test(single)) return null;
-    return [single];
+    return [{ name: single, limited: false }];
   }
 
   const blockLines = [];
@@ -287,37 +391,68 @@ function parseWorkflowEvents(content) {
 
   const childIndent = blockLines[0].indent;
   const isSeq = blockLines[0].text.startsWith('- ') || blockLines[0].text === '-';
-  const events = [];
-  for (const line of blockLines) {
-    if (line.indent < childIndent) return null;
-    if (line.indent > childIndent) continue;
-    if (isSeq) {
+  const triggers = [];
+  if (isSeq) {
+    for (const line of blockLines) {
+      if (line.indent < childIndent) return null;
+      if (line.indent > childIndent) continue;
       if (!line.text.startsWith('- ')) return null;
       const name = unquoteScalar(line.text.slice(2));
       if (!name || !EVENT_NAME_RE.test(name)) return null;
-      events.push(name);
-    } else {
+      triggers.push({ name, limited: false });
+    }
+  } else {
+    let current = null;
+    const groups = [];
+    for (const line of blockLines) {
+      if (line.indent < childIndent) return null;
+      if (line.indent > childIndent) {
+        if (!current) return null;
+        current.subLines.push(line);
+        continue;
+      }
       if (line.text.startsWith('- ')) return null;
       const pair = splitColon(line.text);
       if (!pair) return null;
       const name = unquoteScalar(pair[0]);
       if (!name || !EVENT_NAME_RE.test(name)) return null;
-      events.push(name);
+      current = { name, val: pair[1], subLines: [] };
+      groups.push(current);
+    }
+    for (const g of groups) {
+      triggers.push({ name: g.name, limited: checkTriggerFilter(g.name, g.val, g.subLines) });
     }
   }
-  return events.length > 0 ? events : null;
+  return triggers.length > 0 ? triggers : null;
+}
+
+function parseWorkflowEvents(content) {
+  const triggers = parseWorkflowTriggers(content);
+  return triggers ? triggers.map((t) => t.name) : null;
 }
 
 function fileHoldsCheckCommand(content, checkCommand) {
-  if (!checkCommand) return false;
+  const cmd = String(checkCommand || '').trim();
+  if (!cmd) return false;
   for (const raw of toLf(content).split('\n')) {
     const clean = stripYamlComment(raw);
-    if (clean && clean.includes(checkCommand)) return true;
+    if (!clean) continue;
+    let from = 0;
+    while (from <= clean.length - cmd.length) {
+      const idx = clean.indexOf(cmd, from);
+      if (idx === -1) break;
+      const before = idx === 0 ? '' : clean[idx - 1];
+      const after = idx + cmd.length === clean.length ? '' : clean[idx + cmd.length];
+      if ((before === '' || BEFORE_CMD_RE.test(before)) && (after === '' || AFTER_CMD_RE.test(after))) {
+        return true;
+      }
+      from = idx + 1;
+    }
   }
   return false;
 }
 
-function decideCheckWorkflow(workflowsDir, cfg) {
+function decideCheckWorkflow(workflowsDir, cfg, templateNames) {
   if (cfg.checkWorkflow === 'fleet') return { includeCheck: true, message: null, reason: null };
   if (cfg.checkWorkflow === 'own') {
     return {
@@ -327,17 +462,19 @@ function decideCheckWorkflow(workflowsDir, cfg) {
     };
   }
 
+  // Only the five template files are skipped so a project's own fleet-ci.yml still counts.
+  const skip = new Set(templateNames.map((n) => n.toLowerCase()));
   let names = [];
   try {
     names = fs.readdirSync(workflowsDir)
-      .filter((f) => /\.(yml|yaml)$/i.test(f) && !/^fleet-.*\.yml$/i.test(f))
+      .filter((f) => /\.(yml|yaml)$/i.test(f) && !skip.has(f.toLowerCase()))
       .sort();
   } catch (e) {
     if (e.code !== 'ENOENT') throw e;
   }
 
   const unreadable = [];
-  const triggers = [];
+  const unclear = [];
   const matches = [];
   for (const name of names) {
     const full = path.join(workflowsDir, name);
@@ -353,14 +490,19 @@ function decideCheckWorkflow(workflowsDir, cfg) {
       unreadable.push(name);
       continue;
     }
-    const events = parseWorkflowEvents(content);
-    if (!events) {
+    const triggers = parseWorkflowTriggers(content);
+    if (!triggers) {
       unreadable.push(name);
       continue;
     }
-    if (events.includes('push') || events.includes('pull_request')) {
-      triggers.push(name);
-      if (fileHoldsCheckCommand(content, cfg.checkCommand)) matches.push(name);
+    const relevant = triggers.filter((t) => t.name === 'push' || t.name === 'pull_request');
+    if (relevant.length > 0) {
+      const hasUnlimited = relevant.some((t) => t.limited === false);
+      if (hasUnlimited && fileHoldsCheckCommand(content, cfg.checkCommand)) {
+        matches.push(name);
+      } else {
+        unclear.push(name);
+      }
     }
   }
 
@@ -377,9 +519,9 @@ function decideCheckWorkflow(workflowsDir, cfg) {
       reason: `the project already has a check workflow (${matches.join(', ')})`,
     };
   }
-  if (triggers.length > 0) {
+  if (unclear.length > 0) {
     throw new Error(
-      `Found push/pull_request workflow(s) without check_command from delivery.yml: ${triggers.join(', ')}. ` +
+      `Workflow(s) that start on push or pull_request, but do not clearly run check_command from delivery.yml on every one: ${unclear.join(', ')}. ` +
       'Cannot tell whether to install fleet-check.yml; set fleet_check_workflow: own or fleet in delivery.yml.',
     );
   }
@@ -536,7 +678,7 @@ function main(argv = process.argv.slice(2), io = { stdout: process.stdout, stder
   try {
     checkDir(githubDir);
     checkDir(workflowsDir);
-    decision = decideCheckWorkflow(workflowsDir, cfg);
+    decision = decideCheckWorkflow(workflowsDir, cfg, templates.map((t) => t.name));
     const selectedTemplates = decision.includeCheck
       ? templates
       : templates.filter((tpl) => tpl.name !== CHECK_TEMPLATE);

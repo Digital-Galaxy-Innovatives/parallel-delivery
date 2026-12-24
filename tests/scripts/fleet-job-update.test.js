@@ -395,4 +395,492 @@ process.exit(r.status === null ? 1 : r.status);
     assert.ok(pFile.includes('fleet-review-34.diff'));
     assert.ok(Buffer.byteLength(pFile, 'utf8') <= limit);
   });
+
+  test('conflict_update_agent_failed_aborts_without_committing_or_pushing', (t) => {
+    const brief = baseBrief({ kind: 'update', branch: 'feature/fleet-12-update-fail', from: 'feature/fleet-12-update-fail' });
+
+    // Non-zero exit code.
+    const pExit1 = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: { claude: 'process.exit(1);' },
+    });
+    const beforeSha = pushBranchFromClone(pExit1, brief.branch, 'shared.txt', 'branch version\n');
+    advanceDev(pExit1, 'shared.txt', 'dev version\n');
+    const rExit1 = pExit1.runCli('build', inputsForBuild(brief));
+    assert.equal(rExit1.status, 0, rExit1.stderr);
+    assert.equal(parseResult(pExit1.state().postedComments[0].body).outcome, 'failed');
+    assert.equal(git(pExit1.remote, 'rev-parse', `refs/heads/${brief.branch}`).trim(), beforeSha);
+    assert.equal(fs.existsSync(path.join(pExit1.root, '.git', 'MERGE_HEAD')), false, 'merge must be aborted');
+
+    // Non-zero exit code when usage says over: aborts merge and returns over.
+    const reset = '2026-12-24T17:00:00Z';
+    const pOver = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      bashCfg: {
+        usage: [
+          'claude ok  5h 10%  week 10%\n',
+          `claude over  5h 100%  limit hit until ${reset}\n`,
+        ],
+      },
+      agents: { claude: 'process.exit(1);' },
+    });
+    const beforeOver = pushBranchFromClone(pOver, brief.branch, 'shared.txt', 'branch version\n');
+    advanceDev(pOver, 'shared.txt', 'dev version\n');
+    const rOver = pOver.runCli('build', inputsForBuild(brief));
+    assert.equal(rOver.status, 0, rOver.stderr);
+    const overRes = parseResult(pOver.state().postedComments[0].body);
+    assert.equal(overRes.outcome, 'over');
+    assert.equal(overRes.resetAt, Date.parse(reset));
+    assert.equal(git(pOver.remote, 'rev-parse', `refs/heads/${brief.branch}`).trim(), beforeOver);
+    assert.equal(fs.existsSync(path.join(pOver.root, '.git', 'MERGE_HEAD')), false, 'merge must be aborted');
+
+    // Timed out during conflict resolution.
+    const pTimeout = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: { claude: 'setInterval(() => {}, 1000);' },
+    });
+    const beforeTimeout = pushBranchFromClone(pTimeout, brief.branch, 'shared.txt', 'branch version\n');
+    advanceDev(pTimeout, 'shared.txt', 'dev version\n');
+    const rTimeout = pTimeout.runJobChild('build', inputsForBuild(brief), '{ timeoutMs: 3000 }');
+    assert.equal(rTimeout.status, 0, rTimeout.stderr);
+    assert.equal(parseResult(pTimeout.state().postedComments[0].body).outcome, 'failed');
+    assert.equal(git(pTimeout.remote, 'rev-parse', `refs/heads/${brief.branch}`).trim(), beforeTimeout);
+    assert.equal(fs.existsSync(path.join(pTimeout.root, '.git', 'MERGE_HEAD')), false, 'merge must be aborted');
+
+    // Could not start agent during conflict resolution.
+    const pEnoent = setupJob(t, {
+      deliveryExtra: 'agent_command_claude: nonexistent-fleet-agent-bin\n',
+      ghState: { briefComment: briefComment(brief) },
+    });
+    const beforeEnoent = pushBranchFromClone(pEnoent, brief.branch, 'shared.txt', 'branch version\n');
+    advanceDev(pEnoent, 'shared.txt', 'dev version\n');
+    const rEnoent = pEnoent.runCli('build', inputsForBuild(brief));
+    assert.equal(rEnoent.status, 0, rEnoent.stderr);
+    assert.equal(parseResult(pEnoent.state().postedComments[0].body).outcome, 'failed');
+    assert.equal(git(pEnoent.remote, 'rev-parse', `refs/heads/${brief.branch}`).trim(), beforeEnoent);
+    assert.equal(fs.existsSync(path.join(pEnoent.root, '.git', 'MERGE_HEAD')), false, 'merge must be aborted');
+  });
+
+  test('conflict_update_binary_modify_delete_and_marker_size_20', (t) => {
+    const setupBinaryConflict = (p, branch) => {
+      const b1 = fs.mkdtempSync(path.join(p.tmp, 'bin-branch-'));
+      git(p.tmp, 'clone', '-q', '-b', 'dev', p.remote, b1);
+      git(b1, 'checkout', '-q', '-b', branch);
+      fs.writeFileSync(path.join(b1, 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+      git(b1, 'add', 'blob.bin');
+      git(b1, 'commit', '-q', '-m', 'branch binary');
+      git(b1, 'push', '-q', '-u', 'origin', branch);
+      const sha = git(b1, 'rev-parse', 'HEAD').trim();
+
+      const d1 = fs.mkdtempSync(path.join(p.tmp, 'bin-dev-'));
+      git(p.tmp, 'clone', '-q', '-b', 'dev', p.remote, d1);
+      fs.writeFileSync(path.join(d1, 'blob.bin'), Buffer.from([0x00, 0x04, 0x05, 0x06]));
+      git(d1, 'add', 'blob.bin');
+      git(d1, 'commit', '-q', '-m', 'dev binary');
+      git(d1, 'push', '-q', 'origin', 'dev');
+      return sha;
+    };
+
+    const setupModDelConflict = (p, branch) => {
+      fs.writeFileSync(path.join(p.root, 'moddel.txt'), 'original\n');
+      p.git('add', 'moddel.txt');
+      p.git('commit', '-q', '-m', 'add moddel');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const sha = pushBranchFromClone(p, branch, 'moddel.txt', 'modified on story branch\n');
+      const d1 = fs.mkdtempSync(path.join(p.tmp, 'del-dev-'));
+      git(p.tmp, 'clone', '-q', '-b', 'dev', p.remote, d1);
+      git(d1, 'rm', '-q', 'moddel.txt');
+      git(d1, 'commit', '-q', '-m', 'delete moddel on dev');
+      git(d1, 'push', '-q', 'origin', 'dev');
+      return sha;
+    };
+
+    const setupWideMarkerConflict = (p, branch) => {
+      fs.writeFileSync(path.join(p.root, '.gitattributes'), '*.txt conflict-marker-size=20\n');
+      fs.writeFileSync(path.join(p.root, 'attr.txt'), 'base line\n');
+      p.git('add', '.gitattributes', 'attr.txt');
+      p.git('commit', '-q', '-m', 'add gitattributes');
+      p.git('push', '-q', 'origin', 'dev');
+
+      const sha = pushBranchFromClone(p, branch, 'attr.txt', 'branch line\n');
+      advanceDev(p, 'attr.txt', 'dev line\n');
+      return sha;
+    };
+
+    const scenarios = [
+      { name: 'binary', file: 'blob.bin', setup: setupBinaryConflict },
+      { name: 'modify-delete', file: 'moddel.txt', setup: setupModDelConflict },
+      { name: 'marker-size-20', file: 'attr.txt', setup: setupWideMarkerConflict },
+    ];
+
+    for (const sc of scenarios) {
+      for (const exitCode of [0, 1]) {
+        const branch = `feature/fleet-12-${sc.name}-${exitCode}`;
+        const brief = baseBrief({ kind: 'update', branch, from: branch });
+        const p = setupJob(t, {
+          ghState: { briefComment: briefComment(brief) },
+          agents: { claude: `process.exit(${exitCode});` },
+        });
+        const beforeSha = sc.setup(p, branch);
+        const r = p.runCli('build', inputsForBuild(brief));
+        assert.equal(r.status, 0, `${sc.name} exit ${exitCode}: ${r.stderr}`);
+        const posted = p.state().postedComments[0];
+        assert.equal(parseResult(posted.body).outcome, 'failed', `${sc.name} exit ${exitCode}: ${posted.body}`);
+        if (exitCode === 0) {
+          assert.ok(posted.body.includes(sc.file), `${sc.name} exit 0: expected ${sc.file} in ${posted.body}`);
+        }
+        assert.equal(git(p.remote, 'rev-parse', `refs/heads/${branch}`).trim(), beforeSha, `${sc.name} exit ${exitCode}: remote must not advance`);
+        assert.equal(fs.existsSync(path.join(p.root, '.git', 'MERGE_HEAD')), false, `${sc.name} exit ${exitCode}: merge must be aborted`);
+      }
+    }
+
+    // Modify/delete conflict solved with git add -> done and merged.
+    const solvedBranch = 'feature/fleet-12-moddel-solved';
+    const solvedBrief = baseBrief({ kind: 'update', branch: solvedBranch, from: solvedBranch });
+    const pSolved = setupJob(t, {
+      ghState: { briefComment: briefComment(solvedBrief) },
+      agents: { claude: "git('add', 'moddel.txt');" },
+    });
+    setupModDelConflict(pSolved, solvedBranch);
+    const rSolved = pSolved.runCli('build', inputsForBuild(solvedBrief));
+    assert.equal(rSolved.status, 0, rSolved.stderr);
+    assert.equal(parseResult(pSolved.state().postedComments[0].body).outcome, 'done', pSolved.state().postedComments[0].body);
+    assert.equal(git(pSolved.remote, 'show', `refs/heads/${solvedBranch}:moddel.txt`), 'modified on story branch\n');
+    const parents = git(pSolved.remote, 'rev-list', '--parents', '-n', '1', `refs/heads/${solvedBranch}`).trim().split(/\s+/);
+    assert.equal(parents.length, 3, 'merge commit should have two parents');
+
+    // Marker-size-20 file staged with git add WITHOUT removing markers -> still failed.
+    const stagedWideBranch = 'feature/fleet-12-wide-staged';
+    const stagedWideBrief = baseBrief({ kind: 'update', branch: stagedWideBranch, from: stagedWideBranch });
+    const pWideStaged = setupJob(t, {
+      ghState: { briefComment: briefComment(stagedWideBrief) },
+      agents: { claude: "git('add', 'attr.txt');" },
+    });
+    const beforeWide = setupWideMarkerConflict(pWideStaged, stagedWideBranch);
+    const rWideStaged = pWideStaged.runCli('build', inputsForBuild(stagedWideBrief));
+    assert.equal(rWideStaged.status, 0, rWideStaged.stderr);
+    assert.equal(parseResult(pWideStaged.state().postedComments[0].body).outcome, 'failed');
+    assert.ok(pWideStaged.state().postedComments[0].body.includes('attr.txt'));
+    assert.equal(git(pWideStaged.remote, 'rev-parse', `refs/heads/${stagedWideBranch}`).trim(), beforeWide);
+
+    // Leading-space filename is listed without trim and caught when left unresolved.
+    const spacedBranch = 'feature/fleet-12-spaced';
+    const spacedBrief = baseBrief({ kind: 'update', branch: spacedBranch, from: spacedBranch });
+    const pSpaced = setupJob(t, {
+      ghState: { briefComment: briefComment(spacedBrief) },
+      agents: { claude: 'process.exit(0);' },
+    });
+    const spacedFile = ' leading.txt';
+    const beforeSpaced = pushBranchFromClone(pSpaced, spacedBranch, spacedFile, 'branch\n');
+    advanceDev(pSpaced, spacedFile, 'dev\n');
+    const rSpaced = pSpaced.runCli('build', inputsForBuild(spacedBrief));
+    assert.equal(rSpaced.status, 0, rSpaced.stderr);
+    const postedSpaced = pSpaced.state().postedComments[0];
+    assert.equal(parseResult(postedSpaced.body).outcome, 'failed');
+    assert.ok(postedSpaced.body.includes(spacedFile), `expected "${spacedFile}" in ${postedSpaced.body}`);
+    assert.equal(git(pSpaced.remote, 'rev-parse', `refs/heads/${spacedBranch}`).trim(), beforeSpaced);
+  });
+
+  test('rewritten_history_after_periodic_push_saves_fleet_kept_branch', (t) => {
+    const brief = baseBrief();
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          fs.writeFileSync('first.txt', 'first\\n');
+          git('add', 'first.txt');
+          git('commit', '-q', '-m', 'first');
+          const wait = setInterval(() => {
+            if (fs.existsSync(o + '/periodic-pushed')) {
+              clearInterval(wait);
+              fs.writeFileSync('first.txt', 'amended\\n');
+              git('add', 'first.txt');
+              git('commit', '-q', '--amend', '-m', 'amended');
+              fs.writeFileSync('second.txt', 'second\\n');
+              git('add', 'second.txt');
+              git('commit', '-q', '-m', 'second commit');
+              process.exit(0);
+            }
+          }, 50);
+          setTimeout(() => { clearInterval(wait); process.exit(2); }, 5000);
+        `,
+      },
+    });
+    const opts = `{
+      pushIntervalMs: 120,
+      onPeriodicPush: () => {
+        require('node:fs').writeFileSync(${JSON.stringify(posix(path.join(p.outside, 'periodic-pushed')))}, 'yes');
+      },
+    }`;
+    const r = p.runJobChild('build', inputsForBuild(brief), opts);
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed', posted.body);
+    assert.match(posted.body, /fleet-kept\/12-900/);
+    assert.equal(git(p.remote, 'show', `refs/heads/${brief.branch}:first.txt`), 'first\n');
+    assert.equal(git(p.remote, 'show', 'refs/heads/fleet-kept/12-900:first.txt'), 'amended\n');
+    assert.equal(git(p.remote, 'show', 'refs/heads/fleet-kept/12-900:second.txt'), 'second\n');
+    const prompt = p.readJsonl('agent-log.jsonl')[0].args[1];
+    assert.match(prompt, /never amend, rebase or reset/i);
+
+    // When the backup push to fleet-kept/<issue>-<brief> fails too, the message says so.
+    const keptBrief = baseBrief({ branch: 'feature/fleet-12-kept-fail' });
+    const pBothFail = setupJob(t, {
+      ghState: { briefComment: briefComment(keptBrief) },
+      agents: {
+        claude: `
+          const path = require('node:path');
+          const tmp = path.dirname(o);
+          const remote = path.join(tmp, 'remote.git');
+          const other = fs.mkdtempSync(path.join(tmp, 'kept-'));
+          git('clone', '-q', '-b', ${JSON.stringify(keptBrief.branch)}, remote, other);
+          fs.writeFileSync(path.join(other, 'remote.txt'), 'keep\\n');
+          cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', 'remote.txt'], { cwd: other });
+          cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'remote'], { cwd: other });
+          cp.execFileSync('git', ['push', '-q', 'origin', ${JSON.stringify(keptBrief.branch)}], { cwd: other });
+          cp.execFileSync('git', ['push', '-q', 'origin', 'HEAD:refs/heads/fleet-kept/12-900'], { cwd: other });
+          fs.writeFileSync('local.txt', 'local\\n');
+          git('add', 'local.txt');
+          git('commit', '-q', '-m', 'local');
+        `,
+      },
+    });
+    const rBothFail = pBothFail.runCli('build', inputsForBuild(keptBrief));
+    assert.equal(rBothFail.status, 0, rBothFail.stderr);
+    const postedBothFail = pBothFail.state().postedComments[0];
+    assert.equal(parseResult(postedBothFail.body).outcome, 'failed');
+    assert.match(postedBothFail.body, /fleet-kept\/12-900/);
+    assert.match(postedBothFail.body, /also failed|could not/i);
+  });
+
+  test('agent_leaving_branch_pushes_story_branch_by_name', (t) => {
+    const brief = baseBrief();
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          fs.writeFileSync('saved.txt', 'before leaving\\n');
+          git('add', 'saved.txt');
+          git('commit', '-q', '-m', 'saved before leaving');
+          git('checkout', '-q', '-b', 'stray-branch');
+          fs.writeFileSync('stray.txt', 'do not commit\\n');
+        `,
+      },
+    });
+    const r = p.runCli('build', inputsForBuild(brief));
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed');
+    assert.equal(git(p.remote, 'show', `refs/heads/${brief.branch}:saved.txt`), 'before leaving\n');
+    assert.equal(git(p.remote, 'ls-tree', '-r', '--name-only', `refs/heads/${brief.branch}`).includes('stray.txt'), false);
+
+    // If pushing the story branch is refused, outcome stays failed and refusal is named in the text.
+    const briefRefused = baseBrief({ branch: 'feature/fleet-12-left-refused' });
+    const pRefused = setupJob(t, {
+      ghState: { briefComment: briefComment(briefRefused) },
+      agents: {
+        claude: `
+          const path = require('node:path');
+          const tmp = path.dirname(o);
+          const remote = path.join(tmp, 'remote.git');
+          const other = fs.mkdtempSync(path.join(tmp, 'race-'));
+          git('clone', '-q', '-b', ${JSON.stringify(briefRefused.branch)}, remote, other);
+          fs.writeFileSync(path.join(other, 'other.txt'), 'remote\\n');
+          cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', 'other.txt'], { cwd: other });
+          cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'remote'], { cwd: other });
+          cp.execFileSync('git', ['push', '-q', 'origin', ${JSON.stringify(briefRefused.branch)}], { cwd: other });
+          fs.writeFileSync('local.txt', 'local\\n');
+          git('add', 'local.txt');
+          git('commit', '-q', '-m', 'local');
+          git('checkout', '-q', '-b', 'stray-branch');
+        `,
+      },
+    });
+    const rRefused = pRefused.runCli('build', inputsForBuild(briefRefused));
+    assert.equal(rRefused.status, 0, rRefused.stderr);
+    const postedRefused = pRefused.state().postedComments[0];
+    assert.equal(parseResult(postedRefused.body).outcome, 'failed');
+    assert.match(postedRefused.body, /refused/i);
+    assert.ok(postedRefused.body.includes(briefRefused.branch));
+  });
+
+  test('setup_command_background_process_does_not_hang_job', async (t) => {
+    const stopProcessAndWait = async (file) => {
+      if (!fs.existsSync(file)) return;
+      const pid = Number(fs.readFileSync(file, 'utf8').trim());
+      if (!(pid > 0)) return;
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+      for (let i = 0; i < 50; i += 1) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          return;
+        }
+        await new Promise((res) => setTimeout(res, 100));
+      }
+    };
+
+    const brief = baseBrief();
+    const p = setupJob(t, {
+      deliveryExtra: 'setup_command: node bg-server.js & true\n',
+      checkCommand: 'node check-bg.js',
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: "fs.writeFileSync('ok.txt', '1\\n'); git('add', 'ok.txt'); git('commit', '-q', '-m', 'ok');",
+      },
+    });
+    const pidFile = path.join(p.outside, 'bg-pid');
+    try {
+      fs.writeFileSync(path.join(p.root, 'bg-server.js'), [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(posix(pidFile))}, String(process.pid));`,
+        "console.log('bg started');",
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      fs.writeFileSync(path.join(p.root, 'check-bg.js'), [
+        "const fs = require('node:fs');",
+        `const pid = Number(fs.readFileSync(${JSON.stringify(posix(pidFile))}, 'utf8'));`,
+        'process.kill(pid, 0);',
+      ].join('\n'));
+      p.git('add', 'bg-server.js', 'check-bg.js');
+      p.git('commit', '-q', '-m', 'add bg server and check');
+      p.git('push', '-q', 'origin', 'dev');
+      const r = p.runJobChild('build', inputsForBuild(brief), '{ timeoutMs: 60000 }', 75000);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(parseResult(p.state().postedComments[0].body).outcome, 'done', p.state().postedComments[0].body);
+    } finally {
+      await stopProcessAndWait(pidFile);
+    }
+
+    // Non-zero exit code with background process preserves the program's own exit code.
+    const pidFile2 = path.join(p.outside, 'bg-pid-2');
+    const pFail = setupJob(t, {
+      deliveryExtra: 'setup_command: node bg-server-2.js & exit 3\n',
+      ghState: { briefComment: briefComment(brief) },
+      agents: { claude: 'fs.writeFileSync(o + "/ran", "yes");' },
+    });
+    try {
+      fs.writeFileSync(path.join(pFail.root, 'bg-server-2.js'), [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(posix(pidFile2))}, String(process.pid));`,
+        "console.log('bg started');",
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      pFail.git('add', 'bg-server-2.js');
+      pFail.git('commit', '-q', '-m', 'add bg server 2');
+      pFail.git('push', '-q', 'origin', 'dev');
+      const rFail = pFail.runJobChild('build', inputsForBuild(brief), '{ timeoutMs: 60000 }', 75000);
+      assert.equal(rFail.status, 0, rFail.stderr);
+      const postedFail = pFail.state().postedComments[0];
+      assert.equal(parseResult(postedFail.body).outcome, 'failed');
+      assert.match(postedFail.body, /exit 3/);
+      assert.equal(pFail.read('ran'), '');
+    } finally {
+      await stopProcessAndWait(pidFile2);
+    }
+  });
+
+  test('rewritten_history_after_periodic_push_keeps_uncommitted_file', (t) => {
+    const brief = baseBrief({ branch: 'feature/fleet-12-kept-uncommitted' });
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          fs.writeFileSync('first.txt', 'first\\n');
+          git('add', 'first.txt');
+          git('commit', '-q', '-m', 'first');
+          const wait = setInterval(() => {
+            if (fs.existsSync(o + '/periodic-pushed')) {
+              clearInterval(wait);
+              fs.writeFileSync('first.txt', 'amended\\n');
+              git('add', 'first.txt');
+              git('commit', '-q', '--amend', '-m', 'amended');
+              fs.writeFileSync('uncommitted.txt', 'leftover\\n');
+              process.exit(0);
+            }
+          }, 50);
+          setTimeout(() => { clearInterval(wait); process.exit(2); }, 5000);
+        `,
+      },
+    });
+    const opts = `{
+      pushIntervalMs: 120,
+      onPeriodicPush: () => {
+        require('node:fs').writeFileSync(${JSON.stringify(posix(path.join(p.outside, 'periodic-pushed')))}, 'yes');
+      },
+    }`;
+    const r = p.runJobChild('build', inputsForBuild(brief), opts);
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed', posted.body);
+    assert.match(posted.body, /fleet-kept\/12-900/);
+    assert.equal(git(p.remote, 'show', `refs/heads/${brief.branch}:first.txt`), 'first\n');
+    assert.equal(git(p.remote, 'show', 'refs/heads/fleet-kept/12-900:first.txt'), 'amended\n');
+    assert.equal(git(p.remote, 'show', 'refs/heads/fleet-kept/12-900:uncommitted.txt'), 'leftover\n');
+  });
+
+  test('conflict_update_refused_push_keeps_solved_merge', (t) => {
+    const branch = 'feature/fleet-12-conflict-kept';
+    const brief = baseBrief({ kind: 'update', branch, from: branch });
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          const path = require('node:path');
+          const tmp = path.dirname(o);
+          const remote = path.join(tmp, 'remote.git');
+          const other = fs.mkdtempSync(path.join(tmp, 'race-'));
+          git('clone', '-q', '-b', ${JSON.stringify(branch)}, remote, other);
+          fs.writeFileSync(path.join(other, 'other.txt'), 'keep me\\n');
+          cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', 'other.txt'], { cwd: other });
+          cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'remote commit'], { cwd: other });
+          cp.execFileSync('git', ['push', '-q', 'origin', ${JSON.stringify(branch)}], { cwd: other });
+          fs.writeFileSync('shared.txt', 'merged version\\n');
+        `,
+      },
+    });
+    pushBranchFromClone(p, branch, 'shared.txt', 'branch version\n');
+    advanceDev(p, 'shared.txt', 'dev version\n');
+    const r = p.runCli('build', inputsForBuild(brief));
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed', posted.body);
+    assert.match(posted.body, /fleet-kept\/12-900/);
+    assert.equal(git(p.remote, 'show', `refs/heads/${branch}:other.txt`), 'keep me\n');
+    assert.equal(git(p.remote, 'show', 'refs/heads/fleet-kept/12-900:shared.txt'), 'merged version\n');
+    const parents = git(p.remote, 'rev-list', '--parents', '-n', '1', 'refs/heads/fleet-kept/12-900').trim().split(/\s+/);
+    assert.equal(parents.length, 3, 'kept merge commit should have two parents');
+  });
+
+  test('conflict_update_does_not_periodic_push_half_solved_merge', (t) => {
+    const branch = 'feature/fleet-12-conflict-no-push';
+    const brief = baseBrief({ kind: 'update', branch, from: branch });
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          git('add', 'shared.txt');
+          git('commit', '-q', '-m', 'half solved');
+          setTimeout(() => { process.exit(0); }, 600);
+        `,
+      },
+    });
+    const beforeSha = pushBranchFromClone(p, branch, 'shared.txt', 'branch version\n');
+    advanceDev(p, 'shared.txt', 'dev version\n');
+    const opts = `{
+      pushIntervalMs: 100,
+      onPeriodicPush: () => {
+        require('node:fs').writeFileSync(${JSON.stringify(posix(path.join(p.outside, 'periodic-pushed')))}, 'yes');
+      },
+    }`;
+    const r = p.runJobChild('build', inputsForBuild(brief), opts);
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed', posted.body);
+    assert.match(posted.body, /shared\.txt/);
+    assert.match(p.git('show', 'HEAD:shared.txt'), /^(<{7}|={7}|>{7})/m);
+    assert.equal(p.read('periodic-pushed'), '', 'periodic push must not run during conflict resolution');
+    assert.equal(git(p.remote, 'rev-parse', `refs/heads/${branch}`).trim(), beforeSha, 'remote branch must stay unchanged');
+  });
 });

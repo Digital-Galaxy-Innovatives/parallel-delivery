@@ -395,7 +395,7 @@ function setupJob(t, {
     timeout: 30000,
   });
   // Runs runJob in a child process so process.env.PATH inside the job always has bin first.
-  const runJobChild = (mode, extraEnv = {}, optsExpr = '{}') => spawnSync(process.execPath, [
+  const runJobChild = (mode, extraEnv = {}, optsExpr = '{}', spawnTimeout = 30000) => spawnSync(process.execPath, [
     '-e',
     `const { runJob } = require(${JSON.stringify(jobScript)});\n` +
     `runJob(${JSON.stringify(mode)}, { cwd: process.cwd(), env: process.env, ...(${optsExpr}) }).then((c) => { process.exitCode = c; });\n`,
@@ -404,7 +404,7 @@ function setupJob(t, {
     env: makeEnv({ bin }, extraEnv),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 30000,
+    timeout: spawnTimeout,
   });
   return { ...p, bin, stateFile, state, writeState, readJsonl, runCli, runJobChild, env: (extra = {}) => makeEnv({ bin }, extra) };
 }
