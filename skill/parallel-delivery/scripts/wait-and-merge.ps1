@@ -74,7 +74,10 @@ $reviewRecord = Get-Setting 'review_record'; if (-not $reviewRecord) { $reviewRe
 if ($reviewRecord -cnotin 'required', 'off') { Stop-With "review_record in delivery.yml is '$reviewRecord': use required or off." }
 $timeoutMin = 60; $t = Get-Setting 'checks_timeout_minutes'; if ($t -match '^\d+$') { $timeoutMin = [int]$t }
 
-$view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid' | ConvertFrom-Json
+$view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid,url' | ConvertFrom-Json
+# Where the pull request is, for gh api: left to itself that asks github.com, also for a project on another host.
+if ("$($view.url)" -notmatch '^https://([^/]+)/([^/]+)/([^/]+)/') { Stop-With "Could not read #$Pr." }
+$ghHost, $owner, $repo = $Matches[1], $Matches[2], $Matches[3]
 $head = $view.headRefOid
 if ($view.state -ne 'OPEN') { Stop-With "#$Pr is $($view.state), not open." }
 if ($view.baseRefName -eq $release) { Stop-With "#$Pr goes into the release branch ${release}: only $(Get-Setting 'release_branch_by') merges that." }
@@ -130,7 +133,7 @@ if ($reviewRecord -eq 'off') {
 } else {
   # Each first line comes after GitHub's word on who wrote it: whether the account this runs as did, and the login, or "-"
   # for an app or a deleted account. Asked with GraphQL: gh pr view gives an app the same name as a person's account.
-  $comments = @(& gh api graphql --paginate -F 'owner={owner}' -F 'repo={repo}' -F "pr=$Pr" `
+  $comments = @(& gh api graphql --hostname $ghHost --paginate -f "owner=$owner" -f "repo=$repo" -F "pr=$Pr" `
     -f 'query=query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { viewerDidAuthor author { __typename login } body } } } } }' `
     --jq '.data.repository.pullRequest.comments.nodes[] | "\(.viewerDidAuthor) \(if .author.__typename == "User" then .author.login else "-" end) " + (.body + "\n" | gsub("\r"; "") | split("\n")[0])' 2>$null)
   if ($LASTEXITCODE -ne 0) { Stop-With "Could not read comments of #$Pr." }
@@ -138,7 +141,7 @@ if ($reviewRecord -eq 'off') {
   # does not tell: a member or a collaborator may have no more than read access. GitHub says write for the maintain role
   # too, and read for triage. gh prints GitHub's error text as an answer, so its exit code counts first.
   function Get-CanPush([string]$Login) {
-    $answer = "$(& gh api "repos/{owner}/{repo}/collaborators/$Login/permission" --jq .permission)"
+    $answer = "$(& gh api --hostname $ghHost "repos/$owner/$repo/collaborators/$Login/permission" --jq .permission)"
     if ($LASTEXITCODE -ne 0) { return 'unread' }
     if ($answer -cin 'admin', 'write') { return 'yes' }
     if ($answer -cin 'read', 'none') { return 'no' }

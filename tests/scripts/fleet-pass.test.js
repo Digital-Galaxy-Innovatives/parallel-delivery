@@ -874,6 +874,9 @@ describe('what GitHub\'s answers become', () => {
   test('an account GitHub does not know any more does not count, and stops nothing', () => {
     const counts = h.load('board').counter('fleet-bot', () => { throw new Error('gh api failed: gh: ann is not a user (HTTP 404)'); });
     assert.equal(counts({ user: person('ann') }), false);
+    // Any other 404 is about the question, not about the person: no answer.
+    const lost = h.load('board').counter('fleet-bot', () => { throw new Error('gh api failed: gh: Not Found (HTTP 404)'); });
+    assert.throws(() => lost({ user: person('ann') }), /could not read whether ann can push/);
   });
 
   test('own_workflow_run_is_not_a_check', () => {

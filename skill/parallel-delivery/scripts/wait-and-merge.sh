@@ -74,9 +74,12 @@ timeout_min=$(get checks_timeout_minutes)
 case "$timeout_min" in ''|*[!0-9]*) timeout_min=60 ;; esac
 timeout_min=$((10#$timeout_min))   # 08 is eight, not an octal error
 
-view=$(gh pr view "$pr" --json state,baseRefName,headRefOid --jq '"\(.state) \(.baseRefName) \(.headRefOid)"') ||
+view=$(gh pr view "$pr" --json state,baseRefName,headRefOid,url --jq '"\(.state) \(.baseRefName) \(.headRefOid) \(.url)"' | tr -d '\r') ||
   die "Could not read #$pr."
-read -r state base head <<<"$view"
+read -r state base head pr_url <<<"$view"
+# Where the pull request is, for gh api: left to itself that asks github.com, also for a project on another host.
+IFS=/ read -r host owner repo _ <<<"${pr_url#https://}"
+[ -n "$repo" ] || die "Could not read #$pr."
 [ "$state" = "OPEN" ] || die "#$pr is $state, not open."
 [ "$base" != "$release" ] || die "#$pr goes into the release branch $release: only $(get release_branch_by) merges that."
 [ "$base" = "$working" ] || die "#$pr goes into $base, not the working branch $working."
@@ -139,7 +142,7 @@ if [ "$review_record" = "off" ]; then
 else
   # Each first line comes after GitHub's word on who wrote it: whether the account this runs as did, and the login, or "-"
   # for an app or a deleted account. Asked with GraphQL: gh pr view gives an app the same name as a person's account.
-  comments=$(gh api graphql --paginate -F 'owner={owner}' -F 'repo={repo}' -F "pr=$pr" \
+  comments=$(gh api graphql --hostname "$host" --paginate -f "owner=$owner" -f "repo=$repo" -F "pr=$pr" \
     -f 'query=query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { viewerDidAuthor author { __typename login } body } } } } }' \
     --jq '.data.repository.pullRequest.comments.nodes[] | "\(.viewerDidAuthor) \(if .author.__typename == "User" then .author.login else "-" end) " + (.body + "\n" | gsub("\r"; "") | split("\n")[0])' | tr -d '\r' | sed 's/[[:space:]]*$//') ||
     die "Could not read comments of #$pr."
@@ -148,7 +151,7 @@ else
   # too, and read for triage. gh prints GitHub's error text as an answer, so its exit code counts first.
   can_push() {
     local answer
-    answer=$(gh api "repos/{owner}/{repo}/collaborators/$1/permission" --jq .permission </dev/null | tr -d '\r') || answer=
+    answer=$(gh api --hostname "$host" "repos/$owner/$repo/collaborators/$1/permission" --jq .permission </dev/null | tr -d '\r') || answer=
     case "$answer" in admin|write) echo yes ;; read|none) echo no ;; *) echo unread ;; esac
   }
   head_lc=$(printf '%s' "$head" | tr 'A-F' 'a-f')

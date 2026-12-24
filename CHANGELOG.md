@@ -8,7 +8,8 @@
   review, of their own fork's pull request too. The same holds for a job result, a server card, a
   `Shared files I will change:` line and the author of the `Delivery status` issue. An app's comment does not count,
   unless the script runs as that app. When GitHub does not say what an author may do, `wait-and-merge` refuses and names
-  the author, and the pass and the fleet's pre-flight job stop before they write anything. **To do when updating:** run
+  the author, and the pass and the fleet's pre-flight job stop before they write anything. A broken `fleet:` marker is
+  dropped without a line in the pass's output, unless the pass's own account wrote it. **To do when updating:** run
   these scripts with an account that can push, and have reviews recorded by one.
 - **Scripts:** `fleet-pass.cjs`, `work-on.cjs` and `fleet-server.cjs check` refuse a line of `delivery.yml` that has one
   of the settings they read, or a label name they read under `labels:`, in other letter case or with a space or tab

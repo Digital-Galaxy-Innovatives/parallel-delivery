@@ -309,7 +309,9 @@ const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // One scenario, answered the way each script asks: the bash script reads gh --jq lines, the PowerShell script JSON.
 function rulesFor(kind, s) {
   const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc1234567890abcdef1234567890abcdef12345', checks: 'green', mergeable: 'MERGEABLE',
-    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, mergedAnyway: false, ...s };
+    mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, mergedAnyway: false,
+    // Not on github.com: gh api would ask there, whatever the project's own host is, unless it is told.
+    url: `https://git.example.invalid/the-org/the-repo/pull/${s.pr ?? 7}`, ...s };
   // A comment is its text, written by the repository's owner, or { body, by, type, own }: by is its author's login (null
   // for a deleted account), type what GitHub calls the account, own is true when the account gh runs as wrote it.
   const comments = (sc.comments ?? [`Review: pass at ${sc.head.slice(0, 7)}\n\nnone`])
@@ -324,7 +326,7 @@ function rulesFor(kind, s) {
   const waiting = { green: 'WAIT 0 0', red: 'WAIT 0 1', pending: 'WAIT 1 0' }[sc.checks];
   return [
     { match: new RegExp(`^pr view ${pr} --json state,baseRefName,headRefOid`),
-      out: sh ? `${sc.state} ${sc.base} ${sc.head}` : JSON.stringify({ state: sc.state, baseRefName: sc.base, headRefOid: sc.head }) },
+      out: sh ? `${sc.state} ${sc.base} ${sc.head} ${sc.url}` : JSON.stringify({ state: sc.state, baseRefName: sc.base, headRefOid: sc.head, url: sc.url }) },
     { match: new RegExp(`^pr checks ${pr} .*COUNT`), out: 'COUNT 1' },
     { match: new RegExp(`^pr checks ${pr} .*BAD`), out: bad },
     { match: new RegExp(`^pr checks ${pr} .*WAIT`), out: waiting },
@@ -336,12 +338,12 @@ function rulesFor(kind, s) {
       }) },
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable`),
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
-    { match: new RegExp(`^api graphql --paginate -F owner=\\{owner\\} -F repo=\\{repo\\} -F pr=${pr} -f query=${literal(COMMENTS_QUERY)} --jq ${literal(COMMENTS_JQ)}$`),
+    { match: new RegExp(`^api graphql --hostname git\\.example\\.invalid --paginate -f owner=the-org -f repo=the-repo -F pr=${pr} -f query=${literal(COMMENTS_QUERY)} --jq ${literal(COMMENTS_JQ)}$`),
       code: sc.commentsFail ? 1 : 0,
       out: sc.commentsFail ? '' : comments.map((c) => `${c.own} ${c.type === 'User' && c.by ? c.by : '-'} ${c.body.replace(/\r/g, '').split('\n')[0]}`).join('\n') },
     ...Object.entries(permissions).map(([login, permission]) => ({
-      match: new RegExp(`^api repos/\\{owner\\}/\\{repo\\}/collaborators/${login}/permission --jq \\.permission$`), out: permission })),
-    { match: /^api repos\/\{owner\}\/\{repo\}\/collaborators\//, code: 1,
+      match: new RegExp(`^api --hostname git\\.example\\.invalid repos/the-org/the-repo/collaborators/${login}/permission --jq \\.permission$`), out: permission })),
+    { match: /^api --hostname git\.example\.invalid repos\/the-org\/the-repo\/collaborators\//, code: 1,
       out: '{"message":"Must have push access to view collaborator permission.","status":"403"}' },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },

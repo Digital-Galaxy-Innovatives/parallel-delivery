@@ -120,7 +120,8 @@ What the project can do about it today:
    GitHub answers this question only to an account that can push itself, so the fleet's account needs the Write role
    (it needs that for its work anyway). When GitHub does not answer, nothing is taken on trust: `wait-and-merge` does
    not merge and names the account it could not ask about; the pass and the pre-flight job stop with that message
-   before they write anything, and the next pass tries again.
+   before they write anything, and the next pass tries again. Only an account that GitHub says does not exist any more
+   does not stop them: its comments do not count.
    What stays open: somebody with push access can pass their own pull request. A required approving review in GitHub's
    protection of the working branch closes that, since GitHub does not let authors approve their own; but then the
    fleet cannot merge by itself either, and a person approves every pull request.

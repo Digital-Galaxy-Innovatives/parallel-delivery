@@ -25,8 +25,8 @@ function counter(me, permission) {
     try {
       answer = permission(login);
     } catch (e) {
-      // GitHub knows no such account any more.
-      if (/\(HTTP 404\)/.test(e.message)) return false;
+      // GitHub knows no such account any more. Another 404 is about the question, not the person: that is no answer.
+      if (/ is not a user \(HTTP 404\)/.test(e.message)) return false;
       throw unread(e.message);
     }
     // GitHub says write for the maintain role too, and read for triage.
