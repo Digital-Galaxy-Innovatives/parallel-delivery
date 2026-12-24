@@ -23,7 +23,8 @@ function git(cwd, ...args) {
 // On Windows, "bash" on PATH is often WSL's: use the bash that ships with Git for Windows.
 function findBash() {
   if (process.env.HARNESS_BASH) return process.env.HARNESS_BASH;
-  if (process.platform !== 'win32') return 'bash';
+  // The full path: a test may put a fake bash first on PATH, and the fake must not find itself.
+  if (process.platform !== 'win32') return run('sh', ['-c', 'command -v bash']).stdout.trim();
   // git.exe sits in <Git>\cmd or <Git>\mingw64\bin; bash.exe in <Git>\bin.
   for (const gitExe of run('where', ['git']).stdout.split(/\r?\n/).filter(Boolean)) {
     for (let dir = path.dirname(gitExe), i = 0; i < 3; i++, dir = path.dirname(dir)) {

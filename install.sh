@@ -149,8 +149,9 @@ if [ "$starts" -gt 0 ] || [ "$ends" -gt 0 ]; then
          "it needs exactly one of each, start first. Fix them by hand (or remove both and the text between), then run this again." >&2
     exit 1
   fi
-  awk -v section="$section" '
-    /<!-- parallel-delivery:start -->/ { print section; skip = 1; next }
+  # Through the environment: the awk of macOS refuses a -v value with line breaks.
+  section="$section" awk '
+    /<!-- parallel-delivery:start -->/ { print ENVIRON["section"]; skip = 1; next }
     /<!-- parallel-delivery:end -->/ { skip = 0; next }
     !skip { print }' "$agents" > "$agents.new"
   # Write through the file (not mv), so an AGENTS.md that is a link stays a link.
