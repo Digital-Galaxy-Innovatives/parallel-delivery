@@ -183,7 +183,8 @@ fs.appendFileSync(o + '/gh-calls.jsonl', JSON.stringify({ args, stdin, env: {
 }}) + '\\n');
 const line = args.join(' ');
 function reply(obj, code = 0) {
-  if (obj !== undefined) process.stdout.write(typeof obj === 'string' ? obj : JSON.stringify(obj));
+  // Written at once: on macOS process.exit cuts off what process.stdout has not yet sent down a pipe.
+  if (obj !== undefined) fs.writeFileSync(1, typeof obj === 'string' ? obj : JSON.stringify(obj));
   process.exit(code);
 }
 if (args[0] === 'auth' && args[1] === 'status') {
