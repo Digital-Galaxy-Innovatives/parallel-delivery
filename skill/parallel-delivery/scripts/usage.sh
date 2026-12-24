@@ -24,7 +24,23 @@ if [ -z "$root" ] || [ ! -f "$cfg" ] || [ ! -r "$cfg" ]; then
   exit 1
 fi
 clean() { sed 's/[[:space:]]\{1,\}#.*$//; s/^[[:space:]]*//; s/^#.*$//; s/[[:space:]]*$//'; }
-get() { sed -n "s/^$1:[[:space:]]*//p" "$cfg" | head -1 | clean; }
+# delivery.yml without the byte order mark and carriage returns some Windows editors save: the mark would hide the key on
+# the first line, and each value would end in a carriage return.
+settings() { LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$cfg" | tr -d '\r'; }
+get() { settings | sed -n "s/^$1:[[:space:]]*//p" | head -1 | clean; }
+# Names each line that has one of these keys in other letter case or with a space before the colon. A setting is read as
+# "key:" exactly, so such a line would be passed over without a word. The same in every script and its twin.
+misspelt() {
+  settings | LC_ALL=C awk -v keys="$*" '
+    BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) right[tolower(k[i])] = k[i] }
+    match($0, /^[A-Za-z0-9_.-]+[ \t]*:/) {
+      key = name = substr($0, 1, RLENGTH - 1); sub(/[ \t]+$/, "", name); name = tolower(name)
+      if ((name in right) && key != right[name])
+        printf "delivery.yml line %d: \047%s:\047 is not read. Write \047%s:\047, in this letter case and with no space before the colon.\n", NR, key, right[name]
+    }'
+}
+wrong=$(misspelt usage_limit agents)
+[ -z "$wrong" ] || { echo "$wrong" >&2; exit 1; }
 
 export LC_ALL=C
 hour=3600 day=86400 week=604800 five_hours=18000

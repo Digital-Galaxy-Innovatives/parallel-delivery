@@ -45,11 +45,27 @@ $root = (git rev-parse --show-toplevel).Trim()
 $cfg = Join-Path $root 'delivery.yml'
 if (-not (Test-Path $cfg)) { Stop-With "No delivery.yml at ${root}: fill it in first (delivery.example.yml)." }
 function Get-Setting([string]$Key) {
-  $line = Get-Content $cfg | Where-Object { $_ -match "^$Key\s*:" } | Select-Object -First 1
+  $line = Get-Content $cfg | Where-Object { $_ -cmatch "^${Key}:" } | Select-Object -First 1
   if (-not $line) { return '' }
   # A value that is only a comment (key:   # note) is empty.
-  return ((($line -replace "^$Key\s*:\s*", '') -replace '^#.*$', '') -replace '\s+#.*$', '').Trim()
+  return ((($line -creplace "^${Key}:\s*", '') -replace '^#.*$', '') -replace '\s+#.*$', '').Trim()
 }
+# Names each line that has one of these keys in other letter case or with a space before the colon. A setting is read as
+# "key:" exactly, so such a line would be passed over without a word. The same in every script and its twin.
+function Get-Misspelt([string[]]$Keys) {
+  $right = @{}; foreach ($k in $Keys) { $right[$k] = $k }
+  $n = 0
+  foreach ($line in (Get-Content $cfg)) {
+    $n++
+    if ($line -cnotmatch '^([A-Za-z0-9_.-]+)[ \t]*:') { continue }
+    $key = $line.Substring(0, $line.IndexOf(':')); $want = $right[$Matches[1]]
+    if ($want -and $key -cne $want) { "delivery.yml line ${n}: '${key}:' is not read. Write '${want}:', in this letter case and with no space before the colon." }
+  }
+}
+$wrong = Get-Misspelt 'working_branch', 'release_branch', 'release_branch_by', 'merge_method', 'review_record',
+  'checks_timeout_minutes', 'check_command', 'check_database_prefix', 'check_database_variable', 'check_database_from',
+  'check_database_drop_command', 'check_machine_errors', 'deploy_command', 'health_url'
+if ($wrong) { Stop-With ($wrong -join "`n") }
 $working = Get-Setting 'working_branch'; $release = Get-Setting 'release_branch'
 $method = Get-Setting 'merge_method'; if (-not $method) { $method = 'squash' }
 if ($method -notin 'squash', 'merge', 'rebase') { Stop-With "merge_method in delivery.yml is '$method': use squash, merge or rebase." }
