@@ -302,6 +302,7 @@ describe('references/fleet.md matches the repository', () => {
     const s = m[1];
     assert.match(s, /push access/i);
     assert.match(s, /setup_command/);
+    assert.match(s, /check_command/);
     assert.match(s, /\bRead\b[\s\S]*organisation/i);
     assert.match(s, /Read role[^.]*\bcomment\b[^.]*\bcounts?\b[^.]*\breview record\b/i);
     assert.match(s, /Run workflows from fork pull requests[^\n.]*\bOFF\b/i);

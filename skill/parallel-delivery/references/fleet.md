@@ -84,8 +84,9 @@ What a person with push access **can** do:
   server, such as an SSH key in that user's home. Copied sign-ins keep working after the person's push access is
   removed, until those sign-ins are ended.
 - Without any workflow file too: build jobs (also the `update` job that merges the working branch into a pull request
-  with a conflict) run `setup_command` as `fleet` with the files of the story branch. Whatever that command starts
-  from the branch, such as a package's install script, runs as `fleet`. A GitHub rule that protects only
+  with a conflict) run `setup_command` and `check_command` as `fleet` with the files of the story branch, and the agent
+  itself runs commands from the branch while it works (its tests, its scripts). Whatever those start from the branch,
+  such as a package's install script or a test file, runs as `fleet`. A GitHub rule that protects only
   `.github/workflows` makes this harder. It does not close it.
 - Protecting the working branch against direct pushes does not change any of this. Any branch is enough.
 
@@ -101,7 +102,8 @@ What a person with push access **cannot** do through this alone:
 What the project can do about it today:
 
 1. Give push access only to people you would trust with the `fleet` account itself. That is the real protection.
-   The separate `fleet-check` user only keeps the ordinary checks away from the sign-ins.
+   The separate `fleet-check` user only keeps the checks of `fleet-check.yml` away from the sign-ins; build jobs still
+   run `check_command` as `fleet`.
 2. A lower-trust way exists on GitHub. A person with the
    [Read role in an organisation's repository](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization)
    can open issues, comment, and send pull requests from their own fork, if forking private repositories is allowed
@@ -136,7 +138,7 @@ What the project can do about it today:
 6. Optional, extra: on GitHub Team or Enterprise, a
    [push ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)
    can block pushes that change `.github/workflows/**`, with exceptions for named people. It does not close the
-   `setup_command` way.
+   `setup_command`, `check_command` or agent way.
 7. When a trusted person leaves, or you are unsure: remove their access, end the fleet's agent and `gh` sign-ins and
    sign in again, and look at `~/.ssh/authorized_keys`, running processes and crontab of `fleet`.
 
@@ -171,8 +173,8 @@ node .agents/skills/parallel-delivery/scripts/fleet-server.cjs user fleet-check
 ```
 
    No `gh`, `codex`, or `claude` sign-in goes on `fleet-check`; steps 5 and 6 are for `fleet` only.
-4. **Administrator** — install the agent CLIs (`claude`, `codex`, optionally `agy`). Fleet jobs run only these three
-   tools; other tools are left off the server card.
+4. **Administrator** — install the agent CLIs (`claude`, `codex`, optionally `agy`). Other tools are left off the server
+   card (see section 13).
 5. **You (as `fleet`)** — SSH in as `fleet` using the key given in step 3 (`ssh fleet@<server>`), then sign in without
    a screen (each prints a code to enter in a browser elsewhere):
 
@@ -324,6 +326,8 @@ control what the installer (`fleet-workflows.cjs`) does:
 - **Anyone who can push can run code on the check runner as that runner's user.** Give it its own user,
   `fleet-check`, never `fleet`, with no agent sign-ins, no `gh` sign-in, and no extra rights.
 - **Every push uses the server**, so a busy server queues checks behind other jobs.
+- A server that `setup_command` leaves running must send its output to a file (`> server.log 2>&1 &`), because a build
+  job closes the command's output 5 seconds after `setup_command` ends.
 - Build, review, preflight, and supervise jobs push and comment using the `fleet` user's own `gh` sign-in, not the
   built-in workflow token, because what the built-in token pushes or comments starts no other workflow. Check jobs run
   under `fleet-check` without a `gh` sign-in.
@@ -434,13 +438,15 @@ runner may carry `supervisor`).
   `fleet-check` does not stop that; see
   [Who may push: what push access gives away](#who-may-push-what-push-access-gives-away) in section 3.
 - **Server administrators can read every sign-in on the machine**, including a guest's.
-- Fleet jobs run only `claude`, `codex` and `agy`; other tools are left off the server card.
+- The pass gives jobs to only `claude`, `codex` and `agy`, because only these three come on a server card; a build
+  started by hand with another tool runs when `agent_command_<tool>` is set.
 - Unattended tools use named permission modes and allowed commands (`acceptEdits` + `--allowedTools` for `claude`,
   `--sandbox workspace-write` for `codex`, `--mode auto` for `agy`; read-only for review and coordinator).
   `fleet-job.cjs` refuses the known permission-skipping flags in `agent_command_<tool>`, but no list knows every flag,
   so read this setting yourself.
-- Claude builds load only the `fleet` user's own settings, not the project's `.claude/settings.json`; project rules
-  belong in `AGENTS.md`.
+- With the built-in command, Claude builds load only the `fleet` user's own settings, not the project's
+  `.claude/settings.json`; project rules belong in `AGENTS.md`. If you set `agent_command_claude`, add
+  `--setting-sources user` to it yourself.
 - `actions/checkout` removes `.env` files in the runner checkout every run. Pass runner variables (like
   `FLEET_PORT_START`) through `.env` in the runner's own folder.
 - `FLEET_HUB_TOKEN` is given only to `fleet-supervise.yml` as a GitHub secret; `fleet-pass.cjs` deletes it from

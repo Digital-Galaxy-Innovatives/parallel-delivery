@@ -894,6 +894,9 @@ describe('fleet-workflows.cjs', () => {
       ['unclear-alias.yml', 'on:\n  push: *common\njobs:\n  t:\n    steps:\n      - run: npm run check\n'],
       ['partial-dash.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check-links\n'],
       ['partial-colon.yml', 'on: push\njobs:\n  t:\n    steps:\n      - run: npm run check:all\n'],
+      ['name-workflow.yml', 'on: push\nname: npm run check\njobs:\n  t:\n    steps:\n      - run: echo hi\n'],
+      ['name-step.yml', 'on: push\njobs:\n  t:\n    steps:\n      - name: npm run check\n        run: echo hi\n'],
+      ['name-quoted.yml', 'on: push\njobs:\n  t:\n    steps:\n      - "name": npm run check\n        run: echo hi\n'],
     ];
     for (const [file, body] of cannotTellWorkflows) {
       const p = makeTempRepo({

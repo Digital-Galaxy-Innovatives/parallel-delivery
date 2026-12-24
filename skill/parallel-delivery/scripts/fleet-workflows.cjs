@@ -439,6 +439,9 @@ function fileHoldsCheckCommand(content, checkCommand) {
   for (const raw of toLf(content).split('\n')) {
     const clean = stripYamlComment(raw);
     if (!clean) continue;
+    // A name: line only labels a workflow, job or step; it does not run the command.
+    const pair = splitColon(clean.trimStart().replace(/^-\s+/, ''));
+    if (pair && unquoteScalar(pair[0]) === 'name') continue;
     let from = 0;
     while (from <= clean.length - cmd.length) {
       const idx = clean.indexOf(cmd, from);

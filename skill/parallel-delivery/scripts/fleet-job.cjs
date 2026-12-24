@@ -823,11 +823,12 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
     };
 
     const keptBranch = `fleet-kept/${inputs.issue}-${inputs.brief}`;
-    const pushOrKeep = () => {
-      const pushed = client.gitResult('push', 'origin', inputs.branch);
+    const pushOrKeep = (src = 'HEAD') => {
+      const refspec = src === 'HEAD' ? inputs.branch : `${src}:refs/heads/${inputs.branch}`;
+      const pushed = client.gitResult('push', 'origin', refspec);
       if (pushed.code === 0) return null;
       const reason = (pushed.stderr || pushed.stdout || '').trim().split(/\r?\n/)[0] || `exit ${pushed.code}`;
-      const kept = client.gitResult('push', 'origin', `HEAD:refs/heads/${keptBranch}`);
+      const kept = client.gitResult('push', 'origin', `${src}:refs/heads/${keptBranch}`);
       if (kept.code === 0) {
         return {
           outcome: 'failed',
@@ -902,11 +903,8 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
           // Do not push while a conflict was being solved: the story branch may hold a half-solved merge.
           note = ' Nothing was pushed.';
         } else {
-          const saved = client.gitResult('push', 'origin', `refs/heads/${inputs.branch}:refs/heads/${inputs.branch}`);
-          if (saved.code !== 0) {
-            const reason = (saved.stderr || saved.stdout || '').trim().split(/\r?\n/)[0] || `exit ${saved.code}`;
-            note = ` Pushing ${inputs.branch} was refused (${reason.slice(0, 200)}).`;
-          }
+          const pushFailed = pushOrKeep(`refs/heads/${inputs.branch}`);
+          if (pushFailed) note = ` ${pushFailed.text}`;
         }
         return {
           outcome: 'failed',
@@ -944,6 +942,32 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
         const pushFailed = pushOrKeep();
         if (pushFailed) return pushFailed;
       } else {
+        // Do not stage or commit conflict markers if the agent left a merge, cherry-pick or revert unfinished.
+        const unmerged = listUnmerged(client);
+        const opHead = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']
+          .find((h) => client.gitOk('rev-parse', '--verify', '--quiet', h));
+        if (unmerged.length || opHead) {
+          const pushFailed = pushOrKeep();
+          const saved = pushFailed ? ` ${pushFailed.text}` : '';
+          if (agentRes.timedOut) {
+            const res = outOfTime('The agent');
+            return { ...res, text: `${res.text}${saved}` };
+          }
+          if (agentRes.code !== 0) {
+            // After a failed run, only usage.sh's status word "over" counts, not fleet_usage_limit.
+            const after = checkUsage(inputs.tool, inputs.model, usageDir, env, cfg, { checkLimits: false, timeoutMs: timeLeft() });
+            if (after.over) {
+              return { outcome: 'over', text: `Tool ${inputs.tool} hit its usage limit during the run.${saved}`, resetAt: after.resetAt };
+            }
+          }
+          const which = opHead && opHead !== 'MERGE_HEAD' ? ` (${opHead})` : '';
+          const files = unmerged.length ? ` Unmerged files: ${unmerged.join(', ')}.` : '';
+          return {
+            outcome: 'failed',
+            text: `The agent left an unfinished merge${which}. It was not committed.${files}${saved}`,
+          };
+        }
+
         // Push already-committed work first (ignoring refusal) in case committing the rest fails.
         client.gitResult('push', 'origin', inputs.branch);
 

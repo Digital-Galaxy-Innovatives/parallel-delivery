@@ -604,7 +604,7 @@ process.exit(r.status === null ? 1 : r.status);
               process.exit(0);
             }
           }, 50);
-          setTimeout(() => { clearInterval(wait); process.exit(2); }, 5000);
+          setTimeout(() => { clearInterval(wait); process.exit(2); }, 60000);
         `,
       },
     });
@@ -801,7 +801,7 @@ process.exit(r.status === null ? 1 : r.status);
               process.exit(0);
             }
           }, 50);
-          setTimeout(() => { clearInterval(wait); process.exit(2); }, 5000);
+          setTimeout(() => { clearInterval(wait); process.exit(2); }, 60000);
         `,
       },
     });
@@ -909,5 +909,116 @@ process.exit(r.status === null ? 1 : r.status);
     assert.match(posted.body, /nothing was pushed/i);
     assert.equal(git(p.remote, 'rev-parse', `refs/heads/${branch}`).trim(), beforeSha, 'remote story branch must stay unchanged');
     assert.equal(git(p.remote, 'branch', '--list', 'stray-branch').trim(), '', 'stray branch must not be pushed');
+  });
+
+  test('agent_unfinished_merge_does_not_commit_markers', (t) => {
+    for (const exitCode of [0, 1]) {
+      const branch = `feature/fleet-12-agent-merge-${exitCode}`;
+      const brief = baseBrief({ branch });
+      const p = setupJob(t, {
+        ghState: { briefComment: briefComment(brief) },
+        agents: {
+          claude: `
+            fs.writeFileSync('before.txt', 'saved\\n');
+            fs.writeFileSync('shared.txt', 'base\\n');
+            git('add', 'before.txt', 'shared.txt');
+            git('commit', '-q', '-m', 'before merge');
+            git('checkout', '-q', '-b', 'side');
+            fs.writeFileSync('shared.txt', 'side version\\n');
+            git('add', 'shared.txt');
+            git('commit', '-q', '-m', 'side commit');
+            git('checkout', '-q', ${JSON.stringify(branch)});
+            fs.writeFileSync('shared.txt', 'branch version\\n');
+            git('add', 'shared.txt');
+            git('commit', '-q', '-m', 'branch commit');
+            cp.spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'merge', 'side'], { stdio: 'ignore' });
+            process.exit(${exitCode});
+          `,
+        },
+      });
+      const r = p.runCli('build', inputsForBuild(brief));
+      assert.equal(r.status, 0, r.stderr);
+      const posted = p.state().postedComments[0];
+      assert.equal(parseResult(posted.body).outcome, 'failed', `exit ${exitCode}: ${posted.body}`);
+      assert.match(posted.body, /unfinished merge/i, `exit ${exitCode}: ${posted.body}`);
+      assert.match(posted.body, /not committed/i, `exit ${exitCode}: ${posted.body}`);
+      assert.ok(posted.body.includes('shared.txt'), `exit ${exitCode}: expected shared.txt in ${posted.body}`);
+      assert.equal(git(p.remote, 'show', `refs/heads/${branch}:before.txt`), 'saved\n');
+      assert.equal(git(p.remote, 'show', `refs/heads/${branch}:shared.txt`).includes('<<<<<<<'), false);
+    }
+
+    // Cherry-pick conflict exits 0 -> also refused without committing.
+    const cpBranch = 'feature/fleet-12-agent-cherry-pick';
+    const cpBrief = baseBrief({ branch: cpBranch });
+    const pCp = setupJob(t, {
+      ghState: { briefComment: briefComment(cpBrief) },
+      agents: {
+        claude: `
+          fs.writeFileSync('before.txt', 'saved\\n');
+          fs.writeFileSync('shared.txt', 'base\\n');
+          git('add', 'before.txt', 'shared.txt');
+          git('commit', '-q', '-m', 'base');
+          git('checkout', '-q', '-b', 'side');
+          fs.writeFileSync('shared.txt', 'side version\\n');
+          git('add', 'shared.txt');
+          git('commit', '-q', '-m', 'side commit');
+          const sideSha = git('rev-parse', 'HEAD').trim();
+          git('checkout', '-q', ${JSON.stringify(cpBranch)});
+          fs.writeFileSync('shared.txt', 'branch version\\n');
+          git('add', 'shared.txt');
+          git('commit', '-q', '-m', 'branch commit');
+          cp.spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'cherry-pick', sideSha], { stdio: 'ignore' });
+          process.exit(0);
+        `,
+      },
+    });
+    const rCp = pCp.runCli('build', inputsForBuild(cpBrief));
+    assert.equal(rCp.status, 0, rCp.stderr);
+    const postedCp = pCp.state().postedComments[0];
+    assert.equal(parseResult(postedCp.body).outcome, 'failed', postedCp.body);
+    assert.match(postedCp.body, /unfinished merge/i);
+    assert.match(postedCp.body, /not committed/i);
+    assert.ok(postedCp.body.includes('shared.txt'), postedCp.body);
+    assert.equal(git(pCp.remote, 'show', `refs/heads/${cpBranch}:before.txt`), 'saved\n');
+    assert.equal(git(pCp.remote, 'show', `refs/heads/${cpBranch}:shared.txt`).includes('<<<<<<<'), false);
+  });
+
+  test('agent_leaving_branch_refused_push_saves_fleet_kept_branch', (t) => {
+    const branch = 'feature/fleet-12-left-kept';
+    const brief = baseBrief({ branch });
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          fs.writeFileSync('first.txt', 'first\\n');
+          git('add', 'first.txt');
+          git('commit', '-q', '-m', 'first');
+          const wait = setInterval(() => {
+            if (fs.existsSync(o + '/periodic-pushed')) {
+              clearInterval(wait);
+              fs.writeFileSync('first.txt', 'amended\\n');
+              git('add', 'first.txt');
+              git('commit', '-q', '--amend', '-m', 'amended');
+              git('checkout', '-q', '-b', 'stray-branch');
+              process.exit(0);
+            }
+          }, 50);
+          setTimeout(() => { clearInterval(wait); process.exit(2); }, 60000);
+        `,
+      },
+    });
+    const opts = `{
+      pushIntervalMs: 120,
+      onPeriodicPush: () => {
+        require('node:fs').writeFileSync(${JSON.stringify(posix(path.join(p.outside, 'periodic-pushed')))}, 'yes');
+      },
+    }`;
+    const r = p.runJobChild('build', inputsForBuild(brief), opts);
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed', posted.body);
+    assert.match(posted.body, /fleet-kept\/12-900/);
+    assert.equal(git(p.remote, 'show', `refs/heads/${branch}:first.txt`), 'first\n');
+    assert.equal(git(p.remote, 'show', 'refs/heads/fleet-kept/12-900:first.txt'), 'amended\n');
   });
 });
