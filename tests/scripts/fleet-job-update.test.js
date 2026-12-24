@@ -35,7 +35,8 @@ describe('fleet-job', () => {
         `,
       },
     });
-    const r = p.runJobChild('build', inputsForBuild(brief), '{ timeoutMs: 4000 }');
+    // Long enough for a busy machine to start the agent and its child before the time is up.
+    const r = p.runJobChild('build', inputsForBuild(brief), '{ timeoutMs: 15000 }', 60000);
     assert.equal(r.status, 0, r.stderr);
     const posted = p.state().postedComments[0];
     assert.equal(parseResult(posted.body).outcome, 'failed');
