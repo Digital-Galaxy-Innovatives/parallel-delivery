@@ -1,5 +1,6 @@
 # Project settings for the parallel-delivery skill. Copy to delivery.yml at the repository root and fill it in.
 # Keep the "key: value" lines on one line each: the scripts read them with a plain text search.
+# Write each key as it is here: small letters, and the colon right after it. A line with "Key:" or "key :" is refused or not read.
 # Never put a secret, password or token in this file.
 
 project: My Project

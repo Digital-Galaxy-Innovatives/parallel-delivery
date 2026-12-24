@@ -44,18 +44,36 @@ $lines = if (Test-Path $cfg) { @(Get-Content $cfg | ForEach-Object { $_ -replace
 # A value is the text before a " # comment"; a value that is only a comment (key:   # later) is empty.
 function Get-Clean([string]$Value) { $v = ($Value -replace '\s+#.*$', '').Trim(); if ($v.StartsWith('#')) { '' } else { $v } }
 function Get-Setting([string]$Key) {
-  $line = $lines | Where-Object { $_ -match "^$([regex]::Escape($Key))\s*:" } | Select-Object -First 1
+  $line = $lines | Where-Object { $_ -cmatch "^$([regex]::Escape($Key)):" } | Select-Object -First 1
   if (-not $line) { return '' }
-  return Get-Clean ($line -replace "^$([regex]::Escape($Key))\s*:\s*", '')
+  return Get-Clean ($line -creplace "^$([regex]::Escape($Key)):\s*", '')
 }
 function Get-Label([string]$Key) {
   $in = $false
   foreach ($l in $lines) {
-    if ($l -match '^labels:') { $in = $true; continue }
+    if ($l -cmatch '^labels:') { $in = $true; continue }
     if ($in -and $l -match '^[^\s#]') { break }
-    if ($in -and $l -match "^\s+$Key\s*:\s*(.*)$") { return Get-Clean $Matches[1] }
+    if ($in -and $l -cmatch "^\s+${Key}:\s*(.*)$") { return Get-Clean $Matches[1] }
   }
   return ''
+}
+# Reports each line that has one of these keys in other letter case or with a space before the colon, and answers whether
+# there was none. A setting is read as "key:" exactly, so such a line would be passed over without a word. The same in
+# every script and its twin. labels.x is the name x under labels:.
+function Test-Spelling([string]$Area, [string[]]$Keys) {
+  $right = @{}; foreach ($k in $Keys) { $right[$k] = $k }
+  $n = 0; $inside = $false; $ok = $true
+  foreach ($l in $lines) {
+    $n++
+    if ($l -match '^[^ \t#]') { $inside = $l -cmatch '^labels:' }
+    $text = $l -replace '^[ \t]+', ''; $under = if ($text.Length -lt $l.Length) { 'labels.' } else { '' }
+    if (($under -and -not $inside) -or $text -cnotmatch '^([A-Za-z0-9_.-]+)[ \t]*:') { continue }
+    $key = $text.Substring(0, $text.IndexOf(':')); $want = $right[$under + $Matches[1]]
+    if (-not $want -or "$under$key" -ceq $want) { continue }
+    Write-Line FAIL $Area "delivery.yml line ${n}: '${key}:' is not read" "write '$($want.Substring($under.Length)):', in this letter case and with no space before the colon"
+    $ok = $false
+  }
+  return $ok
 }
 
 # ---- 1. settings ----
@@ -63,6 +81,14 @@ if (-not (Test-Path $cfg)) {
   Write-Line FAIL settings "no delivery.yml at $root" "copy delivery.example.yml from the skill's folder and fill it in"
   Write-Summary
 }
+# The settings of the other scripts too, so that they are put right before one of those refuses to run.
+$spellingOk = Test-Spelling settings @(
+  'project', 'working_branch', 'release_branch', 'release_branch_by', 'check_command', 'setup_command', 'agents',
+  'usage_limit', 'preflight_timeout_seconds', 'merge_method', 'checks_timeout_minutes', 'review_record',
+  'check_database_prefix', 'check_database_variable', 'check_database_from', 'check_database_drop_command',
+  'check_machine_errors', 'merge_working_branch_by', 'labels', 'labels.agent_ready', 'labels.human_only',
+  'labels.needs_decision', 'owner_review_paths', 'owner_approved_label', 'deploy_command', 'health_url',
+  'defect_form')
 $missing = @('working_branch', 'release_branch', 'check_command', 'merge_working_branch_by') | Where-Object { -not (Get-Setting $_) }
 if ($missing) {
   Write-Line FAIL settings "delivery.yml leaves empty: $($missing -join ' ')" 'fill them in (delivery.example.yml explains each)'
@@ -71,7 +97,7 @@ if ($missing) {
   if ((Get-Setting 'project') -eq 'My Project') { $ph += 'project: My Project' }
   if ($lines -match 'test\.example\.com') { $ph += 'test.example.com' }
   if ($ph) { Write-Line WARN settings "delivery.yml still has example values: $($ph -join ', ')" "replace them with the project's own" }
-  else { Write-Line OK settings 'delivery.yml has the settings the scripts need' }
+  elseif ($spellingOk) { Write-Line OK settings 'delivery.yml has the settings the scripts need' }
 }
 $working = Get-Setting 'working_branch'; if (-not $working) { $working = 'dev' }
 
@@ -383,6 +409,7 @@ foreach ($raw in ($agents -split ',')) {
   $i = $item.IndexOf(':')
   if ($i -ge 0) { $tool = $item.Substring(0, $i); $model = $item.Substring($i + 1) } else { $tool = $item; $model = '' }
   $area = "agent $item"; $note = Get-Note $tool
+  if (-not (Test-Spelling $area "agent_command_$tool")) { continue }
   $template = Get-Setting "agent_command_$tool"; if (-not $template) { $template = $BuiltinRun[$tool] }
   if (-not $template) { Write-Line FAIL $area 'unknown tool' "add agent_command_${tool}: <how to run it unattended> to delivery.yml"; continue }
   $exe = Get-FirstWord $template

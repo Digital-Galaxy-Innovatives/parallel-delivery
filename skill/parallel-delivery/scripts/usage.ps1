@@ -19,6 +19,19 @@ function Get-Setting([string]$Key) {
   }
 }
 
+# Names each line that has one of these keys in other letter case or with a space before the colon. A setting is read as
+# "key:" exactly, so such a line would be passed over without a word. The same in every script and its twin.
+function Get-Misspelt([string[]]$Keys) {
+  $right = @{}; foreach ($k in $Keys) { $right[$k] = $k }
+  $n = 0
+  foreach ($line in $config) {
+    $n++
+    if ($line -cnotmatch '^([A-Za-z0-9_.-]+)[ \t]*:') { continue }
+    $key = $line.Substring(0, $line.IndexOf(':')); $want = $right[$Matches[1]]
+    if ($want -and $key -cne $want) { "delivery.yml line ${n}: '${key}:' is not read. Write '${want}:', in this letter case and with no space before the colon." }
+  }
+}
+
 function Read-Json([string]$Text) {
   try { ConvertFrom-Json -InputObject $Text -AsHashtable -NoEnumerate -ErrorAction Stop }
   catch { $null }
@@ -171,6 +184,8 @@ try {
   [Console]::Error.WriteLine('usage: could not read delivery.yml from this project')
   exit 1
 }
+$wrong = Get-Misspelt 'usage_limit', 'agents'
+if ($wrong) { [Console]::Error.WriteLine($wrong -join "`n"); exit 1 }
 $culture = [Globalization.CultureInfo]::InvariantCulture
 $hour = 3600; $day = 24 * $hour; $week = 7 * $day; $fiveHours = 5 * $hour
 $now = [datetimeoffset]::UtcNow.ToUnixTimeSeconds()

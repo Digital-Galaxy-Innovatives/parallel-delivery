@@ -25,6 +25,9 @@ Exit code 0 means ready (no FAIL line), 1 not ready.
 ## What it checks
 
 1. **settings**: `delivery.yml` exists and fills the settings the scripts need; example values left in are a WARN.
+   Settings are read as `key:` exactly: a line that has a setting of the bash and PowerShell scripts, or a label name
+   under `labels:`, in other letter case or with a space before the colon (`Review_Record:`, `review_record :`) is a
+   FAIL with its line number and the right spelling. `agent_command_<tool>` is looked at with its agent.
 2. **git**: `origin` answers and has the working branch.
 3. **github**: `gh` is installed, signed in, and can push to the repository.
 4. **labels**: the board's labels exist (WARN, with the `gh label create` lines).
@@ -47,8 +50,8 @@ or limit-hit age when available.
 | `unknown` | Neither window is over and at least one window is unavailable. Gemini, OpenCode, and other tools without a local reader also use this token. |
 
 The exit code is **0** for a completed report, including `over` and `unknown` results, and **1** if the script
-cannot read `delivery.yml` or the invocation is invalid. The default `usage_limit` is **90**, with whole percentages
-from 50 to 100 accepted. At 100, early switching is off and actual exhaustion still applies.
+cannot read `delivery.yml`, the key `usage_limit` or `agents` is misspelt there (`agents :`), or the invocation is
+invalid. The default `usage_limit` is **90**, with whole percentages from 50 to 100 accepted. At 100, early switching is off and actual exhaustion still applies.
 
 The scripts look at Codex session files modified in the last seven days, and Claude transcripts modified in the last
 five hours that mention a limit hit. Codex's reading is the last `rate_limits`

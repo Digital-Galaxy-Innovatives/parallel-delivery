@@ -58,12 +58,39 @@ clean() { tr -d '\r' | sed 's/[[:space:]]\{1,\}#.*$//; s/^[[:space:]]*//; s/^#.*
 get() { [ -f "$cfg" ] && sed -n "s/^$1:[[:space:]]*//p" "$cfg" | head -1 | clean || true; }
 get_label() { [ -f "$cfg" ] && tr -d '\r' <"$cfg" | sed -n '/^labels:/,/^[^[:space:]#]/p' |
   sed -n "s/^[[:space:]]\{1,\}$1:[[:space:]]*//p" | head -1 | clean || true; }
+# Reports each line that has one of these keys in other letter case or with a space before the colon; the exit code is 1
+# when there is one. A setting is read as "key:" exactly, so such a line would be passed over without a word. The same
+# in every script and its twin. labels.x is the name x under labels:.
+check_spelling() { # area key...
+  local area=$1 wrong message fix; shift
+  wrong=$(tr -d '\r' < "$cfg" | LC_ALL=C awk -v keys="$*" '
+    BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) right[tolower(k[i])] = k[i] }
+    /^[^ \t#]/ { inside = ($0 ~ /^labels:/) }
+    {
+      text = $0; under = sub(/^[ \t]+/, "", text) ? "labels." : ""
+      if ((under != "" && !inside) || !match(text, /^[A-Za-z0-9_.-]+[ \t]*:/)) next
+      key = name = substr(text, 1, RLENGTH - 1); sub(/[ \t]+$/, "", name); name = under tolower(name)
+      if (!(name in right) || under key == right[name]) next
+      printf "delivery.yml line %d: \047%s:\047 is not read\n", NR, key
+      printf "write \047%s:\047, in this letter case and with no space before the colon\n", substr(right[name], length(under) + 1)
+    }')
+  [ -n "$wrong" ] || return 0
+  while IFS= read -r message && IFS= read -r fix; do say FAIL "$area" "$message" "$fix"; done <<<"$wrong"
+  return 1
+}
 
 # ---- 1. settings ----
 if [ ! -f "$cfg" ]; then
   say FAIL settings "no delivery.yml at $root" "copy delivery.example.yml from the skill's folder and fill it in"
   summary
 fi
+# The settings of the other scripts too, so that they are put right before one of those refuses to run.
+spelling_ok=1
+check_spelling settings project working_branch release_branch release_branch_by check_command setup_command agents \
+    usage_limit preflight_timeout_seconds merge_method checks_timeout_minutes review_record check_database_prefix \
+    check_database_variable check_database_from check_database_drop_command check_machine_errors \
+    merge_working_branch_by labels labels.agent_ready labels.human_only labels.needs_decision owner_review_paths \
+    owner_approved_label deploy_command health_url defect_form || spelling_ok=0
 missing=""
 for k in working_branch release_branch check_command merge_working_branch_by; do
   [ -n "$(get "$k")" ] || missing="$missing $k"
@@ -76,7 +103,7 @@ else
   grep -q 'test\.example\.com' "$cfg" && placeholders="${placeholders:+$placeholders, }test.example.com"
   if [ -n "$placeholders" ]; then
     say WARN settings "delivery.yml still has example values: $placeholders" "replace them with the project's own"
-  else
+  elif [ "$spelling_ok" = 1 ]; then
     say OK settings "delivery.yml has the settings the scripts need"
   fi
 fi
@@ -457,6 +484,7 @@ for raw in "${items[@]+"${items[@]}"}"; do
   item=$(printf '%s' "$raw" | clean); [ -n "$item" ] || continue
   tool=${item%%:*}; model=""; [ "$item" != "$tool" ] && model=${item#*:}
   area="agent $item"; note=$(note_for "$tool")
+  check_spelling "$area" "agent_command_$tool" || continue
   template=$(get "agent_command_$tool"); [ -n "$template" ] || template=$(builtin_run "$tool")
   if [ -z "$template" ]; then
     say FAIL "$area" "unknown tool" "add agent_command_$tool: <how to run it unattended> to delivery.yml"; continue

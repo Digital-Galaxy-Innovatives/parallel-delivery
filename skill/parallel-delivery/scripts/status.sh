@@ -14,6 +14,21 @@ root=$(git rev-parse --show-toplevel)
 cfg="$root/delivery.yml"
 # tr -d '\r': a delivery.yml saved with Windows line endings would otherwise give values ending in a carriage return.
 get() { [ -f "$cfg" ] && tr -d '\r' < "$cfg" | sed -n "s/^$1:[[:space:]]*//p" | sed 's/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1 || true; }
+# Names each line that has one of these keys in other letter case or with a space before the colon. A setting is read as
+# "key:" exactly, so such a line would be passed over without a word. The same in every script and its twin.
+misspelt() {
+  tr -d '\r' < "$cfg" | LC_ALL=C awk -v keys="$*" '
+    BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) right[tolower(k[i])] = k[i] }
+    match($0, /^[A-Za-z0-9_.-]+[ \t]*:/) {
+      key = name = substr($0, 1, RLENGTH - 1); sub(/[ \t]+$/, "", name); name = tolower(name)
+      if ((name in right) && key != right[name])
+        printf "delivery.yml line %d: \047%s:\047 is not read. Write \047%s:\047, in this letter case and with no space before the colon.\n", NR, key, right[name]
+    }'
+}
+if [ -f "$cfg" ]; then
+  wrong=$(misspelt working_branch health_url)
+  [ -z "$wrong" ] || { echo "$wrong" >&2; exit 1; }
+fi
 working=$(get working_branch); working=${working:-dev}
 health=$(get health_url)
 
