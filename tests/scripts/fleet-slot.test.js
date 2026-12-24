@@ -2,15 +2,18 @@
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const scriptPath = path.resolve(__dirname, '../../skill/parallel-delivery/scripts/fleet-slot.cjs');
 
-function runCli(...args) {
+function runCli(args, env) {
   return spawnSync(process.execPath, [scriptPath, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 15000,
+    ...(env ? { env } : {}),
   });
 }
 
@@ -72,7 +75,7 @@ describe('fleet-slot', () => {
   });
 
   test('CLI prints three KEY=value lines for a valid issue', () => {
-    const r = runCli('42');
+    const r = runCli(['42']);
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split(/\r?\n/), [
       'FLEET_SLOT=42',
@@ -83,10 +86,70 @@ describe('fleet-slot', () => {
 
   test('CLI refuses missing, extra, or invalid arguments', () => {
     for (const args of [[], ['0'], ['-3'], ['abc'], ['1.2'], ['1', '2']]) {
-      const r = runCli(...args);
+      const r = runCli(args);
       assert.notEqual(r.status, 0, `expected failure for args ${JSON.stringify(args)}`);
       assert.equal(r.stdout, '');
       assert.ok(r.stderr.trim().length > 0);
     }
+  });
+
+  test('port_start_from_env_and_file_and_refusals', (t) => {
+    const { slotFor } = require(scriptPath);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-slot-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'port-start');
+    const missing = path.join(dir, 'missing');
+    const saved = process.env.FLEET_PORT_START;
+    t.after(() => {
+      if (saved === undefined) delete process.env.FLEET_PORT_START;
+      else process.env.FLEET_PORT_START = saved;
+    });
+
+    // Missing file and unset env fall back to 20000.
+    delete process.env.FLEET_PORT_START;
+    assert.equal(slotFor(5, missing).portBase, 20100);
+
+    // File sets port start (first line only, ignores later lines).
+    fs.writeFileSync(file, '30000\n# comment\n40000\n');
+    assert.equal(slotFor(5, file).portBase, 30100);
+    assert.equal(slotFor(5, file).env.FLEET_PORT_BASE, '30100');
+
+    // Exact bounds accepted: 1024 and 53536 (53536 + 599*20 + 19 = 65535).
+    fs.writeFileSync(file, '1024\n');
+    assert.equal(slotFor(600, file).portBase, 1024);
+    fs.writeFileSync(file, '53536\n');
+    assert.equal(slotFor(599, file).portBase + 19, 65535);
+
+    // Env overrides file (even when file has an invalid value).
+    fs.writeFileSync(file, 'bad\n');
+    process.env.FLEET_PORT_START = '40000';
+    assert.equal(slotFor(5, file).portBase, 40100);
+
+    // CLI honours FLEET_PORT_START.
+    const cliOk = runCli(['5'], { ...process.env, FLEET_PORT_START: '40000' });
+    assert.equal(cliOk.status, 0, cliOk.stderr);
+    assert.match(cliOk.stdout, /^FLEET_PORT_BASE=40100$/m);
+
+    // Refusals name where it was set.
+    for (const bad of ['1023', '53537', '0', '-1024', '20000.5', 'abc', '20k', '']) {
+      fs.writeFileSync(file, `${bad}\n`);
+      delete process.env.FLEET_PORT_START;
+      assert.throws(() => slotFor(1, file), (err) => err.message.includes(file), `file should refuse ${JSON.stringify(bad)}`);
+    }
+    for (const bad of ['1023', '53537', '0', '-1024', '20000.5', 'abc', '20k']) {
+      process.env.FLEET_PORT_START = bad;
+      assert.throws(() => slotFor(1, missing), /FLEET_PORT_START/, `env should refuse ${JSON.stringify(bad)}`);
+      const cliBad = runCli(['1'], { ...process.env, FLEET_PORT_START: bad });
+      assert.notEqual(cliBad.status, 0);
+      assert.match(cliBad.stderr, /FLEET_PORT_START/);
+    }
+
+    // --help mentions FLEET_PORT_START, the file path, default and range.
+    const help = runCli(['--help']);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /FLEET_PORT_START/);
+    assert.match(help.stdout, /\/etc\/parallel-delivery\/port-start/);
+    assert.match(help.stdout, /20000/);
+    assert.match(help.stdout, /1024/);
   });
 });

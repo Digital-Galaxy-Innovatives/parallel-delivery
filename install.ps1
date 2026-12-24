@@ -1,11 +1,13 @@
 # Install or update the parallel-delivery skill in a project.
-#   .\install.ps1 [-Target <path to the project>]        (default: the current folder)
+#   .\install.ps1 [-Target <path to the project>] [-PublicRepositoryIsSafe]   (default: the current folder)
 # Copies the skills parallel-delivery and log-defect to .agents/skills/ (Codex and tools that read the shared skills
 # folder) and .claude/skills/ (Claude Code), adds a section to AGENTS.md, and creates delivery.yml if it is missing.
+# When delivery.yml has fleet: on, installs fleet workflows into .github/workflows/ (needs Node 22 or later).
 # Running it again updates the skill; delivery.yml and the rest of AGENTS.md are never overwritten.
-param([string]$Target = '.', [switch]$Help)
+[CmdletBinding()]
+param([string]$Target = '.', [switch]$PublicRepositoryIsSafe, [switch]$Help)
 $ErrorActionPreference = 'Stop'
-if ($Help) { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 4 | ForEach-Object { $_ -replace '^# ?', '' }; exit 0 }
+if ($Help) { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 5 | ForEach-Object { $_ -replace '^# ?', '' }; exit 0 }
 
 $here = $PSScriptRoot
 if (-not (Test-Path -PathType Container $Target)) {
@@ -48,6 +50,64 @@ function Write-Utf8([string]$path, [string]$text) {
   [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($bom)))
 }
 
+# Read fleet: without Node, the same way scripts/fleet/settings.cjs reads it.
+function Get-FleetSetting([string]$path) {
+  if (-not (Test-Path -PathType Leaf $path)) { return '' }
+  foreach ($line in ((Read-Utf8 $path) -split "\r?\n")) {
+    if ($line.StartsWith('fleet:')) {
+      $v = $line.Substring(6).TrimStart()
+      $v = $v -replace '^#.*$', '' -replace '\s+#.*$', ''
+      return $v.TrimEnd()
+    }
+  }
+  return ''
+}
+$settings = Join-Path $target 'delivery.yml'
+$wroteWorkflows = $false
+if ((Get-FleetSetting $settings) -ceq 'on') {
+  $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $nodeCmd) {
+    [Console]::Error.WriteLine('fleet is on in delivery.yml, which needs Node 22 or later, and node was not found.')
+    exit 1
+  }
+  $ErrorActionPreference = 'Continue'
+  $nodeVersion = (& $nodeCmd.Source -p 'process.versions.node' 2>$null | Out-String).Trim()
+  $nodeExit = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  $nodeMajor = 0
+  if ($nodeExit -eq 0 -and $nodeVersion -match '^(\d+)\.') { $nodeMajor = [int]$Matches[1] }
+  if ($nodeMajor -lt 22) {
+    $shown = if ($nodeVersion) { $nodeVersion } else { 'unknown' }
+    [Console]::Error.WriteLine("fleet is on in delivery.yml, which needs Node 22 or later (found Node $shown).")
+    exit 1
+  }
+  # Run before anything else is written, so a refusal leaves the project untouched.
+  $wfArgs = @((Join-Path $src 'scripts/fleet-workflows.cjs'), $target)
+  if ($PublicRepositoryIsSafe) { $wfArgs += '--public-repository-is-safe' }
+  $ErrorActionPreference = 'Continue'
+  $wfLines = & $nodeCmd.Source @wfArgs
+  $wfExit = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  foreach ($line in @($wfLines)) { if ($null -ne $line) { $line } }
+  if ($wfExit -ne 0) { exit $wfExit }
+  foreach ($line in @($wfLines)) {
+    if ($line -match '^(Installed|Updated) ') { $wroteWorkflows = $true; break }
+  }
+} else {
+  $tplDir = Join-Path $src 'templates/workflows'
+  $oldWorkflows = @()
+  if (Test-Path -PathType Container $tplDir) {
+    foreach ($tpl in (Get-ChildItem -Path $tplDir -Filter '*.yml' | Sort-Object Name)) {
+      if (Test-Path (Join-Path $target ".github/workflows/$($tpl.Name)")) {
+        $oldWorkflows += $tpl.Name
+      }
+    }
+  }
+  if ($oldWorkflows.Count -gt 0) {
+    [Console]::Error.WriteLine("WARNING: fleet is not on in delivery.yml, but these fleet workflow(s) are still in .github/workflows and remain active: $($oldWorkflows -join ', '). To stop them, disable them in GitHub Actions or delete them from .github/workflows and push to the default branch.")
+  }
+}
+
 foreach ($name in 'parallel-delivery', 'log-defect') {
   foreach ($root in '.agents/skills', '.claude/skills') {
     $dest = Join-Path $target "$root/$name"
@@ -62,7 +122,6 @@ foreach ($name in 'parallel-delivery', 'log-defect') {
   }
 }
 
-$settings = Join-Path $target 'delivery.yml'
 if (Test-Path $settings) { 'Kept delivery.yml' } else {
   Copy-Item (Join-Path $src 'delivery.example.yml') $settings
   'Created delivery.yml: fill it in before the first use'
@@ -116,4 +175,8 @@ if (-not (($attrText -split "\r?\n") -contains $rule)) {
 if ((Invoke-Git -C $target check-ignore -q .claude/skills/parallel-delivery/SKILL.md).Code -eq 0) {
   "WARNING: .gitignore ignores .claude/skills, so Claude Code's copy will not be committed. Ignore '.claude/*' instead of '.claude/' and add the line '!.claude/skills/'."
 }
-'Done. Commit .agents/skills, .claude/skills, AGENTS.md, delivery.yml and .gitattributes.'
+if ($wroteWorkflows) {
+  'Done. Commit .agents/skills, .claude/skills, .github/workflows, AGENTS.md, delivery.yml and .gitattributes.'
+} else {
+  'Done. Commit .agents/skills, .claude/skills, AGENTS.md, delivery.yml and .gitattributes.'
+}

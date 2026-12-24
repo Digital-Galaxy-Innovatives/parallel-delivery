@@ -1,0 +1,380 @@
+# Work servers and the fleet
+
+This guide covers running `parallel-delivery` on Linux work servers so stories are built, reviewed, checked, and merged
+without a laptop staying open. Read it in order the first time.
+
+## 1. What it is
+
+A **work server** is an always-on Linux machine you control. People SSH in under their own user. A separate ordinary
+user, `fleet`, runs GitHub Actions self-hosted **runners** for unattended build, review, preflight, and supervisor jobs.
+Check runners use their own user, `fleet-check`, never `fleet`, because `fleet` holds the agent sign-ins and whoever
+can push runs code on the check runner.
+
+One **supervision pass** (`fleet-pass.cjs`) reads the board on GitHub, applies fixed rules, asks `coordinator_agent`
+only for judgement, starts workflow runs, and keeps one comment up to date on one open issue titled
+**`Delivery status`**.
+
+| Workflow | How it starts | Runner labels | Runs |
+|---|---|---|---|
+| `fleet-supervise.yml` | Timer (`fleet_supervise_every_minutes`) or by hand | `supervisor` | `fleet-pass.cjs` |
+| `fleet-preflight.yml` | By hand | `fleet`, `server-<name>`, `agent-<tool>` | `fleet-job.cjs preflight` (server card) |
+| `fleet-build.yml` | Dispatched by `fleet-pass.cjs` | `fleet`, `server-<name>`, `agent-<tool>` | `fleet-job.cjs build` |
+| `fleet-review.yml` | Dispatched by `fleet-pass.cjs` | `fleet`, `server-<name>`, `agent-<tool>` | `fleet-job.cjs review` (read-only) |
+| `fleet-check.yml` | Every push (`branches: ['**']`) or by hand | `fleet`, `fleet-check` | `fleet-job.cjs check` |
+
+All runners use `--no-default-labels` so they never pick up ordinary GitHub jobs.
+
+What it does not do: it never merges into `release_branch`, never deploys to production, never reviews or merges fork
+pull requests, and never takes a story claimed by a person or labelled `human-only` or `needs-decision`.
+`fleet-server.cjs` only prints commands; it changes nothing itself.
+
+## 2. Two ways to work, mixed freely
+
+| Mode (`work_modes`) | Where files live | Who uses it |
+|---|---|---|
+| `server-user` | A person's own clone on a work server | Developers over SSH |
+| `local` | A person's own computer | Developers working locally |
+
+Both meet on GitHub with the same rules: one story, one branch, one worktree, claimed by assignment, pushed after every
+commit. The shared clone mode (`server-common`) is **not built yet**; `work-on.cjs` refuses a `work_modes` setting
+that allows only `server-common`.
+
+Claim and open a story with `work-on.cjs`:
+
+```bash
+node .agents/skills/parallel-delivery/scripts/work-on.cjs 42
+```
+
+It assigns issue `#42` to your `gh` account, creates or reopens `<repo>-42` beside your clone (from
+`origin/<working_branch>`, or the pushed story branch), writes `fleet-env` in the worktree's git directory, runs
+`setup_command` once, and prints the worktree path on the last line of stdout. Push after every commit with `git push`.
+
+Open or return to a `tmux` session named `<repo>-42` with the slot variables exported (`tmux` 3.2+):
+
+```bash
+node .agents/skills/parallel-delivery/scripts/work-on.cjs 42 --attach
+```
+
+Other options: `--branch <name>` (pick among pushed branches) and `--initials <xx>` (override branch initials). Exit
+code `3` means the worktree is ready but `tmux` is missing or older than 3.2.
+
+A story assigned without the `fleet` label is a person's: the pass never builds or reassigns it, though it still
+reviews the pull request, watches overlaps on pushed branches, and merges when `merge_working_branch_by` is
+`coordinator`. `work-on.cjs` refuses any issue labelled `fleet` or assigned to another account.
+
+## 3. Before you start
+
+- **The repository must be PRIVATE** (or `INTERNAL`). Self-hosted runners execute workflow and pull-request code on
+  your server; on a public repository, strangers can run their code there. `fleet-workflows.cjs` refuses public or
+  unknown visibility unless you pass `--public-repository-is-safe`.
+- **Linux** for every work server (with `bash`, `systemd` for runner services and linger).
+- **Accounts**: a dedicated GitHub account for `fleet` (access to this repository only), one per person, and agent
+  accounts licensed for unattended use.
+
+## 4. Set up a server, step by step
+
+**Administrator** has `sudo` on the server; **You** set up the `fleet` account over SSH.
+
+1. **You or Administrator** — check installed tools and suggested runner count (`--json` for JSON output):
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-server.cjs check
+```
+
+2. **Administrator** — print and run commands to create `fleet` and `fleet-check` (no sudo/docker/podman, mode `700`
+   home, SSH key, and `loginctl enable-linger`). Replace `<path-to-public-key-file>`, review, and run. Repeat per
+   developer:
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-server.cjs user fleet
+```
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-server.cjs user fleet-check
+```
+
+   No `gh`, `codex`, or `claude` sign-in goes on `fleet-check`; steps 5 and 6 are for `fleet` only.
+
+3. **Administrator** — install `git`, **Node 22+**, and `tmux` 3.2+. Every fleet workflow runs `fleet-pass.cjs` or
+   `fleet-job.cjs` under the runner service, which does not load `~/.bashrc` or `nvm`, so Node 22+ must be reachable on
+   the service's `PATH` (see step 8). A distribution's `gh` package can be 2.46; `work-on.cjs` works with it, but
+   `fleet-pass.cjs` needs **2.48+**. Install `gh` from GitHub's package source:
+   <https://github.com/cli/cli/blob/trunk/docs/install_linux.md>
+4. **Administrator** — install the agent CLIs (`claude`, `codex`, optionally `agy`).
+5. **You (as `fleet`)** — SSH in as `fleet` using the key given in step 2 (`ssh fleet@<server>`), then sign in without
+   a screen (each prints a code to enter in a browser elsewhere):
+
+```bash
+gh auth login --web
+```
+
+```bash
+codex login --device-auth
+```
+
+```bash
+claude auth login
+```
+
+   Antigravity (`agy`) on Linux is untried; verify it before adding it to `agents:`. The `fleet` user needs its own
+   sign-ins: whether a runner's user can use a person's was not tested, and is taken as no.
+6. **You (as `fleet`)** — set git identity (`fleet-job.cjs` requires both):
+
+```bash
+git config --global user.name "Fleet Bot"
+```
+
+```bash
+git config --global user.email "fleet@example.com"
+```
+
+7. **Administrator** — register runners using one lower-case `<server>` name. Fill in `<RUNNER_REGISTRATION_TOKEN>`,
+   `<RUNNER_ARCHIVE_URL>`, and `<RUNNER_ARCHIVE_SHA256>` from *Settings -> Actions -> Runners -> New self-hosted
+   runner*. Every command passes `--no-default-labels`.
+
+   Build runner (runs as `fleet`; repeat with `--number 2`, ... up to your capacity):
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-server.cjs runner --repo <owner>/<repo> --server <server> --kind build --number 1 --tools claude,codex
+```
+
+   Check runner (sets up the runner under `fleet-check`, never `fleet`):
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-server.cjs runner --repo <owner>/<repo> --server <server> --kind check --number 1
+```
+
+   Supervisor runner (runs as `fleet`; **only one** per repository):
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-server.cjs runner --repo <owner>/<repo> --server <server> --kind supervisor --number 1
+```
+
+8. **Administrator** — make sure `node` (22+) is on each runner service's `PATH`. Services started by `svc.sh` do not
+   load `~/.bashrc` or `nvm`. Put `node` in `/usr/bin` or `/usr/local/bin`, or add its directory to `.path` in the
+   runner folder and restart the service.
+
+## 5. Turn it on
+
+1. Edit `delivery.yml` at the project root:
+
+```yaml
+fleet: on
+work_modes: server-user, local
+coordinator_agent: claude:<model>
+agents: claude:<model>, codex:<model>
+fleet_usage_limit: 70
+fleet_supervise_every_minutes: 15
+fleet_job_timeout_minutes: 120
+fleet_max_attempts: 2
+fleet_max_review_rounds: 2
+fleet_card_days: 14
+overlap_ignore: CHANGELOG.md
+```
+
+2. Run the installer from your clone of `parallel-delivery` (it checks Node 22+ and visibility, then runs
+   `fleet-workflows.cjs`):
+
+```bash
+./install.sh /path/to/project
+```
+
+```powershell
+.\install.ps1 -Target C:\path\to\project
+```
+
+3. Commit `.agents/skills`, `.claude/skills`, `.github/workflows`, `AGENTS.md`, `delivery.yml`, and `.gitattributes` on
+   `working_branch` (or a branch not yet merged into the default branch).
+4. **Before putting the workflows on the default branch**, run `fleet-pass.cjs --dry-run` to preview actions without
+   changing GitHub. `fleet-supervise.yml` acts on its own from the moment it is on the default branch, at the timer:
+
+```bash
+node .agents/skills/parallel-delivery/scripts/fleet-pass.cjs --dry-run
+```
+
+5. **Put the workflow files on the default branch.** When `working_branch` and the default branch differ, the workflow
+   files are needed on **both**: GitHub reads the timer and manual dispatches from the default branch, and
+   `fleet-check.yml` runs on a push only when the pushed commit holds the file.
+6. Run **`fleet-preflight.yml`** by hand (*Actions -> fleet-preflight -> Run workflow*). It spends a little allowance
+   and posts a **server card** comment on `Delivery status` (creating the issue if missing). Inputs:
+
+| Input | Required | Meaning |
+|---|---|---|
+| `server` | yes | Lower-case `<server>` matching the `server-<name>` label |
+| `agent` | yes | One agent tool this server has a build runner for; without it the run could land on the check runner, which has no sign-ins |
+| `jobs` | yes | Whole number `1`–`50`: concurrent build/review jobs allowed |
+| `accounts` | no | Comma-separated `tool=account` pairs (letter or short lower-case word; same value = shared allowance). Defaults to `<server>-<tool>` |
+
+   Read the posted card and verify every expected tool and model passed.
+7. Run **`fleet-supervise.yml`** by hand once in GitHub Actions to confirm the `supervisor` runner works.
+8. Create one small issue using `templates/story.md`, label it `agent-ready`, and watch the next pass take it through
+   build, review, and merge (or list it for you).
+
+## 6. What one pass does
+
+Each pass reads `delivery.yml` from the checkout root (`working_branch` in `fleet-supervise.yml`) and acts in order:
+
+- **Cleanup**: closes PRs and deletes branches from older attempts; releases unbriefed `fleet` claims after 10 min.
+- **Working branch & deploy**: toggles `working-branch-red` on `Delivery status`; removes a stale check lock. Runs
+  `deploy_command` (and checks `health_url` for HTTP 200) once per green commit when the checkout is at that commit.
+- **Merge**: if `merge_working_branch_by` is `coordinator`, merges at most one ready PR per pass via
+  `wait-and-merge --no-wait --no-check` (not draft, not fork, reviewed `pass` at head, checks green, mergeable,
+  working branch green). Otherwise lists ready PRs under *Waits for the owner*.
+- **Overlap watch**: compares pushed files across open story branches (ignoring `overlap_ignore` and shared files
+  claimed on the issue), comments on both, and adds `overlap` to the one claimed later.
+- **Fixes & retries**: dispatches `update` (conflict), `fix` (failing check or review `findings`), or retry builds.
+- **Reviews**: dispatches `fleet-review.yml` with another tool than the builder when one is available.
+- **New builds**: claims up to 3 `agent-ready` stories per pass (`fleet`, `in-progress`), posts the brief, and starts
+  `fleet-build.yml`.
+
+| Situation | What the pass does |
+|---|---|
+| Failed, timed out, or lost | Counts an attempt (`fleet_max_attempts`, default 2); cuts `<base>-a<attempt>` from newest pushed branch; asks coordinator to retry, else labels `needs-attention`. |
+| Failing check | `fix` on same branch; counts an attempt (`fleet_max_attempts`). Past limit: `needs-attention`. |
+| Review `findings` | `fix` on same branch; counts a review round (`fleet_max_review_rounds`, default 2), not an attempt. Past limit: `needs-attention`. |
+| Conflict with `working_branch` | `update` on same branch; does not count an attempt, up to `fleet_max_attempts` in a row. |
+| Account `over` limit | Does not count; pauses `(tool, account)` until reset (or 60 min). |
+| No / expired card | Older than `fleet_card_days` (default 14): no builds or reviews on that server. |
+| Board labels | `agent-ready`, `human-only`, `needs-decision`, `fleet`, `in-progress`, `overlap`, `needs-attention`, `working-branch-red`. |
+
+## 7. The check workflow
+
+`fleet-check.yml` runs `setup_command` and `check_command` on every push (`branches: ['**']`) and by hand, via
+`fleet-job.cjs check`, on runners labelled `fleet` and `fleet-check`. Set `fleet_check_workflow` in `delivery.yml` to
+control what the installer (`fleet-workflows.cjs`) does:
+
+| `fleet_check_workflow` | What the installer does |
+|---|---|
+| `fleet` | Writes `fleet-check.yml` |
+| `own` | Skips `fleet-check.yml` (warns if an older one is still there) |
+| empty (default) | Scans non-`fleet-*.yml` (`.yml`/`.yaml`) workflows in `.github/workflows/`. Writes `fleet-check.yml` if none runs on `push` or `pull_request`; skips if one runs `check_command`; else exits `1` and asks for `own` or `fleet` |
+
+- **Anyone who can push can run code on the check runner as that runner's user.** Give it its own user,
+  `fleet-check`, never `fleet`, with no agent sign-ins, no `gh` sign-in, and no extra rights.
+- **Every push uses the server**, so a busy server queues checks behind other jobs.
+- Build, review, preflight, and supervise jobs push and comment using the `fleet` user's own `gh` sign-in, not the
+  built-in workflow token, because what the built-in token pushes or comments starts no other workflow. Check jobs run
+  under `fleet-check` without a `gh` sign-in.
+
+## 8. Capacity and allowance
+
+`fleet-server.cjs check` suggests `max(1, min(floor((RAM_GB - 2) / 4), floor(CPU_count / 2)))`. It counts memory and
+CPUs only, **not** other workloads: on a server that carries other runners, every processor can be busy while the
+suggestion still says two or three. On a shared server, run **one story at a time**.
+
+Set `fleet_usage_limit` (default `70`, range `1`–`100`) below `usage_limit` (default `90`, range `50`–`100`) so fleet
+jobs leave allowance for people.
+
+## 9. Ports and database slots
+
+`fleet-slot.cjs` gives every issue `slot = issue % 600` (`600` slots, `20` ports each):
+
+| Variable | Formula | Issue 42 (default) |
+|---|---|---|
+| `FLEET_SLOT` | `issue % 600` | `42` |
+| `FLEET_PORT_BASE` | `port_start + slot * 20` | `20840` |
+| `FLEET_DB_SUFFIX` | `_s<slot>` | `_s42` |
+
+`port_start` order: `FLEET_PORT_START`, then the first line of `/etc/parallel-delivery/port-start` (whole server), then
+`20000` (valid range `1024`–`53536`, below `65536`). Check listening ports first:
+
+```bash
+ss -tlnp
+```
+
+Two projects with the same issue number on one server get the same slot. Give each project its own user and
+`FLEET_PORT_START`. Note `FLEET_DB_SUFFIX` (`_s<slot>`) is still identical, so prefix database names by project too.
+
+## 10. A server that already does other work
+
+- Use a separate ordinary user with no `sudo`, and **never** put it in `docker` or any container group (same as root).
+- Inspect what that user can read:
+
+```bash
+sudo -u fleet find /srv /var/lib /opt -maxdepth 3 -readable 2>/dev/null
+```
+
+- **Never** remove world-read/execute (`chmod o-rwx`) from a shared folder: containers may rely on it. Block the one
+  user with an ACL rule, then check:
+
+```bash
+sudo setfacl -m u:fleet:--- /srv/private-app
+```
+
+```bash
+sudo -u fleet ls /srv/private-app
+```
+
+- Any service listening on `127.0.0.1` is reachable by every local user.
+- Existing org runners use default labels (`self-hosted`, `linux`, `x64`). Fleet runners carry `--no-default-labels`
+  (`fleet`, `server-<name>`, `agent-<tool>`, `fleet-check`, `supervisor`), so neither takes the other's jobs. Never
+  add a default label.
+
+## 11. Add or remove a person
+
+**Add**: run `fleet-server.cjs user <name>` as above, fill in their SSH key, and run the printed block. They clone the
+repo in their home, sign in to `gh` and their agent tools, set git identity, and use `work-on.cjs`.
+
+**Remove**: revoke their GitHub access, lock the account, disable linger, and stop their processes:
+
+```bash
+sudo usermod --lock --expiredate 1 <name>
+```
+
+```bash
+sudo loginctl disable-linger <name>
+```
+
+```bash
+sudo pkill -u <name>
+```
+
+## 12. When something goes wrong
+
+| Symptom | Meaning | What to do |
+|---|---|---|
+| Job `lost` | No run in 10 min, or failed without result | Check `./svc.sh status` and logs; pass retries up to `fleet_max_attempts` |
+| Server lost | Runner offline or box down | Jobs go `lost`, retry elsewhere; old PRs close |
+| `needs-attention` | Limit hit, or coordinator declined | Read `Needs attention:` comment, fix cause, remove label |
+| No / old card | Missing or older than `fleet_card_days` | Run `fleet-preflight.yml` for that server |
+| Nothing starts | `fleet: off`, no `coordinator_agent`, off default branch, or accounts `over` | Check `Delivery status`, default branch, `--dry-run` |
+| Checks wait | Busy server or offline check runner | Check queue/service; lower concurrency or add runner |
+
+**Take a story back from the fleet**: remove the `fleet` label. The pass stops building, fixing, retrying, updating,
+closing old-attempt PRs, and deleting old-attempt branches for it. It does **not** unassign the `fleet` account or
+cancel a running `fleet-build.yml` run, and it still watches overlaps, reviews the PR, and merges when
+`merge_working_branch_by` is `coordinator`. Unassign the `fleet` account, cancel any active build run if needed, and
+run `work-on.cjs <issue>`.
+
+**Move the supervisor**: register `--kind supervisor` on the new machine, then stop and remove the old one (only one
+runner may carry `supervisor`).
+
+## 13. Secrets and trust
+
+- **Server administrators can read every sign-in on the machine**, including a guest's.
+- Unattended tools use named permission modes and allowed commands (`acceptEdits` + `--allowedTools` for `claude`,
+  `--sandbox workspace-write` for `codex`, `--mode auto` for `agy`; read-only for review and coordinator).
+  `fleet-job.cjs` refuses `agent_command_<tool>` flags that skip permissions or the sandbox.
+- `actions/checkout` removes `.env` files in the runner checkout every run. Pass runner variables (like
+  `FLEET_PORT_START`) through `.env` in the runner's own folder.
+- `FLEET_HUB_TOKEN` is given only to `fleet-supervise.yml` as a GitHub secret; `fleet-pass.cjs` deletes it from
+  `process.env` before starting child processes.
+- An agent running as `fleet` can reach that user's `gh` sign-in. Limit that account to **this one repository only**.
+
+## 14. Stop it
+
+1. Set `fleet: off` in `delivery.yml` and commit. The pass and new work stop, but `fleet-check.yml` still runs on every
+   push until its workflow is disabled.
+2. Run the installer again; it warns about any remaining `fleet-*` workflows in `.github/workflows/`.
+3. Disable the workflows in GitHub Actions, or delete them from `.github/workflows/` and push to the default branch
+   (and for `fleet-check.yml`, to any other branch that receives pushes).
+4. On each server, run `./svc.sh stop`, `./svc.sh uninstall`, and `./config.sh remove --token <REMOVE_TOKEN>` inside
+   each runner folder.
+
+What stays: issues, PRs, comments, `Delivery status`, pushed branches, user homes, and existing worktrees.
+
+## 15. Not there yet
+
+Not built yet: `fleet-server.cjs monitor`, agent monitor support for Antigravity (`agy`), the shared clone
+(`server-common`), limiting builds to specific hours (`fleet_build_hours`), and running checks in a container
+(`fleet_check_image`).

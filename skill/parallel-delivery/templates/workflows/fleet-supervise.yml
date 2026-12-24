@@ -1,0 +1,33 @@
+# Fleet supervise workflow: runs one fleet pass on schedule or by hand.
+# Runs on self-hosted runners, so it belongs in a private repository only.
+# Edit delivery.yml and run the installer again instead of editing this file.
+
+name: fleet-supervise
+run-name: fleet-supervise
+
+on:
+  schedule:
+    - cron: '__FLEET_SUPERVISE_CRON__'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-supervise
+  cancel-in-progress: false
+
+jobs:
+  supervise:
+    runs-on: [supervisor]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '__FLEET_WORKING_BRANCH__'
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          FLEET_HUB_TOKEN: ${{ secrets.FLEET_HUB_TOKEN }}
+        run: node .agents/skills/parallel-delivery/scripts/fleet-pass.cjs

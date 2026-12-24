@@ -1,15 +1,29 @@
 #!/usr/bin/env bash
 # Install or update the parallel-delivery skill in a project.
-#   ./install.sh <path to the project>        (default: the current folder)
+#   ./install.sh <path to the project> [--public-repository-is-safe]   (default: the current folder)
 # Copies the skills parallel-delivery and log-defect to .agents/skills/ (Codex and tools that read the shared skills
 # folder) and .claude/skills/ (Claude Code), adds a section to AGENTS.md, and creates delivery.yml if it is missing.
+# When delivery.yml has fleet: on, installs fleet workflows into .github/workflows/ (needs Node 22 or later).
 # Running it again updates the skill; delivery.yml and the rest of AGENTS.md are never overwritten.
 set -euo pipefail
 
-if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+public_safe=0
+project=""
+has_project=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --public-repository-is-safe) public_safe=1 ;;
+    -*) echo "Unknown option '$arg': --help lists the options." >&2; exit 1 ;;
+    *) [ "$has_project" = 0 ] || { echo "Give one project folder: got '$project' and '$arg'." >&2; exit 1; }
+       project="$arg"; has_project=1 ;;
+  esac
+done
+[ "$has_project" = 1 ] || project="."
+
 here=$(cd "$(dirname "$0")" && pwd)
-[ -d "${1:-.}" ] || { echo "No folder at '${1:-.}'. Give the folder of your project (a git repository), for example: ./install.sh ~/git/my-project" >&2; exit 1; }
-target=$(cd "${1:-.}" && pwd)
+[ -d "$project" ] || { echo "No folder at '$project'. Give the folder of your project (a git repository), for example: ./install.sh ~/git/my-project" >&2; exit 1; }
+target=$(cd "$project" && pwd)
 src="$here/skill/parallel-delivery"
 version=$(cat "$here/VERSION")
 for name in parallel-delivery log-defect; do
@@ -21,6 +35,53 @@ git -C "$target" rev-parse --show-toplevel >/dev/null 2>&1 || { echo "$target is
   echo "$target is inside a git repository, not at its top. Give the top folder: $(git -C "$target" rev-parse --show-toplevel)" >&2
   exit 1
 }
+
+# Read fleet: without Node, the same way scripts/fleet/settings.cjs reads it.
+fleet_setting() {
+  LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$1" | tr -d '\r' | sed -n 's/^fleet:[[:space:]]*//p' | sed 's/^#.*$//; s/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1
+}
+fleet_on=0
+if [ -f "$target/delivery.yml" ] && [ "$(fleet_setting "$target/delivery.yml")" = "on" ]; then
+  fleet_on=1
+fi
+wrote_workflows=0
+if [ "$fleet_on" = 1 ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo "fleet is on in delivery.yml, which needs Node 22 or later, and node was not found." >&2
+    exit 1
+  fi
+  node_version=$(node -p 'process.versions.node' 2>/dev/null || echo "")
+  node_major=${node_version%%.*}
+  case "$node_major" in ''|*[!0-9]*) node_major=0 ;; esac
+  if [ "$node_major" -lt 22 ]; then
+    echo "fleet is on in delivery.yml, which needs Node 22 or later (found Node ${node_version:-unknown})." >&2
+    exit 1
+  fi
+  # Run before anything else is written, so a refusal leaves the project untouched.
+  wf_rc=0
+  if [ "$public_safe" = 1 ]; then
+    wf_out=$(node "$src/scripts/fleet-workflows.cjs" "$target" --public-repository-is-safe) || wf_rc=$?
+  else
+    wf_out=$(node "$src/scripts/fleet-workflows.cjs" "$target") || wf_rc=$?
+  fi
+  [ -z "$wf_out" ] || printf '%s\n' "$wf_out"
+  [ "$wf_rc" = 0 ] || exit "$wf_rc"
+  if printf '%s\n' "$wf_out" | grep -qE '^(Installed|Updated) '; then
+    wrote_workflows=1
+  fi
+else
+  old_workflows=""
+  for tpl in "$src/templates/workflows"/*.yml; do
+    [ -e "$tpl" ] || continue
+    wf_name=$(basename "$tpl")
+    if [ -e "$target/.github/workflows/$wf_name" ] || [ -L "$target/.github/workflows/$wf_name" ]; then
+      old_workflows="${old_workflows:+$old_workflows, }$wf_name"
+    fi
+  done
+  if [ -n "$old_workflows" ]; then
+    echo "WARNING: fleet is not on in delivery.yml, but these fleet workflow(s) are still in .github/workflows and remain active: $old_workflows. To stop them, disable them in GitHub Actions or delete them from .github/workflows and push to the default branch." >&2
+  fi
+fi
 
 for name in parallel-delivery log-defect; do
   for dest in "$target/.agents/skills/$name" "$target/.claude/skills/$name"; do
@@ -101,4 +162,8 @@ if git -C "$target" check-ignore -q .claude/skills/parallel-delivery/SKILL.md; t
   echo "WARNING: .gitignore ignores .claude/skills, so Claude Code's copy will not be committed. Ignore '.claude/*'" \
        "instead of '.claude/' and add the line '!.claude/skills/'."
 fi
-echo "Done. Commit .agents/skills, .claude/skills, AGENTS.md, delivery.yml and .gitattributes."
+if [ "$wrote_workflows" = 1 ]; then
+  echo "Done. Commit .agents/skills, .claude/skills, .github/workflows, AGENTS.md, delivery.yml and .gitattributes."
+else
+  echo "Done. Commit .agents/skills, .claude/skills, AGENTS.md, delivery.yml and .gitattributes."
+fi

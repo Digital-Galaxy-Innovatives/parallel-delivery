@@ -1,0 +1,46 @@
+# Fleet preflight workflow: checks a work server's agent tools and posts its card.
+# Runs on self-hosted runners, so it belongs in a private repository only.
+# Edit delivery.yml and run the installer again instead of editing this file.
+
+name: fleet-preflight
+run-name: fleet-preflight server=${{ inputs.server }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      server:
+        type: string
+        required: true
+      agent:
+        type: string
+        required: true
+      jobs:
+        type: string
+        required: true
+      accounts:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-preflight-${{ inputs.server }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: [fleet, "server-${{ inputs.server }}", "agent-${{ inputs.agent }}"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '__FLEET_WORKING_BRANCH__'
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          FLEET_INPUT_SERVER: ${{ inputs.server }}
+          FLEET_INPUT_JOBS: ${{ inputs.jobs }}
+          FLEET_INPUT_ACCOUNTS: ${{ inputs.accounts }}
+        run: node .agents/skills/parallel-delivery/scripts/fleet-job.cjs preflight

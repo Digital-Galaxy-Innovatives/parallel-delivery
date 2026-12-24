@@ -22,6 +22,7 @@ function usage() {
     '  check [--json]',
     '  user <name>',
     '  runner --repo <owner/name> --server <name> --kind build|check|supervisor [--number <n>] [--tools a,b]',
+    '         (build and supervisor run as fleet; check runs as fleet-check, separate from agent sign-ins)',
     '',
     'There is no monitor command yet: the monitor report-only mode (piece D) does not exist yet.',
   ].join('\n') + '\n';
@@ -85,6 +86,20 @@ function parseTmuxVersion(text) {
 function isTmuxAtLeast(version, reqMajor, reqMinor) {
   if (!version) return true;
   return version.major > reqMajor || (version.major === reqMajor && version.minor >= reqMinor);
+}
+
+const GH_INSTALL_URL = 'https://github.com/cli/cli/blob/trunk/docs/install_linux.md';
+
+function parseGhVersion(text) {
+  const firstLine = String(text || '').split(/\r?\n/)[0].trim();
+  const m = /^(?:gh version\s+)?(\d+)\.(\d+)(?:\.(\d+))?(?=\s|\(|$)/i.exec(firstLine);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: m[3] ? Number(m[3]) : 0,
+    text: m[3] ? `${m[1]}.${m[2]}.${m[3]}` : `${m[1]}.${m[2]}`,
+  };
 }
 
 function suggestBuildRunners(totalMemBytes, cpuCount) {
@@ -175,14 +190,46 @@ function checkServer(args, deps) {
     add('FAIL', 'git', 'git is not installed', 'sudo apt install git');
   }
 
-  // gh (installed and signed in)
+  // gh (installed, version 2.48+ for fleet-pass, and signed in)
   const ghRes = run('gh', ['--version'], { env });
   if (ghRes.error || ghRes.status !== 0) {
     add('FAIL', 'gh', 'gh is not installed', 'install the GitHub CLI, then run gh auth login');
   } else {
+    const ghLine = (ghRes.stdout.split(/\r?\n/)[0] || '').trim();
+    const ghVer = parseGhVersion(ghLine);
     const authRes = run('gh', ['auth', 'status'], { env });
-    if (!authRes.error && authRes.status === 0) {
-      add('OK', 'gh', (ghRes.stdout.split(/\r?\n/)[0] || 'installed').trim() + ', signed in');
+    const signedIn = !authRes.error && authRes.status === 0;
+    const ghOld = ghVer !== null && !(ghVer.major > 2 || (ghVer.major === 2 && ghVer.minor >= 48));
+    if (ghOld) {
+      const authNote = signedIn ? ', signed in' : ', and not signed in';
+      const fix = signedIn
+        ? `install gh 2.48 or later: ${GH_INSTALL_URL}`
+        : `install gh 2.48 or later (${GH_INSTALL_URL}), then run gh auth login`;
+      add(
+        'FAIL',
+        'gh',
+        `gh ${ghVer.text} is older than 2.48; fleet-pass needs 2.48, work-on works with an older one${authNote}`,
+        fix,
+      );
+    } else if (!ghVer) {
+      const found = ghLine ? `"${ghLine}"` : 'empty output';
+      if (signedIn) {
+        add(
+          'WARN',
+          'gh',
+          `could not read gh version (${found}); fleet-pass needs 2.48, signed in`,
+          `check gh --version; install gh 2.48 or later from ${GH_INSTALL_URL}`,
+        );
+      } else {
+        add(
+          'FAIL',
+          'gh',
+          `could not read gh version (${found}) and gh is not signed in; fleet-pass needs 2.48`,
+          `check gh --version (${GH_INSTALL_URL}), then run gh auth login`,
+        );
+      }
+    } else if (signedIn) {
+      add('OK', 'gh', (ghLine || 'installed') + ', signed in');
     } else {
       add('FAIL', 'gh', 'gh is installed but not signed in', 'gh auth login');
     }
@@ -245,7 +292,7 @@ function checkServer(args, deps) {
   add(
     'OK',
     'capacity',
-    `${formatGb(totalMemBytes)} GB memory, ${cpuCount} processors, suggested build runners: ${suggestedRunners}`,
+    `${formatGb(totalMemBytes)} GB memory, ${cpuCount} processors, suggested build runners: ${suggestedRunners} (counts only memory and processors, not what else the machine does; if it does other work, start with one story at a time)`,
   );
 
   // Linger (Linux only)
@@ -361,7 +408,8 @@ function runnerCommands(args, stdout) {
   if (runnerName.length > 64) {
     throw new Error(`Runner name is ${runnerName.length} characters (maximum 64): ${runnerName}`);
   }
-  const runnerDir = `/home/fleet/actions-runner-${runnerName}`;
+  const runnerUser = kind === 'check' ? 'fleet-check' : 'fleet';
+  const runnerDir = `/home/${runnerUser}/actions-runner-${runnerName}`;
   const tokenUrl = `https://github.com/${validRepo}/settings/actions/runners/new`;
 
   const lines = [
@@ -370,16 +418,23 @@ function runnerCommands(args, stdout) {
     `# Get <RUNNER_REGISTRATION_TOKEN>, <RUNNER_ARCHIVE_URL> and <RUNNER_ARCHIVE_SHA256> in GitHub at:`,
     `#   ${tokenUrl}`,
     `# (Repository Settings -> Actions -> Runners -> New self-hosted runner)`,
-    `# Run as an administrator after creating the fleet user.`,
-    `# Note: sudo may write the registration token to the server's log; it is short-lived.`,
+    `# Run as an administrator after creating the ${runnerUser} user.`,
   ];
+  if (kind === 'check') {
+    lines.push(
+      `# Runs as fleet-check, not fleet, which holds the agent sign-ins; create it with: node fleet-server.cjs user fleet-check`,
+    );
+  }
+  lines.push(
+    `# Note: sudo may write the registration token to the server's log; it is short-lived.`,
+  );
   if (kind === 'build' && tools.length === 0) {
     lines.push('# Note: no --tools given, so no agent label is set.');
   }
   lines.push(
-    `sudo -u fleet -H bash -c 'mkdir -p ${runnerDir} && cd ${runnerDir} && curl -fsSL -o actions-runner.tar.gz <RUNNER_ARCHIVE_URL> && echo "<RUNNER_ARCHIVE_SHA256>  actions-runner.tar.gz" | sha256sum -c - && tar xzf actions-runner.tar.gz && rm -f actions-runner.tar.gz'`,
-    `sudo -u fleet -H bash -c 'cd ${runnerDir} && ./config.sh --url https://github.com/${validRepo} --token <RUNNER_REGISTRATION_TOKEN> --name ${runnerName} --labels ${labels.join(',')} --no-default-labels --unattended'`,
-    `sudo bash -c 'cd ${runnerDir} && ./svc.sh install fleet && ./svc.sh start'`,
+    `sudo -u ${runnerUser} -H bash -c 'mkdir -p ${runnerDir} && cd ${runnerDir} && curl -fsSL -o actions-runner.tar.gz <RUNNER_ARCHIVE_URL> && echo "<RUNNER_ARCHIVE_SHA256>  actions-runner.tar.gz" | sha256sum -c - && tar xzf actions-runner.tar.gz && rm -f actions-runner.tar.gz'`,
+    `sudo -u ${runnerUser} -H bash -c 'cd ${runnerDir} && ./config.sh --url https://github.com/${validRepo} --token <RUNNER_REGISTRATION_TOKEN> --name ${runnerName} --labels ${labels.join(',')} --no-default-labels --unattended'`,
+    `sudo bash -c 'cd ${runnerDir} && ./svc.sh install ${runnerUser} && ./svc.sh start'`,
   );
   stdout.write(lines.join('\n') + '\n');
   return 0;
