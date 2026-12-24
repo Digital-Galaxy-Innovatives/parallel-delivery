@@ -123,6 +123,7 @@ for (const [script, keys] of Object.entries(SETTINGS)) {
       const [first, shows] = FIRST_LINE[script];
       scenario('first_line_after_a_byte_order_mark_is_read', [BOM + first, ...GOOD.filter((l) => l.split(':')[0] !== first.split(':')[0])],
         { scenario: { comments: [] } }, (r) => {
+          assert.equal(r.code, script === 'preflight' ? 1 : 0, r.all);
           assert.match(r.stdout, shows, r.all);
           assert.doesNotMatch(r.all, /is not read/);
         });
@@ -151,6 +152,19 @@ for (const kind of ['sh', 'ps1']) {
         assert.equal(p.read('gh-log'), '');
       });
     }
+
+    // Only a space or a tab before the colon is refused. Any other blank makes another key, which is not read either.
+    scenario('wait-and-merge does not read review_record with a no-break space before the colon', 'wait-and-merge',
+      [...GOOD, 'review_record\u00a0: off'], { scenario: { comments: [] } }, (r, p) => {
+        assert.equal(r.code, 1, r.all);
+        assert.match(r.stderr, /Not merging #7: no "Review: pass at abc1234" comment/);
+        assert.doesNotMatch(p.read('gh-log'), /^pr merge/m);
+      });
+
+    scenario('preflight does not read a label name with a no-break space before the colon', 'preflight',
+      [...GOOD, 'labels:', '  agent_ready\u00a0: other-label'], {}, (r) => {
+        assert.match(r.stdout, /^OK +labels: /m, r.all);
+      });
 
     // The settings needed only after the merge are looked at before it.
     scenario('wait-and-merge refuses a misspelt deploy_command before the merge', 'wait-and-merge',
