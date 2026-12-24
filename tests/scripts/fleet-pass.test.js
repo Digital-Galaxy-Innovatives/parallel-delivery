@@ -853,6 +853,24 @@ describe('what GitHub\'s answers become', () => {
     for (const odd of [undefined, '', 'maybe']) assert.throws(() => h.load('board').counter('fleet-bot', () => odd)({ user: person('ann') }), /could not read whether ann can push/);
   });
 
+  test('a broken marker is dropped without asking about its author, and stops nothing', () => {
+    const broken = ['{broken', '{"server":"one"}', 'null',
+      // Turning this time into a number throws.
+      JSON.stringify({ ...cardData, at: { toString: 1, valueOf: 1 } })];
+    const on = (user) => ({ 1: broken.map((text, i) => comment(i + 1, `<!-- fleet:card ${text} -->`, { user })) });
+    const issues = [ghIssue(1, { title: 'Delivery status', user: person('fleet-bot') })];
+    const { counts, asked } = counting();
+    for (const login of ['stranger', 'writer']) {
+      const s = read(raw({ counts, issues, comments: on(person(login)) }));
+      assert.deepEqual([s.cards, s.bad], [[], []]);
+    }
+    assert.deepEqual(asked, []);
+    // The pass's own are named, so that somebody can look.
+    const own = read(raw({ counts, issues, comments: on(person('fleet-bot')) }));
+    assert.deepEqual(own.cards, []);
+    assert.deepEqual(own.bad.map((line) => /^comment (\d) on #1: /.exec(line)?.[1]), ['1', '2', '3', '4']);
+  });
+
   test('an account GitHub does not know any more does not count, and stops nothing', () => {
     const counts = h.load('board').counter('fleet-bot', () => { throw new Error('gh api failed: gh: ann is not a user (HTTP 404)'); });
     assert.equal(counts({ user: person('ann') }), false);

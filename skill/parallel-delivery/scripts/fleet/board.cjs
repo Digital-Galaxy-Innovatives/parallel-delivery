@@ -62,13 +62,24 @@ function markers(comments, number, me, counts, bad) {
     const m = MARKER.exec(first);
     if (!m || !Object.hasOwn(MARKERS, m[1])) continue;
     const [, kind, json] = m;
-    if (MARKERS[kind].mine ? c.user?.login !== me : !counts(c)) continue;
+    const { mine, ok } = MARKERS[kind];
+    const own = c.user?.login === me;
+    if (mine && !own) continue;
     let data = null;
-    try { data = JSON.parse(json); } catch { bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker is not JSON, so it is ignored.`); continue; }
-    if (!data || typeof data !== 'object' || !MARKERS[kind].ok(data)) {
-      bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker lacks what it needs, so it is ignored.`);
+    let wrong = null;
+    // Anybody may have written this: it can be made so that even the check of its shape throws.
+    try {
+      data = JSON.parse(json);
+      if (!data || typeof data !== 'object' || !ok(data)) wrong = 'lacks what it needs';
+    } catch {
+      wrong = data ? 'lacks what it needs' : 'is not JSON';
+    }
+    if (wrong) {
+      // Nothing is said of somebody else's: whether they count here is not worth asking for a marker nobody can use.
+      if (own) bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker ${wrong}, so it is ignored.`);
       continue;
     }
+    if (!own && !counts(c)) continue;
     found.push({ kind, data, id: c.id, at: ms(c.created_at), body: c.body, text: rest.join('\n').trim() });
   }
   return found;
