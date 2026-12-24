@@ -9,12 +9,11 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { command, run, runLong } = require('./fleet/github.cjs');
 const { quiet } = require('./fleet/act.cjs');
-const { STATUS_TITLE } = require('./fleet/board.cjs');
+const { STATUS_TITLE, counter, statusIssue } = require('./fleet/board.cjs');
 const settings = require('./fleet/settings.cjs');
 const { slotFor } = require('./fleet-slot.cjs');
 
 const REPO = 'repos/{owner}/{repo}';
-const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 // Only these tools can both build and review as fleet jobs; shared by runPreflight and buildAgentCommand.
 const SUPPORTED_TOOLS = ['claude', 'codex', 'agy'];
 // Every setting fleet-job reads; build jobs also check agent_command_<tool>.
@@ -618,6 +617,7 @@ function makeClient(root, env) {
     gitOk,
     postComment,
     me: () => ghJson(['api', 'user']).login,
+    permission: (login) => ghJson(['api', `${REPO}/collaborators/${login}/permission`]).permission,
     authOk: () => run('gh', ['auth', 'status'], { cwd: root, env }).code === 0,
     openIssues: () => ghJson(['api', '--paginate', '--slurp', `${REPO}/issues?state=open&per_page=100`]).flat(),
     createIssue: (title, body) => ghJson(['api', '-X', 'POST', `${REPO}/issues`, '--input', '-'], JSON.stringify({ title, body })).number,
@@ -1182,11 +1182,8 @@ async function runPreflight({ root, env, inputs, client }) {
   }
   const card = { server: inputs.server, jobs: inputs.jobs, at: Date.now(), tools: cardTools };
 
-  const me = client.me();
-  const issues = client.openIssues();
-  let status = issues
-    .filter((i) => !i.pull_request && i.title === STATUS_TITLE && (i.user?.login === me || TRUSTED.includes(i.author_association)))
-    .sort((a, b) => a.number - b.number)[0]?.number ?? null;
+  // Chosen as the pass chooses it, or the card would land where the pass does not look.
+  let status = statusIssue(client.openIssues(), counter(client.me(), client.permission))?.number ?? null;
   if (status === null) {
     status = client.createIssue(STATUS_TITLE, 'What the fleet pass is doing. It keeps one comment here up to date.');
   }

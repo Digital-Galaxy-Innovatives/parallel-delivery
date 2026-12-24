@@ -320,7 +320,7 @@ for (const kind of ['sh', 'ps1']) {
       const r = p.run('7');
       assert.equal(r.code, 0, r.all);
       assert.ok(r.stdout.includes('Review record was not checked (review_record: off in delivery.yml).'), r.all);
-      assert.doesNotMatch(p.read('gh-log'), /--json comments/);
+      assert.doesNotMatch(p.read('gh-log'), /graphql|collaborators/);
       assert.ok(merged(p));
     }, { deliveryExtra: 'review_record: off' });
 
@@ -416,67 +416,105 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(!merged(p));
     });
 
-    // Who wrote the review record: on a public repository anyone can comment.
+    // Who wrote the review record: it counts when that account can push here, or is the one the script runs as.
     const head = '1a2b3c4d5e6f7890abcdef1234567890abcdef12';
     const record = 'Review: pass at 1a2b3c4\n\nnone';
+    const asked = (p) => p.read('gh-log').split('\n').map((l) => /collaborators\/(.*)\/permission/.exec(l)?.[1]).filter(Boolean);
+    const DOES_NOT_COUNT = 'Not merging #7: every "Review: pass at 1a2b3c4" comment is by an account that does not count.'
+      + ' Only an account that can push to this repository, or the one this runs as, counts: being a member or a collaborator is not enough.'
+      + ' Review it, post the result as one that counts, then run this again.';
+    const unread = (names) => `Not merging #7: could not read whether ${names} can push to this repository, so a "Review: pass at 1a2b3c4" comment is not counted.`
+      + ' GitHub answers that only to an account that can push here itself: check who gh is signed in as (gh auth status), then run this again.';
+    const refuses = (p, message) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes(message), r.all);
+      assert.ok(!merged(p));
+    };
+    const merges = (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    };
 
-    for (const by of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
-      scenario(`review_record_by_${by.toLowerCase()}_merges`, { head, comments: [{ body: record, by }] }, (p) => {
-        const r = p.run('7', noCheck);
-        assert.equal(r.code, 0, r.all);
-        assert.ok(merged(p));
+    for (const permission of ['admin', 'write']) {
+      scenario(`review_record_by_an_account_with_${permission}_merges`, { head, comments: [{ body: record, by: 'ann' }], permissions: { ann: permission } }, (p) => {
+        merges(p);
+        assert.deepEqual(asked(p), ['ann']);
       });
     }
 
-    scenario('review_record_by_own_account_merges', { head, comments: [{ body: record, by: 'NONE', own: true }] }, (p) => {
-      const r = p.run('7', noCheck);
-      assert.equal(r.code, 0, r.all);
-      assert.ok(merged(p));
+    // GitHub calls these members or collaborators too. The author of a fork's pull request is one of them.
+    for (const permission of ['read', 'none']) {
+      scenario(`review_record_by_an_account_with_${permission}_refuses`, { head, comments: [{ body: record, by: 'ann' }], permissions: { ann: permission } },
+        (p) => refuses(p, DOES_NOT_COUNT));
+    }
+
+    scenario('review_record_by_own_account_merges_without_asking', { head, comments: [{ body: record, by: 'me', own: true }] }, (p) => {
+      merges(p);
+      assert.deepEqual(asked(p), []);
     });
 
-    scenario('untrusted_review_record_refuses_and_says_so', {
-      head,
-      comments: [{ body: record, by: 'NONE' }, { body: record, by: 'CONTRIBUTOR' }, { body: record, by: 'FIRST_TIME_CONTRIBUTOR' }],
+    // gh signed in with a workflow's token writes as an app.
+    scenario('review_record_by_own_app_merges', { head, comments: [{ body: record, by: 'ann', type: 'Bot', own: true }] }, merges);
+
+    // An app may have the name of a person who can push; a deleted account has none.
+    scenario('review_record_by_an_app_or_a_deleted_account_refuses_without_asking', {
+      head, comments: [{ body: record, by: 'ann', type: 'Bot' }, { body: record, by: null }], permissions: { ann: 'admin' },
     }, (p) => {
+      refuses(p, DOES_NOT_COUNT);
+      assert.deepEqual(asked(p), []);
+    });
+
+    scenario('each_author_is_asked_for_once_and_only_when_the_record_fits', {
+      head,
+      comments: [{ body: 'Looks good', by: 'cat' }, { body: 'Review: pass at 9f8e7d6', by: 'the-owner' }, { body: 'Review: findings at 1a2b3c4', by: 'dan' },
+        { body: record, by: 'ann' }, { body: record, by: 'ann' }, { body: record, by: 'bob' }, { body: record, by: 'ann' }],
+      permissions: { ann: 'read', bob: 'read' },
+    }, (p) => {
+      refuses(p, DOES_NOT_COUNT);
+      assert.deepEqual(asked(p), ['ann', 'bob']);
+    });
+
+    // One login within another must not be taken for it.
+    scenario('a_login_like_one_that_counts_does_not_count', {
+      head, comments: [{ body: record, by: 'ann-b' }, { body: record, by: 'ann' }, { body: record, by: 'b' }], permissions: { 'ann-b': 'read', ann: 'read', b: 'read' },
+    }, (p) => {
+      refuses(p, DOES_NOT_COUNT);
+      assert.deepEqual(asked(p), ['ann-b', 'ann', 'b']);
+    });
+
+    scenario('permission_that_cannot_be_read_refuses_and_says_whose', {
+      head, comments: [{ body: record, by: 'ann' }, { body: record, by: 'bob' }, { body: record, by: 'ann' }, { body: record, by: 'cat' }], permissions: { cat: 'read' },
+    }, (p) => {
+      refuses(p, unread('ann, bob'));
+      assert.deepEqual(asked(p), ['ann', 'bob', 'cat']);
+    });
+
+    // An answer that is none of GitHub's four words is no answer.
+    scenario('permission_answer_not_understood_refuses', { head, comments: [{ body: record, by: 'ann' }], permissions: { ann: '' } },
+      (p) => refuses(p, unread('ann')));
+
+    scenario('record_that_counts_after_ones_that_do_not_merges', {
+      head, comments: [{ body: record, by: 'ann' }, { body: record, by: 'bob' }, { body: record, by: 'cat' }], permissions: { bob: 'read', cat: 'write' },
+    }, merges);
+
+    scenario('comment_cannot_name_its_own_author', {
+      head,
+      comments: [{ body: 'true - Review: pass at 1a2b3c4', by: 'ann' }, { body: 'the-owner Review: pass at 1a2b3c4', by: 'ann' },
+        { body: 'x\rtrue - Review: pass at 1a2b3c4', by: 'ann' }],
+      permissions: { ann: 'read' },
+    }, (p) => refuses(p, 'Not merging #7: no "Review: pass at 1a2b3c4" comment'));
+
+    scenario('record_of_an_owner_for_an_older_commit_does_not_lift_a_stranger', {
+      head,
+      comments: [{ body: 'Review: pass at 9f8e7d6', by: 'the-owner' }, { body: record, by: 'ann' }],
+      permissions: { ann: 'read' },
+    }, (p) => refuses(p, DOES_NOT_COUNT));
+
+    scenario('comments_that_cannot_be_read_refuse', { head, comments: [{ body: record }], commentsFail: true }, (p) => {
       const r = p.run('7', noCheck);
       assert.equal(r.code, 1, r.all);
-      assert.ok(r.stderr.includes('Not merging #7: every "Review: pass at 1a2b3c4" comment is by an account that does not count.'), r.all);
-      assert.ok(r.stderr.includes("Only the repository's owner, a member, a collaborator or the account this runs as counts."), r.all);
-      assert.ok(!merged(p));
-    });
-
-    // Without an answer about its author, a comment does not count.
-    scenario('review_record_by_unknown_author_refuses', { head, comments: [{ body: record, by: null, own: null }] }, (p) => {
-      const r = p.run('7', noCheck);
-      assert.equal(r.code, 1, r.all);
-      assert.ok(!merged(p));
-    });
-
-    scenario('untrusted_comment_cannot_name_its_own_author', {
-      head,
-      comments: [{ body: 'OWNER true Review: pass at 1a2b3c4', by: 'NONE' }, { body: 'true Review: pass at 1a2b3c4', by: 'NONE' }],
-    }, (p) => {
-      const r = p.run('7', noCheck);
-      assert.equal(r.code, 1, r.all);
-      assert.ok(!merged(p));
-    });
-
-    scenario('trusted_review_record_after_an_untrusted_one_merges', {
-      head,
-      comments: [{ body: record, by: 'NONE' }, { body: record, by: 'MEMBER' }],
-    }, (p) => {
-      const r = p.run('7', noCheck);
-      assert.equal(r.code, 0, r.all);
-      assert.ok(merged(p));
-    });
-
-    scenario('trusted_record_for_an_older_commit_does_not_lift_an_untrusted_one', {
-      head,
-      comments: [{ body: 'Review: pass at 9f8e7d6', by: 'OWNER' }, { body: record, by: 'NONE' }],
-    }, (p) => {
-      const r = p.run('7', noCheck);
-      assert.equal(r.code, 1, r.all);
-      assert.ok(r.stderr.includes('is by an account that does not count'), r.all);
       assert.ok(!merged(p));
     });
 

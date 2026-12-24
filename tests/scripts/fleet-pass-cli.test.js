@@ -58,6 +58,28 @@ describe('fleet-pass', { concurrency: 4 }, () => {
     assert.equal(p.read('claude-log') + p.read('merge-log') + p.read('deploy-log'), '');
   });
 
+  test('a reader cannot pass a review: the pass leaves the pull request unmerged', async (t) => {
+    const by = (login) => ({ 34: [ghComment(20, `Review: pass at ${HEAD.slice(0, 7)}\n\nnone`, { user: { login, type: 'User' }, author_association: 'MEMBER' })] });
+    const board = (login) => ({ comments: by(login), prs: [ghPr(34, HEAD)], permissions: { reader: 'read', writer: 'write' } });
+    const p = using(t, { board: board('reader') });
+    const refused = await p.run();
+    assert.equal(refused.code, 0, refused.all);
+    assert.equal(p.read('merge-log'), '');
+    p.setBoard(board('writer'));
+    const taken = await p.run();
+    assert.equal(taken.code, 0, taken.all);
+    assert.match(p.read('merge-log'), /^34 /);
+  });
+
+  test('a permission GitHub does not tell ends the pass with a message, before anything is written', async (t) => {
+    const p = using(t, { board: { permissions: { owner: null } } });
+    const r = await p.run();
+    assert.equal(r.code, 1, r.all);
+    assert.match(r.all, /Could not read the board: could not read whether owner can push to this repository/);
+    assert.deepEqual(p.writes(), []);
+    assert.equal(p.read('merge-log') + p.read('claude-log'), '');
+  });
+
   test('a board with no status issue gets one', async (t) => {
     const p = using(t, { board: { issues: [] } });
     const r = await p.run();

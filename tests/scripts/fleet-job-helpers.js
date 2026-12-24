@@ -192,6 +192,12 @@ if (args[0] === 'auth' && args[1] === 'status') {
   reply('Logged in to github.com\\n');
 }
 if (line === 'api user') reply({ login: state.me || 'fleet-bot' });
+const permissionGet = /^api repos\\/\\{owner\\}\\/\\{repo\\}\\/collaborators\\/([^/]+)\\/permission$/.exec(line);
+if (permissionGet) {
+  if (state.permissions?.[permissionGet[1]]) reply({ permission: state.permissions[permissionGet[1]] });
+  process.stderr.write('gh: Must have push access to view collaborator permission. (HTTP 403)\\n');
+  process.exit(1);
+}
 if (args[0] === 'api' && args[1] === 'repos/{owner}/{repo}/issues/comments/' + state.briefId) {
   reply(state.briefComment);
 }

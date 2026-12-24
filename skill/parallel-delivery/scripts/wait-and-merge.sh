@@ -21,8 +21,8 @@ Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the
 4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
 (for example spawn UNKNOWN on a busy machine), with or without --deploy.
 
-Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment by the repository's owner,
-a member, a collaborator or the account this runs as, unless review_record is off). Never use this for the release branch.
+Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment by an account that can push to
+this repository, or the one this runs as, unless review_record is off). Never use this for the release branch.
 EOF
 }
 die() { echo "$*" >&2; exit 1; }
@@ -137,13 +137,24 @@ done
 if [ "$review_record" = "off" ]; then
   echo "Review record was not checked (review_record: off in delivery.yml)."
 else
-  # Anyone can comment on a public repository, so each first line comes after GitHub's word on who wrote it.
-  comments=$(gh pr view "$pr" --json comments --jq '.comments[] | "\(.authorAssociation) \(.viewerDidAuthor) " + (.body + "\n" | split("\n")[0])' | tr -d '\r' | sed 's/[[:space:]]*$//') ||
+  # Each first line comes after GitHub's word on who wrote it: whether the account this runs as did, and the login, or "-"
+  # for an app or a deleted account. Asked with GraphQL: gh pr view gives an app the same name as a person's account.
+  comments=$(gh api graphql --paginate -F 'owner={owner}' -F 'repo={repo}' -F "pr=$pr" \
+    -f 'query=query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { viewerDidAuthor author { __typename login } body } } } } }' \
+    --jq '.data.repository.pullRequest.comments.nodes[] | "\(.viewerDidAuthor) \(if .author.__typename == "User" then .author.login else "-" end) " + (.body + "\n" | gsub("\r"; "") | split("\n")[0])' | tr -d '\r' | sed 's/[[:space:]]*$//') ||
     die "Could not read comments of #$pr."
+  # Whether an account can push here: yes, no, or unread when GitHub does not say. Its association with the repository
+  # does not tell: a member or a collaborator may have no more than read access. GitHub says write for the maintain role
+  # too, and read for triage. gh prints GitHub's error text as an answer, so its exit code counts first.
+  can_push() {
+    local answer
+    answer=$(gh api "repos/{owner}/{repo}/collaborators/$1/permission" --jq .permission </dev/null | tr -d '\r') || answer=
+    case "$answer" in admin|write) echo yes ;; read|none) echo no ;; *) echo unread ;; esac
+  }
   head_lc=$(printf '%s' "$head" | tr 'A-F' 'a-f')
-  review_ok=0; untrusted=0
+  review_ok=0; untrusted=0; unread=""; asked=" "
   while IFS= read -r line; do
-    by=${line%% *}; line=${line#* }; own=${line%% *}; first=${line#* }
+    own=${line%% *}; line=${line#* }; by=${line%% *}; first=${line#* }
     case "$first" in
       "Review: pass at "*)
         IFS=$' \t' read -r c _ <<<"${first#Review: pass at }" || true
@@ -153,7 +164,18 @@ else
           *)
             if [ "${#c}" -ge 7 ]; then
               case "$head_lc" in
-                "$c"*) case "$by $own" in OWNER\ *|MEMBER\ *|COLLABORATOR\ *|*\ true) review_ok=1; break ;; *) untrusted=1 ;; esac ;;
+                "$c"*)
+                  if [ "$own" = true ]; then review_ok=1; break; fi
+                  untrusted=1
+                  # Each author is asked for once.
+                  case "$by" in ''|-*|*[!A-Za-z0-9_-]*) continue ;; esac
+                  case "$asked" in *" $by "*) continue ;; esac
+                  asked="$asked$by "
+                  case "$(can_push "$by")" in
+                    yes) review_ok=1; break ;;
+                    unread) unread="${unread:+$unread, }$by" ;;
+                  esac
+                  ;;
               esac
             fi
             ;;
@@ -163,7 +185,8 @@ else
   done <<<"$comments"
   if [ "$review_ok" != 1 ]; then
     short_head=${head:0:7}
-    [ "$untrusted" = 0 ] || die "Not merging #$pr: every \"Review: pass at $short_head\" comment is by an account that does not count. Only the repository's owner, a member, a collaborator or the account this runs as counts. Review it, post the result as one of them, then run this again."
+    [ -z "$unread" ] || die "Not merging #$pr: could not read whether $unread can push to this repository, so a \"Review: pass at $short_head\" comment is not counted. GitHub answers that only to an account that can push here itself: check who gh is signed in as (gh auth status), then run this again."
+    [ "$untrusted" = 0 ] || die "Not merging #$pr: every \"Review: pass at $short_head\" comment is by an account that does not count. Only an account that can push to this repository, or the one this runs as, counts: being a member or a collaborator is not enough. Review it, post the result as one that counts, then run this again."
     die "Not merging #$pr: no \"Review: pass at $short_head\" comment for its head commit $short_head. Review it, post the result, then run this again."
   fi
 fi
