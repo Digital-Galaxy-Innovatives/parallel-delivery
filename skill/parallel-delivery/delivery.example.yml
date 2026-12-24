@@ -82,3 +82,16 @@ defect_guide:                       # optional: a page of the project's own rule
 
 # Team hub for the agent monitor (optional): each developer's monitor sends shared sessions here (monitoring.md)
 # team_hub: https://hub.example.com
+
+# Fleet delivery (optional): unattended builds, reviews and checks on your own Linux servers (references/fleet.md)
+fleet: off                          # off | on: enable fleet workflows and the supervision pass
+work_modes: server-user, local      # server-user, local (common clone server-common is not built yet)
+coordinator_agent:                  # tool:model (claude, codex or agy) used by fleet-pass for judgement
+fleet_usage_limit: 70               # start no fleet job at or above this percent (1–100), below usage_limit to leave room for people
+fleet_supervise_every_minutes: 15   # schedule for fleet-supervise: 5, 10, 15, 20, 30 or 60
+fleet_job_timeout_minutes: 120      # time limit for build and review jobs (10–1440)
+fleet_max_attempts: 2               # failed, lost, timed-out, check-fix or conflict-update tries before needs-attention
+fleet_max_review_rounds: 2          # review-findings fix rounds before needs-attention
+fleet_card_days: 14                 # days a server card from fleet-preflight stays current
+fleet_check_workflow:               # fleet | own | empty: write, skip, or detect fleet-check.yml from existing workflows
+overlap_ignore: CHANGELOG.md        # space-separated files ignored when checking open story branches for shared changes

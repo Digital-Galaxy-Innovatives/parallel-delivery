@@ -90,9 +90,11 @@ function checkState(c) {
 
 const workflowName = (run) => String(run.path || '').split('@')[0].split('/').pop().replace(/\.ya?ml$/, '');
 
-function workingCheck(sha, headRuns) {
+function workingCheck(sha, headRuns, branch) {
   const latest = new Map();
   for (const r of headRuns) {
+    // A new story branch starts at this same commit, so only runs for the working branch itself count.
+    if (r.head_branch !== branch) continue;
     if (FLEET_WORKFLOWS.includes(workflowName(r)) || FLEET_WORKFLOWS.includes(r.name)) continue;
     const key = `${r.path || r.name} ${r.event}`;
     if (!latest.has(key) || r.id > latest.get(key).id) latest.set(key, r);
@@ -186,7 +188,7 @@ function snapshot(raw, cfg, now) {
   const kept = status ? found.get(status.number).filter((m) => m.kind === 'status').pop() : null;
   const s = {
     now, me, cfg, bad, briefs, results, prs, issues,
-    working: workingCheck(raw.head, raw.headRuns),
+    working: workingCheck(raw.head, raw.headRuns, cfg.working_branch),
     status: { issue: status?.number ?? null, labels: status ? status.labels.map((l) => l.name) : [], commentId: kept?.id ?? null,
       body: kept?.body ?? '', state: kept?.data ?? {} },
     cards: card.map((m) => ({ ...m.data, at: ms(m.data.at) })),

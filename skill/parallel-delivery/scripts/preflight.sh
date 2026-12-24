@@ -96,7 +96,7 @@ check_spelling settings project working_branch release_branch release_branch_by 
     merge_working_branch_by labels labels/agent_ready labels/human_only labels/needs_decision owner_review_paths \
     owner_approved_label deploy_command health_url defect_form branch_pattern work_modes fleet coordinator_agent \
     team_hub fleet_max_attempts fleet_max_review_rounds fleet_card_days fleet_job_timeout_minutes \
-    overlap_ignore || spelling_ok=0
+    fleet_usage_limit fleet_supervise_every_minutes fleet_check_workflow overlap_ignore || spelling_ok=0
 missing=""
 for k in working_branch release_branch check_command merge_working_branch_by; do
   [ -n "$(get "$k")" ] || missing="$missing $k"

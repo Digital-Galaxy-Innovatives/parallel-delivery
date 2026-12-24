@@ -28,11 +28,29 @@
   when `merge_working_branch_by` is `coordinator`, and otherwise lists what is ready for a person. Its jobs ask for
   runners labelled `fleet`, `server-<name>` and `agent-<tool>`. One pass at a time runs in a checkout (a file per pass
   in the git directory), and `deploy_command` runs only when the checkout stands at the commit being deployed. It needs `gh`
-  2.48 or later, `wait-and-merge --no-check`, and the `fleet-build.yml` and `fleet-review.yml` workflows, which this
-  entry does not add.
-- **Scripts:** new `fleet-slot.cjs` turns a positive issue number into a slot (`issue % 600`), a 20-port range
-  (`20000 + slot * 20`), and a database suffix (`_s<slot>`), printing `FLEET_SLOT`, `FLEET_PORT_BASE` and
-  `FLEET_DB_SUFFIX`.
+  2.48 or later, `wait-and-merge --no-check`, and the `fleet-build.yml` and `fleet-review.yml` workflows. A story
+  branch's checks on the working branch's head commit no longer count as the working branch's.
+- **Fleet workflows:** new `fleet-job.cjs` runs unattended build, review, preflight, and check jobs on self-hosted
+  servers, with five matching workflow templates in `skill/parallel-delivery/templates/workflows/` (no default runner
+  labels). It strips workflow tokens from child environments, refuses the known permission-skipping flags in
+  `agent_command_<tool>` (no list knows every flag, so read this setting yourself), pushes work periodically, and posts
+  results or server cards.
+- **Installers:** `install.sh` and `install.ps1` refuse an unknown option. When `delivery.yml` has `fleet: on`, they
+  check for Node 22+ and a private or internal repository (unless `--public-repository-is-safe` /
+  `-PublicRepositoryIsSafe` is passed), then call `fleet-workflows.cjs` to install or update unmodified fleet workflows
+  and choose `fleet-check.yml` from `fleet_check_workflow`. When `fleet` is off, they warn if fleet workflows remain.
+- **Fleet workflows and installers:** `fleet-job.cjs`, `fleet-workflows.cjs` and both installers also refuse a misspelt
+  setting (`fleet : on`, `Fleet: on`) with its line number and the right spelling, before anything is written or run, so
+  such a line is never taken for a fleet that is off. Pre-flight names the misspelt settings of the new programs too.
+- **Installers:** `install.sh` updates an existing section in `AGENTS.md` on macOS too; the `awk` there refused the text and
+  the installer stopped before the end.
+- **Fleet ports:** new `fleet-slot.cjs` gives each issue a repeatable slot (`issue % 600`), a 20-port range (starting at
+  `FLEET_PORT_START`, `/etc/parallel-delivery/port-start`, or `20000`; range `1024..53536`), and a database suffix
+  (`_s<slot>`).
+- **Fleet guide and settings:** new `skill/parallel-delivery/references/fleet.md` covers work servers, runners, setup,
+  security, ports, troubleshooting, and stopping the fleet. `delivery.example.yml` adds the optional fleet settings
+  block (default `fleet: off`); `SKILL.md` and `README.md` point to it. **To do when updating:** nothing, unless you
+  turn the fleet on: then `references/fleet.md`.
 - **Scripts:** new `work-on.cjs` claims an open story, creates or reopens its worktree (moving a local branch behind
   `origin` forward), runs `setup_command` once, prints the worktree path, and can open a `tmux` session with
   `--attach` (needs `tmux` 3.2+; exits `3` without it, keeping the worktree). It refuses a story that is closed,
@@ -40,8 +58,9 @@
   local branches; a `server-common`-only setup; and a branch in use elsewhere or one that has parted from `origin`.
   It never removes or resets anything.
 - **Scripts:** new `fleet-server.cjs` checks a Linux work server (`check`, optional `--json`; warns on `tmux` older
-  than 3.2) and prints administrator commands for `user` and `runner`. It only prints commands, changes nothing
-  itself, and never asks for a token. There is no `monitor` command yet.
+  than 3.2, fails on a `gh` older than 2.48, and says what its capacity line does not count) and prints administrator
+  commands for `user` and `runner` (check runners get their own user, `fleet-check`). It only prints commands, changes
+  nothing itself, and never asks for a token. There is no `monitor` command yet.
 - **Scripts:** pre-flight supports Antigravity (`agy`) with the built-in command `agy --mode auto --model {model} -p`,
   sign-in check `agy login --status` (fix: `agy login`), and model check via `agy models` before probing (also with
   `--quick`; if the list cannot be read or is empty, the probe decides). `usage` reports `unknown` for `agy` and

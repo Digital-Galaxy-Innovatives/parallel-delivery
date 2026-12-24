@@ -4,14 +4,15 @@ A skill for coding agents (Claude Code and Codex) that runs a project as small s
 own branches, each reviewed by someone who did not write it, merged only when its checks pass, deployed to the test
 server after each merge, and reported in plain language.
 
-It is instructions, templates and three small scripts. No service, no account, nothing to pay for. MIT licensed.
+It is instructions, templates and small scripts, with optional server and fleet tools. No service, no account, nothing to
+pay for. MIT licensed.
 
 ## Requirements
 
 - A GitHub repository, and the GitHub CLI (`gh`) signed in: stories are issues and changes are pull requests.
 - bash (Linux, macOS, or Git Bash on Windows) or PowerShell 7 (`pwsh`) for the scripts. Windows PowerShell 5.1 runs the
   installers, not the skill's scripts.
-- Node 22 or later for the agent monitor and the team hub (optional).
+- Node 22 or later for the fleet scripts (when `fleet: on`), the agent monitor, and the team hub (optional).
 
 ## First run
 
@@ -26,10 +27,11 @@ It is instructions, templates and three small scripts. No service, no account, n
 | Path | What |
 |---|---|
 | `skill/parallel-delivery/SKILL.md` | The playbook: the rules that always apply and the eight stages |
-| `skill/parallel-delivery/references/` | Planning, parallel sessions, choosing the agent and model for each job, pre-flight, review, merge and deploy, monitoring, reporting, guardrails |
+| `skill/parallel-delivery/references/` | Planning, parallel sessions, choosing the agent and model for each job, pre-flight, review, merge and deploy, monitoring, reporting, guardrails, work servers and the fleet |
 | `skill/parallel-delivery/templates/` | Story, pull request, review checklist, status report, tester message, teammate tasks, defect form |
-| `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server |
-| `skill/parallel-delivery/scripts/` | `preflight` (are the project and every agent tool and model ready, with a real test run of each), `status` (state of the work) and `wait-and-merge` (merge on green, then deploy), in bash and PowerShell |
+| `skill/parallel-delivery/templates/workflows/` | Five workflow templates for fleet passes, server checks, builds, reviews, and push checks |
+| `skill/parallel-delivery/delivery.example.yml` | The project's settings: branches, checks, who merges, data rules, test server, optional fleet settings |
+| `skill/parallel-delivery/scripts/` | `preflight`, `status`, `wait-and-merge`, `release-check` and `usage` (bash and PowerShell); optional fleet scripts `fleet-pass.cjs`, `fleet-job.cjs`, `fleet-workflows.cjs`, `fleet-server.cjs`, `fleet-slot.cjs` and `work-on.cjs` |
 | `skill/log-defect/` | A second skill, for testers: their Claude Code or Codex logs a problem as a GitHub issue in the project's defect form. `install-tester` installs it on a tester's own computer, no clone needed |
 | `install.sh`, `install.ps1` | Install or update the skill in a project |
 | `monitor/` | The agent monitor: a read-only local dashboard of every Claude Code and Codex session on the machine |
@@ -55,11 +57,15 @@ The installer:
 2. adds a short "Parallel delivery" section to `AGENTS.md`, between markers, so every agent that reads `AGENTS.md`
    finds the skill;
 3. creates `delivery.yml` from the example if the project has none;
-4. adds `*.sh text eol=lf` to `.gitattributes`, so the bash scripts work after a Windows checkout.
+4. adds `*.sh text eol=lf` to `.gitattributes`, so the bash scripts work after a Windows checkout;
+5. when `delivery.yml` has `fleet: on`, checks Node 22+ and that the repository is private (or internal), then installs
+   the fleet workflows into `.github/workflows/`. Otherwise it warns if old fleet workflows remain; see
+   `skill/parallel-delivery/references/fleet.md`.
 
-Then fill in `delivery.yml` and commit the five paths. Run the installer again to update: it replaces the two skill
-folders and the `AGENTS.md` section, and never touches `delivery.yml` or the rest of `AGENTS.md`. Do not edit the
-installed skill folders in a project; change this repository and reinstall.
+Then fill in `delivery.yml` and commit the five paths (six, including `.github/workflows`, when `fleet: on`). Run the
+installer again to update: it replaces the two skill folders and the `AGENTS.md` section, and never touches
+`delivery.yml` or the rest of `AGENTS.md`. Do not edit the installed skill folders in a project; change this repository
+and reinstall.
 
 ## Testers: log defects through their own agent
 

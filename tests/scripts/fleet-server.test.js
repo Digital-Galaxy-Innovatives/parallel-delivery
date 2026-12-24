@@ -81,7 +81,7 @@ function invoke(args, depsOverrides = {}) {
 }
 
 describe('fleet-server', () => {
-  test('help mentions no monitor command yet', () => {
+  test('help mentions no monitor command yet and runner user per kind', () => {
     const r = spawnSync(process.execPath, [scriptPath, '--help'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -90,6 +90,8 @@ describe('fleet-server', () => {
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /monitor/i);
     assert.match(r.stdout, /not.*yet|does not exist/i);
+    assert.match(r.stdout, /fleet-check/);
+    assert.match(r.stdout, /build.*supervisor.*fleet/i);
     assert.doesNotMatch(r.stdout, /common|--group|--dir/i);
   });
 
@@ -234,12 +236,23 @@ describe('fleet-server', () => {
     assert.match(check.stdout, /--labels fleet,server-work-1,fleet-check(?:\s|$)/);
     assert.match(check.stdout, /--no-default-labels/);
     assert.match(check.stdout, /<RUNNER_REGISTRATION_TOKEN>/);
+    assert.match(check.stdout, /^#.*after creating the fleet-check user\./im);
+    assert.match(check.stdout, /^#.*fleet-check.*not fleet.*agent sign-ins.*fleet-server\.cjs user fleet-check/im);
+    assert.match(check.stdout, /sudo -u fleet-check -H bash -c 'mkdir -p \/home\/fleet-check\/actions-runner-work-1-acme-app-check-1 && cd \/home\/fleet-check\/actions-runner-work-1-acme-app-check-1/);
+    assert.match(check.stdout, /sudo -u fleet-check -H bash -c 'cd \/home\/fleet-check\/actions-runner-work-1-acme-app-check-1 && \.\/config\.sh/);
+    assert.match(check.stdout, /sudo bash -c 'cd \/home\/fleet-check\/actions-runner-work-1-acme-app-check-1 && \.\/svc\.sh install fleet-check && \.\/svc\.sh start'/);
+    assert.doesNotMatch(check.stdout, /\/home\/fleet\//);
+    assert.doesNotMatch(check.stdout, /sudo -u fleet -H/);
+    assert.doesNotMatch(check.stdout, /svc\.sh install fleet(?:\s|')/);
 
     const sup = invoke(['runner', '--repo', 'acme/app', '--server', 'work-1', '--kind', 'supervisor']);
     assert.equal(sup.code, 0, sup.stderr);
     assert.match(sup.stdout, /--labels supervisor(?:\s|$)/);
     assert.match(sup.stdout, /--no-default-labels/);
     assert.doesNotMatch(sup.stdout, /--labels .*fleet/);
+    assert.match(sup.stdout, /^#.*after creating the fleet user\./im);
+    assert.match(sup.stdout, /sudo -u fleet -H bash -c 'cd \/home\/fleet\/actions-runner-work-1-acme-app-supervisor-1 && \.\/config\.sh/);
+    assert.match(sup.stdout, /sudo bash -c 'cd \/home\/fleet\/actions-runner-work-1-acme-app-supervisor-1 && \.\/svc\.sh install fleet && \.\/svc\.sh start'/);
   });
 
   test('runner never prints or reads a token from environment', () => {
@@ -351,6 +364,104 @@ describe('fleet-server', () => {
     });
     assert.equal(r.code, 1);
     assert.match(r.stdout, /^FAIL\s+gh:/m);
+  });
+
+  test('check_gh_version_boundaries_and_formats', () => {
+    const installUrl = 'https://github.com/cli/cli/blob/trunk/docs/install_linux.md';
+    const makeTools = (ghStdout) => ({
+      git: { status: 0, stdout: 'git version 2.43.0\n', stderr: '' },
+      gh: { status: 0, stdout: ghStdout, stderr: '' },
+      tmux: { status: 0, stdout: 'tmux 3.4\n', stderr: '' },
+      claude: { status: 0, stdout: '1.0.0\n', stderr: '' },
+      codex: { status: 0, stdout: '1.0.0\n', stderr: '' },
+      agy: { status: 0, stdout: '1.0.0\n', stderr: '' },
+    });
+
+    const oldCases = [
+      { out: 'gh version 2.46.0 (2024-03-20)\n', ver: '2.46.0' },
+      { out: '2.46\n', ver: '2.46' },
+      { out: 'gh version 2.47.2 (2024-04-04)\n', ver: '2.47.2' },
+    ];
+    for (const c of oldCases) {
+      const r = invoke(['check'], { tools: makeTools(c.out) });
+      assert.equal(r.code, 1, `expected FAIL for ${JSON.stringify(c.out)}, got:\n${r.stdout}`);
+      assert.match(r.stdout, new RegExp(`^FAIL\\s+gh:.*${c.ver.replace(/\./g, '\\.')}.*fleet-pass.*2\\.48.*work-on`, 'm'));
+      assert.ok(r.stdout.includes(installUrl), `expected install URL for ${JSON.stringify(c.out)}, got:\n${r.stdout}`);
+      assert.ok(r.calls.some((call) => call[0] === 'gh' && call[1] === 'auth' && call[2] === 'status'), 'gh auth status must still run');
+
+      const signedOut = invoke(['check'], {
+        tools: makeTools(c.out),
+        ghAuth: { status: 1, stdout: '', stderr: 'not logged in' },
+      });
+      assert.equal(signedOut.code, 1);
+      assert.match(signedOut.stdout, /^FAIL\s+gh:.*not signed in/m);
+      assert.match(signedOut.stdout, /gh auth login/);
+      assert.ok(signedOut.stdout.includes(installUrl));
+    }
+
+    const okCases = [
+      'gh version 2.48.0 (2024-04-16)\n',
+      '2.48.0\n',
+      'gh version 2.60.0 (2024-10-16)\n',
+      'gh version 2.100.0 (2026-01-01)\n',
+      'gh version 3.0.0 (2026-06-01)\n',
+      '9.9\n',
+      '9.9.0\n',
+    ];
+    for (const out of okCases) {
+      const r = invoke(['check'], { tools: makeTools(out) });
+      assert.equal(r.code, 0, `expected OK for ${JSON.stringify(out)}, got:\n${r.stdout}`);
+      assert.match(r.stdout, /^OK\s+gh:.*signed in/m);
+
+      const signedOut = invoke(['check'], {
+        tools: makeTools(out),
+        ghAuth: { status: 1, stdout: '', stderr: 'not logged in' },
+      });
+      assert.equal(signedOut.code, 1, `expected FAIL when signed out for ${JSON.stringify(out)}`);
+      assert.match(signedOut.stdout, /^FAIL\s+gh:.*not signed in/m);
+    }
+  });
+
+  test('check_unreadable_gh_version_is_warn_and_still_checks_auth', () => {
+    const makeTools = (ghStdout) => ({
+      git: { status: 0, stdout: 'git version 2.43.0\n', stderr: '' },
+      gh: { status: 0, stdout: ghStdout, stderr: '' },
+      tmux: { status: 0, stdout: 'tmux 3.4\n', stderr: '' },
+      claude: { status: 0, stdout: '1.0.0\n', stderr: '' },
+      codex: { status: 0, stdout: '1.0.0\n', stderr: '' },
+      agy: { status: 0, stdout: '1.0.0\n', stderr: '' },
+    });
+
+    for (const out of ['gh version dev\n', '']) {
+      const r = invoke(['check'], { tools: makeTools(out) });
+      assert.equal(r.code, 0, `expected WARN (exit 0) for ${JSON.stringify(out)}, got:\n${r.stdout}`);
+      assert.match(r.stdout, /^WARN\s+gh:.*could not read/im);
+      assert.ok(r.calls.some((call) => call[0] === 'gh' && call[1] === 'auth' && call[2] === 'status'), 'gh auth status must still run');
+
+      const signedOut = invoke(['check'], {
+        tools: makeTools(out),
+        ghAuth: { status: 1, stdout: '', stderr: 'not logged in' },
+      });
+      assert.equal(signedOut.code, 1, `expected FAIL when signed out for ${JSON.stringify(out)}`);
+      assert.match(signedOut.stdout, /^FAIL\s+gh:.*not signed in/im);
+      assert.match(signedOut.stdout, /could not read/im);
+      assert.match(signedOut.stdout, /gh auth login/);
+    }
+  });
+
+  test('check_capacity_caveat_and_json_suggested_runners_number', () => {
+    const r = invoke(['check']);
+    assert.equal(r.code, 0, r.stdout);
+    assert.match(r.stdout, /^OK\s+capacity:.*suggested build runners: 3.*only memory and processors.*not what else the machine does.*other work.*one story at a time/im);
+
+    const j = invoke(['check', '--json']);
+    assert.equal(j.code, 0, j.stderr);
+    const data = JSON.parse(j.stdout);
+    assert.equal(typeof data.suggestedRunners, 'number');
+    assert.equal(data.suggestedRunners, 3);
+    const cap = data.checks.find((c) => c.name === 'capacity');
+    assert.ok(cap);
+    assert.match(cap.message, /only memory and processors.*not what else the machine does.*other work.*one story at a time/i);
   });
 
   test('check_linger_not_verified_is_warn', () => {

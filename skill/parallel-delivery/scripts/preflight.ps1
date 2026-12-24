@@ -90,7 +90,8 @@ $spellingOk = Test-Spelling settings @(
   'check_machine_errors', 'merge_working_branch_by', 'labels', 'labels/agent_ready', 'labels/human_only',
   'labels/needs_decision', 'owner_review_paths', 'owner_approved_label', 'deploy_command', 'health_url',
   'defect_form', 'branch_pattern', 'work_modes', 'fleet', 'coordinator_agent', 'team_hub', 'fleet_max_attempts',
-  'fleet_max_review_rounds', 'fleet_card_days', 'fleet_job_timeout_minutes', 'overlap_ignore')
+  'fleet_max_review_rounds', 'fleet_card_days', 'fleet_job_timeout_minutes', 'fleet_usage_limit',
+  'fleet_supervise_every_minutes', 'fleet_check_workflow', 'overlap_ignore')
 $missing = @('working_branch', 'release_branch', 'check_command', 'merge_working_branch_by') | Where-Object { -not (Get-Setting $_) }
 if ($missing) {
   Write-Line FAIL settings "delivery.yml leaves empty: $($missing -join ' ')" 'fill them in (delivery.example.yml explains each)'

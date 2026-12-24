@@ -77,4 +77,4 @@ function parse(text) {
   };
 }
 
-module.exports = { KEYS, linesOf, misspelt, parse };
+module.exports = { KEYS, linesOf, misspelt, parse, value };

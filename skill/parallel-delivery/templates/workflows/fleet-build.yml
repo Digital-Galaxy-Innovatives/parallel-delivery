@@ -1,0 +1,71 @@
+# Fleet build workflow: runs one build, fix or update job dispatched by fleet-pass.
+# Runs on self-hosted runners, so it belongs in a private repository only.
+# Edit delivery.yml and run the installer again instead of editing this file.
+
+name: fleet-build
+run-name: fleet-build issue=${{ inputs.issue }} brief=${{ inputs.brief }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        type: string
+        required: true
+      attempt:
+        type: string
+        required: true
+      kind:
+        type: string
+        required: true
+      tool:
+        type: string
+        required: true
+      model:
+        type: string
+        required: true
+      effort:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      brief:
+        type: string
+        required: true
+      branch:
+        type: string
+        required: true
+      from:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-build-${{ inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: __FLEET_JOB_TIMEOUT_MINUTES__
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '__FLEET_WORKING_BRANCH__'
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          FLEET_INPUT_ISSUE: ${{ inputs.issue }}
+          FLEET_INPUT_ATTEMPT: ${{ inputs.attempt }}
+          FLEET_INPUT_KIND: ${{ inputs.kind }}
+          FLEET_INPUT_TOOL: ${{ inputs.tool }}
+          FLEET_INPUT_MODEL: ${{ inputs.model }}
+          FLEET_INPUT_EFFORT: ${{ inputs.effort }}
+          FLEET_INPUT_RUNNER: ${{ inputs.runner }}
+          FLEET_INPUT_BRIEF: ${{ inputs.brief }}
+          FLEET_INPUT_BRANCH: ${{ inputs.branch }}
+          FLEET_INPUT_FROM: ${{ inputs.from }}
+        run: node .agents/skills/parallel-delivery/scripts/fleet-job.cjs build

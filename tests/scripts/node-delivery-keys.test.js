@@ -8,13 +8,16 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { makeProject } = require('./harness');
+const { makeProject, fakeTool, findBash } = require('./harness');
 const fleet = require('./fleet-pass-helpers');
 
 const { workOn } = require(path.join(fleet.scripts, 'work-on.cjs'));
 const { fleetServer } = require(path.join(fleet.scripts, 'fleet-server.cjs'));
+const jobScript = path.join(fleet.scripts, 'fleet-job.cjs');
+const workflowsScript = path.join(fleet.scripts, 'fleet-workflows.cjs');
 const source = (name) => fs.readFileSync(path.join(fleet.scripts, name), 'utf8');
 const all = (text, re) => [...text.matchAll(re)].map((m) => m[1]);
+const posix = (p) => p.replace(/\\/g, '/');
 
 const buffer = () => { let text = ''; return { write: (chunk) => { text += chunk; }, text: () => text }; };
 
@@ -63,6 +66,64 @@ function serverCheck(text, args = ['check']) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+// Runs fleet-job in a temp folder with fake bash and guard fakes for gh/claude/codex/agy.
+function fleetJob(text, mode = 'check', extraEnv = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fj-keys-'));
+  const dir = path.join(tmp, 'project');
+  const bin = path.join(tmp, 'bin');
+  const log = path.join(tmp, 'calls.log');
+  fs.mkdirSync(dir);
+  fs.mkdirSync(bin);
+  try {
+    fs.writeFileSync(path.join(dir, 'delivery.yml'), text);
+    const realBash = findBash();
+    fakeTool(bin, 'bash',
+      `const fs = require('node:fs'); const cp = require('node:child_process');\n` +
+      `fs.appendFileSync(${JSON.stringify(posix(log))}, 'bash\\n');\n` +
+      `const r = cp.spawnSync(${JSON.stringify(posix(realBash))}, process.argv.slice(2), { stdio: ['ignore', 'inherit', 'inherit'], env: process.env });\n` +
+      `process.exit(r.status === null ? 1 : r.status);\n`);
+    for (const tool of ['gh', 'claude', 'codex', 'agy']) {
+      fakeTool(bin, tool,
+        `const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(posix(log))}, '${tool}\\n'); process.exit(99);\n`);
+    }
+    const env = {
+      ...process.env,
+      PATH: bin + path.delimiter + (process.env.PATH || ''),
+      GITHUB_REF_NAME: 'feature/sk-42-keys',
+      GITHUB_RUN_NUMBER: '7',
+      ...extraEnv,
+    };
+    const r = spawnSync(process.execPath, [jobScript, mode], {
+      cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
+    });
+    const done = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr, done };
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
+// Runs fleet-workflows in a temp folder with a fake gh that reports PRIVATE.
+function fleetWorkflows(text) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fw-keys-'));
+  const dir = path.join(tmp, 'project');
+  const bin = path.join(tmp, 'bin');
+  const log = path.join(tmp, 'calls.log');
+  fs.mkdirSync(dir);
+  fs.mkdirSync(bin);
+  try {
+    fs.writeFileSync(path.join(dir, 'delivery.yml'), text);
+    fakeTool(bin, 'gh',
+      `const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(posix(log))}, 'gh\\n');\n` +
+      `process.stdout.write(JSON.stringify({ visibility: 'PRIVATE' }));\n`);
+    const env = { ...process.env, PATH: bin + path.delimiter + (process.env.PATH || '') };
+    const r = spawnSync(process.execPath, [workflowsScript, dir], {
+      cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
+    });
+    const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+    const done = calls + (fs.existsSync(path.join(dir, '.github')) ? 'github\n' : '');
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr, done };
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
 // For each program: its settings, the names it reads under labels:, how the settings are found in its source, a
 // delivery.yml it runs with, and a first line with what shows that it was read.
 const PROGRAMS = {
@@ -98,6 +159,23 @@ const PROGRAMS = {
     reads: () => ({ keys: all(source('fleet-server.cjs'), /\/\^([a-z_]+):/g), labels: [] }),
     good: ['project: Test', 'agents: codex'],
     first: ['agents: other-tool', 0, (r) => assert.match(r.stdout, /^OK +agent:other-tool/m)],
+  },
+  'fleet-job': {
+    run: fleetJob,
+    keys: ['working_branch', 'release_branch', 'branch_pattern', 'fleet_job_timeout_minutes', 'setup_command', 'check_command',
+      'usage_limit', 'fleet_usage_limit'],
+    labels: [],
+    reads: () => ({ keys: all(source('fleet-job.cjs'), /\bsetting\('([a-z_]+)'\)/g), labels: [] }),
+    good: ['working_branch: dev', 'release_branch: main', 'check_command: echo ok'],
+    first: ['check_command: echo first-ok', 0, (r) => assert.match(r.stdout, /first-ok/)],
+  },
+  'fleet-workflows': {
+    run: fleetWorkflows,
+    keys: ['fleet', 'working_branch', 'fleet_supervise_every_minutes', 'fleet_job_timeout_minutes', 'fleet_check_workflow', 'check_command'],
+    labels: [],
+    reads: () => ({ keys: all(source('fleet-workflows.cjs'), /\bsetting\('([a-z_]+)'\)/g), labels: [] }),
+    good: ['fleet: on', 'working_branch: dev'],
+    first: ['fleet: on', 0, (r) => assert.match(r.done, /github/)],
   },
 };
 
@@ -196,5 +274,22 @@ describe('one misspelt line', () => {
   test('fleet-server check --json refuses it, and the commands that read no delivery.yml still work', () => {
     refused(serverCheck('agents : codex\n', ['check', '--json']), [refusal(1, 'agents ', 'agents')]);
     assert.equal(serverCheck('agents : codex\n', ['user', 'bob']).code, 0);
+  });
+
+  test('fleet-job refuses misspelt agent_command_<tool> before starting any program', () => {
+    const base = 'working_branch: dev\nrelease_branch: main\ncheck_command: echo ok\n';
+    refused(fleetJob(`${base}Agent_Command_claude: claude -p\n`, 'build'), [refusal(4, 'Agent_Command_claude', 'agent_command_claude')]);
+    refused(fleetJob(`${base}agent_command_codex : codex exec\n`, 'build'), [refusal(4, 'agent_command_codex ', 'agent_command_codex')]);
+    refused(fleetJob(`${base}agent_command_agy\t: agy -p\n`, 'build'), [refusal(4, 'agent_command_agy\t', 'agent_command_agy')]);
+    refused(fleetJob(`${base}agent_command_mytool : mytool\n`, 'build', { FLEET_INPUT_TOOL: 'mytool' }),
+      [refusal(4, 'agent_command_mytool ', 'agent_command_mytool')]);
+    refused(fleetJob(`${base}fleet_usage_limit : 80\n`, 'check'), [refusal(4, 'fleet_usage_limit ', 'fleet_usage_limit')]);
+  });
+
+  test('fleet-workflows does not call the fleet off with "fleet : on" or "Fleet: on"', () => {
+    refused(fleetWorkflows('fleet : on\nworking_branch: dev\n'), [refusal(1, 'fleet ', 'fleet')]);
+    refused(fleetWorkflows('Fleet: on\nworking_branch: dev\n'), [refusal(1, 'Fleet', 'fleet')]);
+    refused(fleetWorkflows('fleet: on\nworking_branch: dev\nfleet_check_workflow : own\n'),
+      [refusal(3, 'fleet_check_workflow ', 'fleet_check_workflow')]);
   });
 });

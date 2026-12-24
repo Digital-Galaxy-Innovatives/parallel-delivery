@@ -1,0 +1,30 @@
+# Fleet check workflow: runs the project's setup and check commands on a check runner.
+# Runs on self-hosted runners, so it belongs in a private repository only.
+# Edit delivery.yml and run the installer again instead of editing this file.
+
+name: fleet-check
+run-name: fleet-check
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: [fleet, fleet-check]
+    timeout-minutes: __FLEET_JOB_TIMEOUT_MINUTES__
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        run: node .agents/skills/parallel-delivery/scripts/fleet-job.cjs check

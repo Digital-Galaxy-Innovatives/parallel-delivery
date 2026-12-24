@@ -1,0 +1,63 @@
+# Fleet review workflow: runs one pull request review dispatched by fleet-pass.
+# Runs on self-hosted runners, so it belongs in a private repository only.
+# Edit delivery.yml and run the installer again instead of editing this file.
+
+name: fleet-review
+run-name: fleet-review pr=${{ inputs.pr }} head=${{ inputs.head }} round=${{ inputs.round }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        type: string
+        required: true
+      issue:
+        type: string
+        required: false
+      tool:
+        type: string
+        required: true
+      model:
+        type: string
+        required: true
+      effort:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      head:
+        type: string
+        required: true
+      round:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-review-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: __FLEET_JOB_TIMEOUT_MINUTES__
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '__FLEET_WORKING_BRANCH__'
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          FLEET_INPUT_PR: ${{ inputs.pr }}
+          FLEET_INPUT_ISSUE: ${{ inputs.issue }}
+          FLEET_INPUT_TOOL: ${{ inputs.tool }}
+          FLEET_INPUT_MODEL: ${{ inputs.model }}
+          FLEET_INPUT_EFFORT: ${{ inputs.effort }}
+          FLEET_INPUT_RUNNER: ${{ inputs.runner }}
+          FLEET_INPUT_HEAD: ${{ inputs.head }}
+          FLEET_INPUT_ROUND: ${{ inputs.round }}
+        run: node .agents/skills/parallel-delivery/scripts/fleet-job.cjs review

@@ -108,6 +108,12 @@ When a story's pull request is merged, its worktree has done its job: check it h
 then `git worktree remove <folder>` and delete its local branch. Ask the user before removing worktrees you did not
 create.
 
+## Work servers and the fleet (optional)
+
+Applies only when `delivery.yml` sets `fleet: on` or configures `work_modes`. A story with the `fleet` label or a fleet
+brief comment belongs to `fleet-pass.cjs`: leave it alone. People claim and open their own stories with
+`scripts/work-on.cjs`. Read `references/fleet.md` before touching work servers, runners, or fleet workflows.
+
 ## Guardrails in full
 
 `references/guardrails.md`: what needs the user's yes, what an agent never does, and how real data and secrets are

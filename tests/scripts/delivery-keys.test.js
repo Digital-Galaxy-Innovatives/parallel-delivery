@@ -8,6 +8,8 @@ const path = require('node:path');
 const { makeProject, fakeGh, fakeAgent, preflightRules, rulesFor, runScript } = require('./harness');
 const fleetPass = require('../../skill/parallel-delivery/scripts/fleet/settings.cjs').KEYS;
 const workOn = require('../../skill/parallel-delivery/scripts/work-on.cjs').SETTINGS;
+const fleetJob = require('../../skill/parallel-delivery/scripts/fleet-job.cjs').SETTINGS;
+const fleetWorkflows = require('../../skill/parallel-delivery/scripts/fleet-workflows.cjs').SETTINGS;
 
 const WAIT_AND_MERGE = ['working_branch', 'release_branch', 'release_branch_by', 'merge_method', 'review_record',
   'checks_timeout_minutes', 'check_command', 'check_database_prefix', 'check_database_variable', 'check_database_from',
@@ -16,7 +18,7 @@ const RELEASE_CHECK = ['working_branch', 'release_branch', 'owner_approved_label
 const STATUS = ['working_branch', 'health_url'];
 const USAGE = ['usage_limit', 'agents'];
 // The Node programs: node-delivery-keys.test.js holds these lists to what they read. The names under labels: are tested below.
-const NODE_PROGRAMS = [...fleetPass, ...workOn].filter((key) => !key.includes('/'));
+const NODE_PROGRAMS = [...new Set([...fleetPass, ...workOn, ...fleetJob, ...fleetWorkflows])].filter((key) => !key.includes('/'));
 const SETTINGS = {
   'wait-and-merge': WAIT_AND_MERGE,
   'release-check': RELEASE_CHECK,
