@@ -184,6 +184,15 @@ describe('one misspelt line', () => {
       [refusal(2, 'Labels ', 'labels'), refusal(5, 'agent_ready ', 'agent_ready')]);
   });
 
+  // Indented with spaces or a tab, after a blank line and a comment.
+  test('a misspelt label name under the right labels line is refused', async () => {
+    const lines = 'working_branch: dev\nlabels:\n\n# ours\n\tNeeds_Decision: x\n  agent_ready : x\n';
+    const decision = refusal(5, 'Needs_Decision', 'needs_decision');
+    refused(await fleetPass(lines), [decision, refusal(6, 'agent_ready ', 'agent_ready')]);
+    // agent_ready is not read by work-on.
+    refused(workOnStory(lines), [decision]);
+  });
+
   test('fleet-server check --json refuses it, and the commands that read no delivery.yml still work', () => {
     refused(serverCheck('agents : codex\n', ['check', '--json']), [refusal(1, 'agents ', 'agents')]);
     assert.equal(serverCheck('agents : codex\n', ['user', 'bob']).code, 0);
