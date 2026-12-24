@@ -67,14 +67,78 @@ reviews the pull request, watches overlaps on pushed branches, and merges when `
 - **The repository must be PRIVATE** (or `INTERNAL`). Self-hosted runners execute workflow and pull-request code on
   your server; on a public repository, strangers can run their code there. `fleet-workflows.cjs` refuses public or
   unknown visibility unless you pass `--public-repository-is-safe`.
-- **Push access means trust with `fleet`**: anyone who can push a branch can also push a workflow file of their own
-  that asks for the labels `fleet`, `agent-<tool>` or `supervisor`, and it then runs as the user `fleet`, which holds
-  the agent and `gh` sign-ins. The `fleet-check` user keeps the ordinary checks away from those sign-ins; it does not
-  stop someone who does this on purpose. So give push access to this repository only to people you would trust with
-  the `fleet` account.
+- **Push access means trust with the `fleet` account** — see
+  [Who may push: what push access gives away](#who-may-push-what-push-access-gives-away) below.
 - **Linux** for every work server (with `bash`, `systemd` for runner services and linger).
 - **Accounts**: a dedicated GitHub account for `fleet` (access to this repository only), one per person, and agent
   accounts licensed for unattended use.
+
+### Who may push: what push access gives away
+
+What a person with push access **can** do:
+
+- Push a workflow file of their own (on any branch) that asks for the labels `fleet`, `agent-<tool>` or `supervisor`.
+  It needs no merge, no review and no approval. The push alone starts it. It runs as the user `fleet`.
+- As `fleet`, read and copy the agent sign-ins and the `gh` sign-in of that user, spend their allowance, push and
+  comment as the fleet's GitHub account (its review records count for a merge), and leave something behind on the
+  server, such as an SSH key in that user's home. Copied sign-ins keep working after the person's push access is
+  removed, until those sign-ins are ended.
+- Without any workflow file too: build jobs (also the `update` job that merges the working branch into a pull request
+  with a conflict) run `setup_command` as `fleet` with the files of the story branch. Whatever that command starts
+  from the branch, such as a package's install script, runs as `fleet`. A GitHub rule that protects only
+  `.github/workflows` makes this harder. It does not close it.
+- Protecting the working branch against direct pushes does not change any of this. Any branch is enough.
+
+What a person with push access **cannot** do through this alone:
+
+- Read the sign-ins on GitHub's pages. They are files on the server, not GitHub secrets. (`FLEET_HUB_TOKEN` is a
+  GitHub secret of the supervise workflow; a workflow of their own can ask for it as well.)
+- Become administrator of the server, as long as `fleet` has no `sudo` and is in no container group.
+- Read other people's homes. They are mode `700`. Their own sign-ins are safe there from `fleet`, but not from an
+  administrator.
+- Reach other repositories with the fleet's GitHub account, if that account has access to this one only.
+
+What the project can do about it today:
+
+1. Give push access only to people you would trust with the `fleet` account itself. That is the real protection.
+   The separate `fleet-check` user only keeps the ordinary checks away from the sign-ins.
+2. A lower-trust way exists on GitHub. A person with the
+   [Read role in an organisation's repository](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization)
+   can open issues, comment, and send pull requests from their own fork, if forking private repositories is allowed
+   for the organisation and for the repository. Read cannot push and cannot set labels (that needs Triage or higher).
+   A private repository owned by a personal account has no such role. Every collaborator can push, so this way needs
+   an organisation.
+   **A limit today:** the scripts trust a comment by its author's GitHub label: `OWNER`, `MEMBER` (belongs to the
+   organisation) or `COLLABORATOR` (was invited). None of the three says anything about write access. So with only
+   the Read role, a person's comment counts: `Review: pass at <commit>` is a review record for the pass and for
+   `wait-and-merge`, and a `Shared files I will change:` line, a job result and a server card count too. Someone who
+   cannot push can still pass a review. The pass never merges a fork's pull request, but `wait-and-merge` run by hand
+   on one would accept a pass written by its own author. So never run it on a fork's pull request because of such a
+   comment alone, and look at who wrote it. A required approving review in GitHub's protection of the working branch
+   closes this, since GitHub counts only approvals from people with write access; but then the fleet cannot merge by
+   itself either, and a person approves every pull request.
+3. What the fleet does with a fork's pull request: nothing on its own. The pass lists it under the owner's section.
+   It neither reviews, updates nor merges it. `fleet-review` refuses it. `fleet-check` does not run for it here,
+   because a push to a fork is not a push to this repository. A person with push access reads it, and merges it or
+   brings it onto a branch of this repository. From that moment its code runs on the runners like any other code.
+   Read it before that, setup and build scripts included.
+4. Keep "Run workflows from fork pull requests" OFF for this repository (*Settings -> Actions -> General*, the part
+   about pull requests from forks of private repositories; see
+   [managing GitHub Actions settings for a repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)).
+   With it on, a fork's pull request can bring a workflow file of its own that asks for the fleet's labels. Even a
+   person with read access could then run code as `fleet`. GitHub's own
+   [security hardening guidance for GitHub Actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions)
+   warns that anyone who can fork a private repository and open a pull request can compromise a self-hosted runner.
+   If you must have it on, also turn on "Require approval for fork pull request workflows". Never turn on the two
+   settings that send write tokens or secrets. Read the workflow files before approving.
+5. An issue's text goes to an agent. Read an issue written by someone else before you give it the label for ready
+   stories.
+6. Optional, extra: on GitHub Team or Enterprise, a
+   [push ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)
+   can block pushes that change `.github/workflows/**`, with exceptions for named people. It does not close the
+   `setup_command` way.
+7. When a trusted person leaves, or you are unsure: remove their access, end the fleet's agent and `gh` sign-ins and
+   sign in again, and look at `~/.ssh/authorized_keys`, running processes and crontab of `fleet`.
 
 ## 4. Set up a server, step by step
 
@@ -366,10 +430,9 @@ runner may carry `supervisor`).
 
 ## 13. Secrets and trust
 
-- **Anyone who can push a branch can also push a workflow file of their own** that asks for the labels `fleet`,
-  `agent-<tool>` or `supervisor`, and it then runs as the user `fleet`, which holds the agent and `gh` sign-ins. The
-  `fleet-check` user keeps the ordinary checks away from those sign-ins; it does not stop someone who does this on
-  purpose. So give push access to this repository only to people you would trust with the `fleet` account.
+- **Push access means trust with the `fleet` account** — anyone who can push a workflow file runs code as `fleet`, and
+  `fleet-check` does not stop that; see
+  [Who may push: what push access gives away](#who-may-push-what-push-access-gives-away) in section 3.
 - **Server administrators can read every sign-in on the machine**, including a guest's.
 - Fleet jobs run only `claude`, `codex` and `agy`; other tools are left off the server card.
 - Unattended tools use named permission modes and allowed commands (`acceptEdits` + `--allowedTools` for `claude`,

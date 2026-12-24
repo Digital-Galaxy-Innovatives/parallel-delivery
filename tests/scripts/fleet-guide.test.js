@@ -294,6 +294,19 @@ describe('references/fleet.md matches the repository', () => {
     assert.match(s13, /\.claude\/settings\.json/);
     assert.match(s13, /AGENTS\.md/);
   });
+
+  test('guide documents who may push and what push access gives away', () => {
+    const guide = read(guidePath);
+    const m = /^#{2,3} (?:\d+\. )?Who may push: what push access gives away\r?\n([\s\S]*?)(?=^#{2,3} |(?![\s\S]))/m.exec(guide);
+    assert.ok(m, 'missing "Who may push: what push access gives away" section');
+    const s = m[1];
+    assert.match(s, /push access/i);
+    assert.match(s, /setup_command/);
+    assert.match(s, /\bRead\b[\s\S]*organisation/i);
+    assert.match(s, /Read role[^.]*\bcomment\b[^.]*\bcounts?\b[^.]*\breview record\b/i);
+    assert.match(s, /Run workflows from fork pull requests[^\n.]*\bOFF\b/i);
+    assert.match(s, /\bend\b[^\n.]*sign-ins/i);
+  });
 });
 
 describe('the five shell/PowerShell scripts accept delivery.example.yml', () => {
