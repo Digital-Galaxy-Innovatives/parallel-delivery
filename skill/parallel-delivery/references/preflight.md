@@ -25,9 +25,10 @@ Exit code 0 means ready (no FAIL line), 1 not ready.
 ## What it checks
 
 1. **settings**: `delivery.yml` exists and fills the settings the scripts need; example values left in are a WARN.
-   Settings are read as `key:` exactly: a line that has a setting of the bash and PowerShell scripts, or a label name
-   under `labels:`, in other letter case or with a space before the colon (`Review_Record:`, `review_record :`) is a
-   FAIL with its line number and the right spelling. `agent_command_<tool>` is looked at with its agent.
+   Settings are read as `key:` exactly: a line that has a setting of this skill's scripts (also of `fleet-pass`,
+   `work-on` and `fleet-server`, whether the project uses them or not), or a label name under `labels:`, in other letter
+   case or with a space before the colon (`Review_Record:`, `fleet :`) is a FAIL with its line number and the right
+   spelling. `agent_command_<tool>` is looked at with its agent.
 2. **git**: `origin` answers and has the working branch.
 3. **github**: `gh` is installed, signed in, and can push to the repository.
 4. **labels**: the board's labels exist (WARN, with the `gh label create` lines).
