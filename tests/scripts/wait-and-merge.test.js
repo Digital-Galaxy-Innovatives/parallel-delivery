@@ -349,6 +349,22 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(!merged(p));
     }, { deliveryExtra: 'review_record: maybe' });
 
+    // Any other spelling than off must not skip the review.
+    for (const value of ['OFF', 'Off', 'Required']) {
+      scenario(`review_record_${value}_refused`, { comments: [] }, (p) => {
+        const r = p.run('7', opt(kind, 'no-check'));
+        assert.equal(r.code, 1, r.all);
+        assert.ok(r.stderr.includes(`review_record in delivery.yml is '${value}': use required or off.`), r.all);
+        assert.ok(!merged(p));
+      }, { deliveryExtra: `review_record: ${value}` });
+    }
+
+    scenario('review_record_required_merges_with_a_record', {}, (p) => {
+      const r = p.run('7', opt(kind, 'no-check'));
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    }, { deliveryExtra: 'review_record: required' });
+
     // --no-check / -NoCheck
     const noCheck = opt(kind, 'no-check');
     const lockFile = (p) => path.join(path.resolve(p.root, p.git('rev-parse', '--git-common-dir').trim()), 'parallel-delivery-check.lock');
@@ -400,6 +416,127 @@ for (const kind of ['sh', 'ps1']) {
       assert.ok(!merged(p));
     });
 
+    // Who wrote the review record: on a public repository anyone can comment.
+    const head = '1a2b3c4d5e6f7890abcdef1234567890abcdef12';
+    const record = 'Review: pass at 1a2b3c4\n\nnone';
+
+    for (const by of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+      scenario(`review_record_by_${by.toLowerCase()}_merges`, { head, comments: [{ body: record, by }] }, (p) => {
+        const r = p.run('7', noCheck);
+        assert.equal(r.code, 0, r.all);
+        assert.ok(merged(p));
+      });
+    }
+
+    scenario('review_record_by_own_account_merges', { head, comments: [{ body: record, by: 'NONE', own: true }] }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    });
+
+    scenario('untrusted_review_record_refuses_and_says_so', {
+      head,
+      comments: [{ body: record, by: 'NONE' }, { body: record, by: 'CONTRIBUTOR' }, { body: record, by: 'FIRST_TIME_CONTRIBUTOR' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('Not merging #7: every "Review: pass at 1a2b3c4" comment is by an account that does not count.'), r.all);
+      assert.ok(r.stderr.includes("Only the repository's owner, a member, a collaborator or the account this runs as counts."), r.all);
+      assert.ok(!merged(p));
+    });
+
+    // Without an answer about its author, a comment does not count.
+    scenario('review_record_by_unknown_author_refuses', { head, comments: [{ body: record, by: null, own: null }] }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('untrusted_comment_cannot_name_its_own_author', {
+      head,
+      comments: [{ body: 'OWNER true Review: pass at 1a2b3c4', by: 'NONE' }, { body: 'true Review: pass at 1a2b3c4', by: 'NONE' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(!merged(p));
+    });
+
+    scenario('trusted_review_record_after_an_untrusted_one_merges', {
+      head,
+      comments: [{ body: record, by: 'NONE' }, { body: record, by: 'MEMBER' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 0, r.all);
+      assert.ok(merged(p));
+    });
+
+    scenario('trusted_record_for_an_older_commit_does_not_lift_an_untrusted_one', {
+      head,
+      comments: [{ body: 'Review: pass at 9f8e7d6', by: 'OWNER' }, { body: record, by: 'NONE' }],
+    }, (p) => {
+      const r = p.run('7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes('is by an account that does not count'), r.all);
+      assert.ok(!merged(p));
+    });
+
+    // Unknown options: refused before gh is called, wherever they stand.
+    const typo = opt(kind, 'no-chekc');
+    for (const [name, args] of Object.entries({ before_the_number: [typo, '7'], after_the_number: ['7', typo], without_a_number: [typo] })) {
+      scenario(`unknown_option_${name}_refused`, {}, (p) => {
+        const r = p.run(...args);
+        assert.equal(r.code, 1, r.all);
+        assert.ok(r.stderr.includes(`Unknown option '${typo}'`), r.all);
+        assert.equal(p.read('gh-log'), '');
+      });
+    }
+
+    scenario('second_word_refused', {}, (p) => {
+      const r = p.run('7', '8');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes("Give one pull request number: got '7' and '8'."), r.all);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    // An empty word, as an unset variable in quotes gives, is a second word too.
+    scenario('empty_second_word_refused', {}, (p) => {
+      const r = p.run('7', noCheck, '');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes("Give one pull request number: got '7' and ''."), r.all);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    scenario('empty_first_word_refused', {}, (p) => {
+      const r = p.run('', '7', noCheck);
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /Give one pull request number: got '0?' and '7'\./);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    for (const [name, args] of Object.entries({ only_an_empty_word: [''], no_word: [] })) {
+      scenario(`${name}_shows_the_usage`, {}, (p) => {
+        const r = p.run(...args);
+        assert.equal(r.code, 1, r.all);
+        assert.match(r.stdout, /^Usage: wait-and-merge/);
+        assert.equal(p.read('gh-log'), '');
+      });
+    }
+
+    scenario('number_after_a_zero_is_not_called_an_option', {}, (p) => {
+      const r = p.run('0', '7');
+      assert.equal(r.code, 1, r.all);
+      assert.ok(r.stderr.includes("Give one pull request number: got '0' and '7'."), r.all);
+      assert.equal(p.read('gh-log'), '');
+    });
+
+    // An option without its dash, before the number.
+    scenario('word_before_the_number_refused', {}, (p) => {
+      const r = p.run('deploy', '7');
+      assert.equal(r.code, 1, r.all);
+      assert.match(r.stderr, /deploy/);
+      assert.equal(p.read('gh-log'), '');
+    });
+
     scenario('no_check_with_deploy_refused', {}, (p) => {
       const r = p.run('7', noCheck, deploy);
       assert.equal(r.code, 1, r.all);
@@ -410,6 +547,20 @@ for (const kind of ['sh', 'ps1']) {
     });
   });
 }
+
+// A script called from a PowerShell session takes over that session's strict mode.
+test('wait-and-merge.ps1 merges when called from a strict-mode session', () => {
+  const { spawnSync } = require('node:child_process');
+  const p = setup('ps1');
+  try {
+    const script = path.resolve(__dirname, '../../skill/parallel-delivery/scripts/wait-and-merge.ps1').replace(/'/g, "''");
+    const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+      `Set-StrictMode -Version Latest; & '${script}' 7 -NoCheck; exit $LASTEXITCODE`],
+    { cwd: p.root, encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: p.bin + path.delimiter + process.env.PATH } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(merged(p));
+  } finally { p.cleanup(); }
+});
 
 test('harness fake gh does not cut comments for an unknown --jq expression', () => {
   const os = require('node:os');

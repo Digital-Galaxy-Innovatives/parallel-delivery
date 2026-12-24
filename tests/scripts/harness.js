@@ -297,11 +297,19 @@ function opt(kind, name) {
   return kind === 'sh' ? `--${name}` : `-${name.replace(/(^|-)(\w)/g, (_, __, c) => c.toUpperCase())}`;
 }
 
+// What the bash script asks of each comment: its author's association, whether the running account wrote it, and its
+// first line. Matched whole, so that the fake never answers a question the script did not ask.
+const COMMENTS_JQ = String.raw`.comments[] | "\(.authorAssociation) \(.viewerDidAuthor) " + (.body + "\n" | split("\n")[0])`;
+const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 // One scenario, answered the way each script asks: the bash script reads gh --jq lines, the PowerShell script JSON.
 function rulesFor(kind, s) {
   const sc = { pr: 7, base: 'dev', state: 'OPEN', head: 'abc1234567890abcdef1234567890abcdef12345', checks: 'green', mergeable: 'MERGEABLE',
     mergeState: 'CLEAN', files: ['README.md'], open: [], listFails: false, mergeFails: false, mergedAnyway: false, ...s };
-  const comments = sc.comments ?? [`Review: pass at ${sc.head.slice(0, 7)}\n\nnone`];
+  // A comment is its text, written by the repository's owner, or { body, by, own }: by is GitHub's association of its
+  // author (NONE, CONTRIBUTOR, MEMBER, ...), own is true when the account gh runs as wrote it.
+  const comments = (sc.comments ?? [`Review: pass at ${sc.head.slice(0, 7)}\n\nnone`])
+    .map((c) => ({ by: 'OWNER', own: false, ...(typeof c === 'string' ? { body: c } : c) }));
   const pr = sc.pr;
   const sh = kind === 'sh';
   // checks: green | red | pending (still running when the wait ends)
@@ -322,9 +330,10 @@ function rulesFor(kind, s) {
     { match: new RegExp(`^pr view ${pr} --json headRefOid,mergeable`),
       out: sh ? `${sc.head} ${sc.mergeable}` : JSON.stringify({ headRefOid: sc.head, mergeable: sc.mergeable }) },
     { match: new RegExp(sh
-        ? `^pr view ${pr} --json comments --jq \\.comments\\[\\]\\.body \\| \\(\\. \\+ "\\\\n"\\) \\| split\\("\\\\n"\\)\\[0\\]$`
+        ? `^pr view ${pr} --json comments --jq ${literal(COMMENTS_JQ)}$`
         : `^pr view ${pr} --json comments$`),
-      out: sh ? comments.map((b) => b.split(/\r?\n/)[0]).join('\n') : JSON.stringify({ comments: comments.map((body) => ({ body })) }) },
+      out: sh ? comments.map((c) => `${c.by} ${c.own} ${c.body.split(/\r?\n/)[0]}`).join('\n')
+        : JSON.stringify({ comments: comments.map((c) => ({ body: c.body, authorAssociation: c.by, viewerDidAuthor: c.own })) }) },
     { match: new RegExp(`^pr view ${pr} --json files`),
       out: sh ? sc.files.join('\n') : JSON.stringify({ files: sc.files.map((p) => ({ path: p })) }) },
     // mergedAnyway: gh fails after the merge (deleting a branch a worktree holds), and GitHub shows it merged.
