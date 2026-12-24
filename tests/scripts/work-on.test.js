@@ -817,6 +817,7 @@ describe('work-on', () => {
       fs.mkdirSync(localScripts);
       fs.copyFileSync(fleetSlotPath, path.join(localScripts, 'fleet-slot.cjs'));
       fs.copyFileSync(workOnPath, path.join(localScripts, 'work-on.cjs'));
+      fs.cpSync(path.join(scriptsDir, 'fleet'), path.join(localScripts, 'fleet'), { recursive: true });
       p.git('add', 'package.json', 'scripts');
       p.git('commit', '-q', '-m', 'esm project');
       p.git('push', '-q', 'origin', 'dev');

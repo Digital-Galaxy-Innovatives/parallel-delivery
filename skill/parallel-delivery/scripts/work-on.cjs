@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { slotFor } = require('./fleet-slot.cjs');
+const { linesOf, misspelt } = require('./fleet/settings.cjs');
 
 const DEFAULT_WORKING_BRANCH = 'dev';
 const DEFAULT_RELEASE_BRANCH = 'main';
@@ -12,6 +13,8 @@ const DEFAULT_BRANCH_PATTERN = 'feature/<initials>-<issue>-<slug>';
 const DEFAULT_NEEDS_DECISION = 'needs-decision';
 const SETUP_MARKER_FILE = 'fleet-setup-incomplete';
 const FETCH_REFSPEC = '+refs/heads/*:refs/remotes/origin/*';
+// Every setting parseDeliveryYml reads; labels/x is the name x under labels:.
+const SETTINGS = ['working_branch', 'release_branch', 'branch_pattern', 'setup_command', 'work_modes', 'labels', 'labels/needs_decision'];
 
 function usage() {
   return [
@@ -71,7 +74,7 @@ function parseListValue(value) {
 }
 
 function parseDeliveryYml(text) {
-  const lines = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const lines = linesOf(text);
   const map = new Map();
   let currentKey = null;
   let currentList = null;
@@ -505,6 +508,8 @@ function workOn(argv = process.argv.slice(2), deps = {}) {
   }
   const deliveryText = fs.readFileSync(deliveryPath, 'utf8');
 
+  const wrong = misspelt(deliveryText, SETTINGS);
+  if (wrong.length) return fail(wrong.join('\n'));
   const config = parseDeliveryYml(deliveryText);
   if (!config.branchPattern.includes('<issue>')) {
     return fail(`Refused: branch_pattern (${config.branchPattern}) must contain <issue>.`);
@@ -923,4 +928,4 @@ if (require.main === module) {
   process.exitCode = workOn();
 }
 
-module.exports = { workOn, parseDeliveryYml, slugify, branchMatcher, parseTmuxVersion, isTmuxAtLeast, defaultRun, defaultRunShell };
+module.exports = { SETTINGS, workOn, parseDeliveryYml, slugify, branchMatcher, parseTmuxVersion, isTmuxAtLeast, defaultRun, defaultRunShell };

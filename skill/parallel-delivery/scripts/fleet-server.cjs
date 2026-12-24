@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { linesOf, misspelt } = require('./fleet/settings.cjs');
 
 const GB = 1024 ** 3;
 const DEFAULT_AGENTS = ['claude', 'codex', 'agy'];
@@ -123,8 +124,10 @@ function readAgentToolsFromDelivery(cwd) {
     dir = parent;
   }
   if (!deliveryPath) return DEFAULT_AGENTS;
-  const text = fs.readFileSync(deliveryPath, 'utf8').replace(/\r\n/g, '\n');
-  for (const line of text.split('\n')) {
+  const text = fs.readFileSync(deliveryPath, 'utf8');
+  const wrong = misspelt(text, ['agents']);
+  if (wrong.length) throw new Error(wrong.join('\n'));
+  for (const line of linesOf(text)) {
     const m = /^agents:\s*(.*)$/.exec(line);
     if (!m) continue;
     const cleaned = m[1].replace(/\s+#.*$/, '').replace(/^#.*$/, '').trim();
@@ -169,6 +172,8 @@ function checkServer(args, deps) {
   const cwd = deps.cwd ?? process.cwd();
   const run = deps.run ?? defaultRun;
   const env = deps.env ?? process.env;
+  // First: it refuses a misspelt line, and then no program is run.
+  const agentTools = readAgentToolsFromDelivery(cwd);
 
   const checks = [];
   const add = (status, name, message, fix = null) => {
@@ -258,7 +263,6 @@ function checkServer(args, deps) {
   }
 
   // Agent tools
-  const agentTools = readAgentToolsFromDelivery(cwd);
   for (const tool of agentTools) {
     const res = run(tool, ['--version'], { env });
     if (!res.error && res.status === 0) {

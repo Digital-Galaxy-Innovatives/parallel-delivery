@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { makeProject, fakeGh, fakeAgent, preflightRules, rulesFor, runScript } = require('./harness');
+const fleetPass = require('../../skill/parallel-delivery/scripts/fleet/settings.cjs').KEYS;
+const workOn = require('../../skill/parallel-delivery/scripts/work-on.cjs').SETTINGS;
 
 const WAIT_AND_MERGE = ['working_branch', 'release_branch', 'release_branch_by', 'merge_method', 'review_record',
   'checks_timeout_minutes', 'check_command', 'check_database_prefix', 'check_database_variable', 'check_database_from',
@@ -13,13 +15,15 @@ const WAIT_AND_MERGE = ['working_branch', 'release_branch', 'release_branch_by',
 const RELEASE_CHECK = ['working_branch', 'release_branch', 'owner_approved_label', 'owner_review_paths'];
 const STATUS = ['working_branch', 'health_url'];
 const USAGE = ['usage_limit', 'agents'];
+// The Node programs: node-delivery-keys.test.js holds these lists to what they read. The names under labels: are tested below.
+const NODE_PROGRAMS = [...fleetPass, ...workOn].filter((key) => !key.includes('/'));
 const SETTINGS = {
   'wait-and-merge': WAIT_AND_MERGE,
   'release-check': RELEASE_CHECK,
   status: STATUS,
   usage: USAGE,
   // Pre-flight answers for the other scripts' settings too.
-  preflight: [...new Set([...WAIT_AND_MERGE, ...RELEASE_CHECK, ...STATUS, ...USAGE, 'project', 'merge_working_branch_by',
+  preflight: [...new Set([...WAIT_AND_MERGE, ...RELEASE_CHECK, ...STATUS, ...USAGE, ...NODE_PROGRAMS, 'project', 'merge_working_branch_by',
     'setup_command', 'defect_form', 'preflight_timeout_seconds', 'labels'])],
 };
 const ARGS = { 'wait-and-merge': () => ['7'], preflight: (kind) => [kind === 'sh' ? '--quick' : '-Quick'] };
