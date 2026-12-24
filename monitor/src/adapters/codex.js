@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { SessionState, onToolStart, onToolResult, QUESTION_TOOLS } = require('../session');
 const { Tailer } = require('../tail');
+const { codexReading, codexHit } = require('../limits');
 const { clip, parseTs, toPath, shortPath } = require('../util');
 
 /**
@@ -42,12 +43,21 @@ function errorMessage(err) {
   }
 }
 
-function applyRecord(s, rec) {
+function applyRecord(s, rec, now = Date.now()) {
   if (!rec || typeof rec !== 'object') return;
   const ts = parseTs(rec.timestamp);
   const p = rec.payload || {};
   const t = rec.type;
   s.touch(ts);
+  if (p.rate_limits || rec.rate_limits) {
+    const reading = codexReading(rec);
+    if (reading) s.limitReading = reading;
+  }
+  let hit = null;
+  if (t === 'error' || p.type === 'error' || (p.type === 'task_complete' && p.error)) {
+    hit = codexHit(rec, new Date(now).getTimezoneOffset());
+    if (hit) s.onLimitHit(hit, 'Rate limit hit');
+  }
 
   if (t === 'session_meta') {
     if (p.cwd) s.cwd = toPath(p.cwd);
@@ -63,11 +73,11 @@ function applyRecord(s, rec) {
     return;
   }
 
-  if (t === 'event_msg') return applyEvent(s, p, ts);
+  if (t === 'event_msg') return applyEvent(s, p, ts, hit);
   if (t === 'response_item') return applyResponse(s, p, ts);
 }
 
-function applyEvent(s, p, ts) {
+function applyEvent(s, p, ts, hit) {
   switch (p.type) {
     case 'task_started':
       s.turnOpen = true;
@@ -82,14 +92,17 @@ function applyEvent(s, p, ts) {
       s.endedAt = ts;
       if (p.error) {
         s.turnEnd = 'failed';
+        if (hit) break; // The local blocker holds the quota message and reset.
         const msg = errorMessage(p.error);
         s.openBlocker(ts, 'turn-error', 'blocking', msg);
         s.milestone(ts, 'failed', `Turn failed: ${msg}`);
         s.timelineAdd(ts, 'error', `Turn failed: ${msg}`);
         s.setActivity(ts, 'error', `Failed: ${msg}`);
+      } else if (!p.last_agent_message && s.blockers.some((b) => b.open && b.limitUntil != null)) {
+        s.turnEnd = 'failed';
       } else {
         s.turnEnd = 'completed';
-        s.closeBlockers((b) => b.kind === 'turn-error');
+        s.closeBlockers((b) => b.kind === 'turn-error' || b.limitUntil != null);
         if (p.last_agent_message) {
           s.finalMessage = clip(p.last_agent_message, 1500);
           s.lastAssistantText = s.finalMessage;
@@ -124,7 +137,10 @@ function applyEvent(s, p, ts) {
         if (info.model_context_window) s.tokens.contextWindow = info.model_context_window;
       }
       const prim = p.rate_limits && p.rate_limits.primary;
-      if (prim && prim.used_percent != null) s.tokens.rateUsedPct = prim.used_percent;
+      if (prim && prim.used_percent != null) {
+        s.tokens.rateUsedPct = prim.used_percent;
+        s.rateUsedPctAt = ts;
+      }
       break;
     }
     case 'plan_update':
@@ -318,6 +334,17 @@ function create(desc, cfg) {
   return s;
 }
 
+function findLimitReading(s, end) {
+  return s.tailer.findLast(end, (line) => {
+    if (!line.includes('"rate_limits"')) return null;
+    try {
+      return codexReading(JSON.parse(line));
+    } catch {
+      return null;
+    }
+  });
+}
+
 // `codex [-c k=v]… exec …` is a headless run; `app-server`, `exec-server`, `sandbox` are helpers.
 const HEADLESS_CMD = /codex(?:\.exe)?"?\s+(?:(?:-c|--config)\s+(?:"[^"]*"|\S+)\s+)*exec(?:\s|$)/i;
 
@@ -383,8 +410,9 @@ module.exports = {
   discover,
   create,
   bindProcesses,
+  findLimitReading,
   parseLine(line) {
-    if (SKIP.test(line.slice(0, 200))) return null;
+    if (SKIP.test(line.slice(0, 200)) && !line.includes('"rate_limits"')) return null;
     try {
       return JSON.parse(line);
     } catch {

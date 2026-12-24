@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { normalizeRemote } = require('./git');
 const { normHubUrl } = require('./share');
+const { DEFAULT_USAGE_LIMIT, usageThreshold } = require('./limits');
 
 /**
  * Nothing project-specific lives here. Everything comes from defaults, an optional JSON file
@@ -15,6 +16,9 @@ const DEFAULTS = {
   allowRemote: false,
   claudeHome: path.join(os.homedir(), '.claude'),
   codexHome: path.join(os.homedir(), '.codex'),
+  claudeUsageFile: path.join(os.homedir(), '.agent-usage', 'claude.json'),
+  usageLimit: DEFAULT_USAGE_LIMIT,
+  limitsOtherTools: [],
   enableClaude: true,
   enableCodex: true,
   claudeSubagents: true, // also track Claude subagents (each shown under the session that started it)
@@ -37,7 +41,7 @@ function bool(v) {
   return /^(1|true|yes|on)$/i.test(String(v));
 }
 
-function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
+function loadConfig({ argv = process.argv.slice(2), env = process.env, readConfigFile = true } = {}) {
   const cfg = { ...DEFAULTS };
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
@@ -50,7 +54,7 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
     else flags[k] = true;
   }
 
-  const file = flags.config || env.AMD_CONFIG || (fs.existsSync('agent-monitor.config.json') ? 'agent-monitor.config.json' : null);
+  const file = readConfigFile && (flags.config || env.AMD_CONFIG || (fs.existsSync('agent-monitor.config.json') ? 'agent-monitor.config.json' : null));
   if (file) {
     try {
       Object.assign(cfg, JSON.parse(fs.readFileSync(file, 'utf8')));
@@ -67,6 +71,8 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
     AMD_HISTORY_HOURS: ['historyHours', Number],
     AMD_POLL_MS: ['pollMs', Number],
     AMD_STALL_MINUTES: ['stallMinutes', Number],
+    AMD_USAGE_LIMIT: ['usageLimit', String],
+    PARALLEL_DELIVERY_CLAUDE_USAGE_FILE: ['claudeUsageFile', String],
   };
   for (const [e, [k, f]] of Object.entries(map)) if (env[e] != null && env[e] !== '') cfg[k] = f(env[e]);
   if (env.AMD_ALLOW_REMOTE != null) cfg.allowRemote = bool(env.AMD_ALLOW_REMOTE);
@@ -76,6 +82,13 @@ function loadConfig({ argv = process.argv.slice(2), env = process.env } = {}) {
 
   for (const k of ['host', 'claudeHome', 'codexHome']) if (flags[k] !== undefined) cfg[k] = String(flags[k]);
   for (const k of ['port', 'historyHours', 'pollMs', 'stallMinutes']) if (flags[k] !== undefined) cfg[k] = Number(flags[k]);
+  cfg.usageLimit = usageThreshold(flags.usageLimit ?? cfg.usageLimit);
+  const otherTools = new Map();
+  for (const value of Array.isArray(cfg.limitsOtherTools) ? cfg.limitsOtherTools : []) {
+    const label = typeof value === 'string' ? value.trim() : '';
+    if (label && !otherTools.has(label.toLowerCase())) otherTools.set(label.toLowerCase(), label);
+  }
+  cfg.limitsOtherTools = [...otherTools.values()];
   if (flags.allowRemote) cfg.allowRemote = true;
   if (flags.noCodex) cfg.enableCodex = false;
   if (flags.noClaude) cfg.enableClaude = false;

@@ -1,29 +1,34 @@
 'use strict';
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
 const claude = require('./adapters/claude');
 const codex = require('./adapters/codex');
 const { GitCache } = require('./git');
 const { ProcessTable } = require('./procs');
 const { toSummary, toDetail } = require('./session');
+const { usageThreshold, claudeReading, toolLimits } = require('./limits');
 
 /**
  * Owns the set of tracked sessions. Three independent clocks:
  *   discover  – look for new/expired sessions (cheap directory scans)
  *   tail      – read newly appended transcript bytes for each session
  *   procs     – refresh the OS process table (liveness, Codex PID matching)
- * Emits 'upsert' (summary) and 'remove' ({key}) only when something visible changed.
+ * Emits 'upsert' (summary), 'remove' ({key}) and 'limits' when something visible changes.
  */
 class Store extends EventEmitter {
-  constructor(cfg, { procs, now = Date.now } = {}) {
+  constructor(cfg, { procs, now = Date.now, detailPath } = {}) {
     super();
     this.cfg = cfg;
     this.now = now;
+    this.detailPath = detailPath;
     this.procs = procs || new ProcessTable();
     this.git = new GitCache(3000, now);
     this.adapters = [];
     if (cfg.enableClaude) this.adapters.push(claude);
     if (cfg.enableCodex) this.adapters.push(codex);
     this.sessions = new Map(); // key -> {state, adapter, desc, lastJson, nextPollAt, summary}
+    this.claudeUsage = null;
+    this.usage = { threshold: usageThreshold(cfg.usageLimit), claudeEnabled: !!cfg.enableClaude, codex: null, claude: null, otherTools: cfg.limitsOtherTools || [] };
     this.timers = [];
     this.lastDiscoverAt = 0;
     this.stats = { scans: 0, discoverMs: 0, tailMs: 0, errors: [] };
@@ -61,6 +66,14 @@ class Store extends EventEmitter {
       }
     }
     this._bindCodex(now);
+    if (this.cfg.enableClaude && this.cfg.claudeUsageFile) {
+      try {
+        const text = fs.readFileSync(this.cfg.claudeUsageFile, 'utf8');
+        this.claudeUsage = claudeReading(JSON.parse(text.replace(/^\uFEFF/, '')));
+      } catch {
+        this.claudeUsage = null; // missing or being replaced by the writer
+      }
+    }
     this.lastDiscoverAt = now;
     this.stats.discoverMs = Date.now() - t0;
   }
@@ -82,7 +95,7 @@ class Store extends EventEmitter {
       if (!force && now < rec.nextPollAt) continue;
       rec.nextPollAt = now + (dormant ? this.cfg.idlePollMs : this.cfg.pollMs);
       try {
-        this._ingest(rec);
+        this._ingest(rec, now);
       } catch (e) {
         this._err(`${key}: ${e.stack || e.message}`);
       }
@@ -91,23 +104,28 @@ class Store extends EventEmitter {
     // Codex "headless" is only known once session_meta has been read, so bind processes after ingesting.
     if (due.length) this._bindCodex(now);
     for (const [key, rec] of due) this._publish(key, rec, now);
+    this._publishLimits(now);
     this.stats.tailMs = Date.now() - t0;
     this.stats.scans++;
   }
 
-  _ingest(rec) {
-    const { state: s, adapter } = rec;
-    const r = s.tailer.poll();
+  _ingest(rec, now) {
+    const r = rec.state.tailer.poll();
     if (r.missing) return;
     if (r.reset) this._resetState(rec);
+    const { state: s, adapter } = rec;
     s.fileMtime = r.mtimeMs;
     s.skippedBytes = r.skippedBytes || s.skippedBytes;
     const apply = (line) => {
       const o = adapter.parseLine(line);
-      if (o) adapter.applyRecord(s, o);
+      if (o) adapter.applyRecord(s, o, now);
     };
     for (const l of r.head) apply(l);
     if (r.head.length) s.resetDynamic();
+    if (adapter === codex && r.historyEnd) {
+      s.limitReading = null;
+      rec.limitHistoryEnd = r.historyEnd;
+    }
     for (const l of r.lines) apply(l);
     // Running background commands write to their own output files, not the transcript: read their last line.
     if (adapter.refreshBackground && s.background && s.background.size) adapter.refreshBackground(s);
@@ -118,6 +136,7 @@ class Store extends EventEmitter {
     const fresh = rec.adapter.create(rec.desc, this.cfg);
     fresh.tailer = rec.state.tailer;
     rec.state = fresh;
+    rec.limitHistoryEnd = null;
     if (rec.adapter.refreshIdentity) rec.adapter.refreshIdentity(fresh, rec.desc, this.procs);
   }
 
@@ -143,16 +162,68 @@ class Store extends EventEmitter {
     this.emit('upsert', summary);
   }
 
+  _publishLimits(now) {
+    const codexFiles = [];
+    const hits = { codex: [], claude: [] };
+    for (const rec of this.sessions.values()) {
+      const { state: s, desc } = rec;
+      if (s.agent === 'codex') {
+        const mtime = s.fileMtime ?? desc.mtimeMs;
+        if (mtime <= now) codexFiles.push({ rec, mtime });
+      }
+      if (!s.limitHits.length) continue;
+      s.limitHits = s.limitHits.filter((h) => h.until > now);
+      for (const hit of s.limitHits) hits[s.agent].push(hit);
+    }
+    // Match usage.ps1: start with the newest file, then keep the last reading in that file.
+    codexFiles.sort((a, b) => b.mtime - a.mtime || a.rec.desc.file.localeCompare(b.rec.desc.file));
+    let reading = null;
+    for (const { rec } of codexFiles.slice(0, 20)) {
+      const s = rec.state;
+      if (!s.limitReading && rec.limitHistoryEnd) {
+        try {
+          s.limitReading = codex.findLimitReading(s, rec.limitHistoryEnd);
+          rec.limitHistoryEnd = null;
+        } catch (e) {
+          this._err(`${s.key}: ${e.message}`);
+        }
+      }
+      if (s.limitReading) {
+        reading = s.limitReading;
+        break;
+      }
+    }
+    const usage = {
+      ...this.usage,
+      codex: toolLimits(reading, hits.codex, now),
+      claude: toolLimits(this.claudeUsage, hits.claude, now),
+    };
+    if (JSON.stringify(usage) === JSON.stringify(this.usage)) return;
+    this.usage = usage;
+    this.emit('limits', usage);
+  }
+
   // ---- queries ----
-  list() {
-    return [...this.sessions.values()].map((r) => r.summary).filter(Boolean);
+  list({ includeLimits = true } = {}) {
+    const published = [...this.sessions.values()].filter((r) => r.summary);
+    if (includeLimits) return published.map((r) => r.summary);
+    const now = this.now();
+    return published.map((r) => toSummary(r.state, { now, cfg: this.cfg, git: this._gitFor(r.state), includeLimits }));
+  }
+
+  limits() {
+    return this.usage;
   }
 
   detail(key) {
     const rec = this.sessions.get(key);
     if (!rec) return null;
     const now = this.now();
-    return toDetail(rec.state, { now, cfg: this.cfg, git: this._gitFor(rec.state) });
+    const detail = toDetail(rec.state, { now, cfg: this.cfg, git: this._gitFor(rec.state) });
+    if (!this.detailPath) return detail;
+    const { detailPath } = this;
+    return { ...detail, cwd: detailPath(detail.cwd), repoRoot: detailPath(detail.repoRoot),
+      source: detailPath(detail.source), files: detail.files.map(detailPath) };
   }
 
   /** Git info of a session's own folder (not borrowed from its parent), or null for an unknown session. */

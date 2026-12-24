@@ -156,7 +156,7 @@ test('background: the store reads the last output line, ends a command from its 
   fs.writeFileSync(out, '\u001b[32mcompiling\u001b[0m\nready on http://localhost:5173 token=abcdefghijklmnop\n');
   fs.appendFileSync(homes.claudeFile, jl(startBg('tb', 'b7', { command: 'npm run check', description: 'Run the full check', outputFile: out })));
 
-  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0'], env: {} });
+  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0'], env: homes.env });
   const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'claude' }] });
   const store = new Store(cfg, { procs });
   try {
@@ -189,7 +189,7 @@ async function oneCommand(content) {
   const out = path.join(tasks, 'p1.output');
   fs.writeFileSync(out, content);
   fs.appendFileSync(homes.claudeFile, jl(startBg('tp', 'p1', { outputFile: out })));
-  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0'], env: {} });
+  const cfg = loadConfig({ argv: ['--claude-home', homes.claudeHome, '--codex-home', homes.codexHome, '--port', '0'], env: homes.env });
   const procs = new ProcessTable({ runner: async () => [{ pid: process.pid, ppid: 0, name: 'node', start: Date.now() - 120000, cmd: 'claude' }] });
   const store = new Store(cfg, { procs });
   await store.prime();
