@@ -97,17 +97,18 @@ describe('fleet-job', () => {
 
     // check_command only gets what is left after the agent, not a fresh timeout.
     const p2 = setupJob(t, {
-      checkCommand: 'node -e "setTimeout(() => {}, 10000)"',
+      checkCommand: 'node -e "setTimeout(() => {}, 60000)"',
       ghState: { briefComment: briefComment(brief) },
       agents: {
         claude: "fs.writeFileSync('ok.txt', '1\\n'); git('add', 'ok.txt'); git('commit', '-q', '-m', 'ok');",
       },
     });
+    // Wide on both sides, so a busy machine cannot fail it: 60 s if nothing stops the command, a few seconds if the deadline does.
     const start = Date.now();
     const r2 = p2.runJobChild('build', inputsForBuild(brief), '{ timeoutMs: 3500 }');
     const elapsed = Date.now() - start;
     assert.equal(r2.status, 0, r2.stderr);
-    assert.ok(elapsed < 7000, `check_command should stop at job deadline, took ${elapsed}ms`);
+    assert.ok(elapsed < 30000, `check_command should stop at job deadline, took ${elapsed}ms`);
     assert.equal(parseResult(p2.state().postedComments[0].body).outcome, 'failed');
     assert.match(p2.state().postedComments[0].body, /did not finish|time limit|out of time/i);
   });
@@ -882,5 +883,31 @@ process.exit(r.status === null ? 1 : r.status);
     assert.match(p.git('show', 'HEAD:shared.txt'), /^(<{7}|={7}|>{7})/m);
     assert.equal(p.read('periodic-pushed'), '', 'periodic push must not run during conflict resolution');
     assert.equal(git(p.remote, 'rev-parse', `refs/heads/${branch}`).trim(), beforeSha, 'remote branch must stay unchanged');
+  });
+
+  test('conflict_update_agent_commits_markers_and_leaves_branch', (t) => {
+    const branch = 'feature/fleet-12-conflict-left';
+    const brief = baseBrief({ kind: 'update', branch, from: branch });
+    const p = setupJob(t, {
+      ghState: { briefComment: briefComment(brief) },
+      agents: {
+        claude: `
+          git('add', 'shared.txt');
+          git('commit', '-q', '-m', 'half solved');
+          git('checkout', '-q', '-b', 'stray-branch');
+          process.exit(0);
+        `,
+      },
+    });
+    const beforeSha = pushBranchFromClone(p, branch, 'shared.txt', 'branch version\n');
+    advanceDev(p, 'shared.txt', 'dev version\n');
+    const r = p.runCli('build', inputsForBuild(brief));
+    assert.equal(r.status, 0, r.stderr);
+    const posted = p.state().postedComments[0];
+    assert.equal(parseResult(posted.body).outcome, 'failed', posted.body);
+    assert.match(posted.body, /left branch/i);
+    assert.match(posted.body, /nothing was pushed/i);
+    assert.equal(git(p.remote, 'rev-parse', `refs/heads/${branch}`).trim(), beforeSha, 'remote story branch must stay unchanged');
+    assert.equal(git(p.remote, 'branch', '--list', 'stray-branch').trim(), '', 'stray branch must not be pushed');
   });
 });

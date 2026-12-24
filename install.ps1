@@ -50,6 +50,22 @@ function Write-Utf8([string]$path, [string]$text) {
   [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($bom)))
 }
 
+# Check fleet: spelling without Node, in the same words as scripts/fleet/settings.cjs.
+function Test-FleetSpelling([string]$path) {
+  if (-not (Test-Path -PathType Leaf $path)) { return $true }
+  $n = 0; $ok = $true
+  foreach ($line in ((Read-Utf8 $path) -split "\r\n?|\n")) {
+    $n++
+    if ($line -cnotmatch '^([A-Za-z0-9_.-]+[ \t]*):') { continue }
+    $key = $Matches[1]
+    if ($key.TrimEnd().ToLowerInvariant() -ceq 'fleet' -and $key -cne 'fleet') {
+      [Console]::Error.WriteLine("delivery.yml line ${n}: '${key}:' is not read. Write 'fleet:', in this letter case and with no space before the colon.")
+      $ok = $false
+    }
+  }
+  return $ok
+}
+
 # Read fleet: without Node, the same way scripts/fleet/settings.cjs reads it.
 function Get-FleetSetting([string]$path) {
   if (-not (Test-Path -PathType Leaf $path)) { return '' }
@@ -63,6 +79,7 @@ function Get-FleetSetting([string]$path) {
   return ''
 }
 $settings = Join-Path $target 'delivery.yml'
+if (-not (Test-FleetSpelling $settings)) { exit 1 }
 $wroteWorkflows = $false
 if ((Get-FleetSetting $settings) -ceq 'on') {
   $nodeCmd = Get-Command node -ErrorAction SilentlyContinue

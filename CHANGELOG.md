@@ -39,6 +39,9 @@
   check for Node 22+ and a private or internal repository (unless `--public-repository-is-safe` /
   `-PublicRepositoryIsSafe` is passed), then call `fleet-workflows.cjs` to install or update unmodified fleet workflows
   and choose `fleet-check.yml` from `fleet_check_workflow`. When `fleet` is off, they warn if fleet workflows remain.
+- **Fleet workflows and installers:** `fleet-job.cjs`, `fleet-workflows.cjs` and both installers also refuse a misspelt
+  setting (`fleet : on`, `Fleet: on`) with its line number and the right spelling, before anything is written or run, so
+  such a line is never taken for a fleet that is off. Pre-flight names the misspelt settings of the new programs too.
 - **Fleet ports:** new `fleet-slot.cjs` gives each issue a repeatable slot (`issue % 600`), a 20-port range (starting at
   `FLEET_PORT_START`, `/etc/parallel-delivery/port-start`, or `20000`; range `1024..53536`), and a database suffix
   (`_s<slot>`).

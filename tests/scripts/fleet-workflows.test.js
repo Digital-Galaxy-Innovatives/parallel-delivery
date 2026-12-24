@@ -1274,6 +1274,46 @@ for (const kind of ['sh', 'ps1']) {
         p.cleanup();
       }
     });
+
+    test('misspelt fleet: is refused before Node runs, leaving project untouched', () => {
+      const refusal = (line, wrote) =>
+        `delivery.yml line ${line}: '${wrote}:' is not read. Write 'fleet:', in this letter case and with no space before the colon.`;
+      const cases = [
+        ['fleet : on\n', [refusal(1, 'fleet ')]],
+        ['fleet\t: on\n', [refusal(1, 'fleet\t')]],
+        ['Fleet: on\n', [refusal(1, 'Fleet')]],
+        ['FLEET: on\n', [refusal(1, 'FLEET')]],
+        ['\uFEFFFleet : on\n', [refusal(1, 'Fleet ')]],
+        ['fleet: on\nfleet : off\n', [refusal(2, 'fleet ')]],
+      ];
+      for (const [delivery, expected] of cases) {
+        const p = makeTempRepo({ delivery });
+        try {
+          fs.writeFileSync(path.join(p.bin, 'node'), '#!/bin/sh\necho NODE-CALLED >&2\nexit 99\n', { mode: 0o755 });
+          fs.writeFileSync(path.join(p.bin, 'node.cmd'), '@echo off\r\necho NODE-CALLED 1>&2\r\nexit /b 99\r\n');
+          const r = invoke(p);
+          assert.equal(r.code, 1, `${JSON.stringify(delivery)}: ${r.all}`);
+          assert.equal(r.stdout, '', `${JSON.stringify(delivery)}: expected empty stdout`);
+          assert.deepEqual(r.stderr.split(/\r?\n/).filter(Boolean), expected, JSON.stringify(delivery));
+          assert.equal(fs.existsSync(path.join(p.root, '.agents')), false);
+          assert.equal(fs.existsSync(path.join(p.root, '.claude')), false);
+          assert.equal(fs.existsSync(path.join(p.root, '.github')), false);
+          assert.equal(fs.existsSync(path.join(p.root, 'AGENTS.md')), false);
+          assert.equal(fs.existsSync(path.join(p.root, '.gitattributes')), false);
+        } finally {
+          p.cleanup();
+        }
+      }
+      // Commented, indented, or NBSP lines are not refused as misspelt fleet:.
+      const pOk = makeTempRepo({ delivery: '# fleet : on\n  fleet : on\nfleet\u00a0: on\nfleet: off\n' });
+      try {
+        const r = invoke(pOk);
+        assert.equal(r.code, 0, r.all);
+        assert.doesNotMatch(r.all, /is not read/);
+      } finally {
+        pOk.cleanup();
+      }
+    });
   });
 }
 

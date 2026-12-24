@@ -36,10 +36,27 @@ git -C "$target" rev-parse --show-toplevel >/dev/null 2>&1 || { echo "$target is
   exit 1
 }
 
+# Check fleet: spelling without Node, in the same words as scripts/fleet/settings.cjs.
+check_fleet_spelling() {
+  local wrong
+  wrong=$(LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$1" | tr -d '\r' | LC_ALL=C awk '
+    match($0, /^[A-Za-z0-9_.-]+[ \t]*:/) {
+      key = name = substr($0, 1, RLENGTH - 1); sub(/[ \t]+$/, "", name)
+      if (tolower(name) == "fleet" && key != "fleet")
+        printf "delivery.yml line %d: \047%s:\047 is not read. Write \047fleet:\047, in this letter case and with no space before the colon.\n", NR, key
+    }')
+  [ -z "$wrong" ] && return 0
+  printf '%s\n' "$wrong" >&2
+  return 1
+}
+
 # Read fleet: without Node, the same way scripts/fleet/settings.cjs reads it.
 fleet_setting() {
   LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$1" | tr -d '\r' | sed -n 's/^fleet:[[:space:]]*//p' | sed 's/^#.*$//; s/[[:space:]]\{1,\}#.*$//; s/[[:space:]]*$//' | head -1
 }
+if [ -f "$target/delivery.yml" ]; then
+  check_fleet_spelling "$target/delivery.yml" || exit 1
+fi
 fleet_on=0
 if [ -f "$target/delivery.yml" ] && [ "$(fleet_setting "$target/delivery.yml")" = "on" ]; then
   fleet_on=1

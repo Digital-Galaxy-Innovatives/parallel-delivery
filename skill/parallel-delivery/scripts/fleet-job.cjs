@@ -17,6 +17,11 @@ const REPO = 'repos/{owner}/{repo}';
 const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 // Only these tools can both build and review as fleet jobs; shared by runPreflight and buildAgentCommand.
 const SUPPORTED_TOOLS = ['claude', 'codex', 'agy'];
+// Every setting fleet-job reads; build jobs also check agent_command_<tool>.
+const SETTINGS = [
+  'working_branch', 'release_branch', 'branch_pattern', 'fleet_job_timeout_minutes',
+  'setup_command', 'check_command', 'usage_limit', 'fleet_usage_limit',
+];
 const MAX_COMMENT = 60000;
 // One Windows command-line argument holds 32767 characters after quoting.
 const MAX_PROMPT_BYTES = process.platform === 'win32' ? 28000 : 100000;
@@ -54,27 +59,24 @@ function readFileSafe(file) {
   }
 }
 
-// Reads the first "key: value" line at the start of a line, as settings.cjs and preflight.sh do.
-function rawSetting(text, key) {
-  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/);
-  const line = lines.find((l) => l.startsWith(`${key}:`));
-  if (line === undefined) return '';
-  return line.slice(key.length + 1).trimStart().replace(/^#.*$/, '').replace(/\s+#.*$/, '').trimEnd();
-}
-
 function parseConfig(text) {
-  const base = settings.parse(text);
-  const usageRaw = rawSetting(text, 'usage_limit');
-  const fleetRaw = rawSetting(text, 'fleet_usage_limit');
+  const lines = settings.linesOf(text);
+  const setting = (key) => settings.value(lines, key);
+  const jobTimeoutRaw = setting('fleet_job_timeout_minutes');
+  const usageRaw = setting('usage_limit');
+  const fleetRaw = setting('fleet_usage_limit');
   const usageLimit = /^(?:[5-9]\d|100)$/.test(usageRaw) ? Number(usageRaw) : 90;
   const fleetUsageLimit = /^(?:[1-9]\d?|100)$/.test(fleetRaw) ? Number(fleetRaw) : 70;
   return {
-    ...base,
-    setupCommand: rawSetting(text, 'setup_command'),
-    checkCommand: rawSetting(text, 'check_command'),
+    working_branch: setting('working_branch'),
+    release_branch: setting('release_branch'),
+    branch_pattern: setting('branch_pattern'),
+    jobTimeout: /^\d+$/.test(jobTimeoutRaw) ? Number(jobTimeoutRaw) : 120,
+    setupCommand: setting('setup_command'),
+    checkCommand: setting('check_command'),
     usageLimit,
     fleetUsageLimit,
-    agentCommand: (tool) => rawSetting(text, `agent_command_${tool}`),
+    agentCommand: (tool) => setting(`agent_command_${tool}`),
   };
 }
 
@@ -895,11 +897,16 @@ async function runBuild({ root, cfg, env, usageDir, inputs, client, prTemplate, 
       // Refuse to commit or push if the agent switched away from the story branch.
       const currentBranch = client.git('branch', '--show-current').trim();
       if (currentBranch !== inputs.branch) {
-        const saved = client.gitResult('push', 'origin', `refs/heads/${inputs.branch}:refs/heads/${inputs.branch}`);
         let note = '';
-        if (saved.code !== 0) {
-          const reason = (saved.stderr || saved.stdout || '').trim().split(/\r?\n/)[0] || `exit ${saved.code}`;
-          note = ` Pushing ${inputs.branch} was refused (${reason.slice(0, 200)}).`;
+        if (conflictFiles) {
+          // Do not push while a conflict was being solved: the story branch may hold a half-solved merge.
+          note = ' Nothing was pushed.';
+        } else {
+          const saved = client.gitResult('push', 'origin', `refs/heads/${inputs.branch}:refs/heads/${inputs.branch}`);
+          if (saved.code !== 0) {
+            const reason = (saved.stderr || saved.stdout || '').trim().split(/\r?\n/)[0] || `exit ${saved.code}`;
+            note = ` Pushing ${inputs.branch} was refused (${reason.slice(0, 200)}).`;
+          }
         }
         return {
           outcome: 'failed',
@@ -1217,6 +1224,12 @@ async function runJob(mode, opts = {}) {
     return 1;
   }
   const deliveryText = fs.readFileSync(cfgPath, 'utf8');
+  const toolKey = mode === 'build' && word(rawEnv.FLEET_INPUT_TOOL) ? [`agent_command_${rawEnv.FLEET_INPUT_TOOL}`] : [];
+  const bad = settings.misspelt(deliveryText, [...new Set([...SETTINGS, ...SUPPORTED_TOOLS.map((t) => `agent_command_${t}`), ...toolKey])]);
+  if (bad.length) {
+    process.stderr.write(`${bad.join('\n')}\n`);
+    return 1;
+  }
   const cfg = parseConfig(deliveryText);
   const prTemplate = readFileSafe(path.join(SKILL_DIR, 'templates', 'pull-request.md'));
   const reviewGuide = readFileSafe(path.join(SKILL_DIR, 'references', 'review.md'));
@@ -1278,6 +1291,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  SETTINGS,
   main,
   runJob,
   MAX_PROMPT_BYTES,

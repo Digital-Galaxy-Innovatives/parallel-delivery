@@ -18,6 +18,11 @@ const MAX_TIMEOUT = 1440;
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
 const CHECK_TEMPLATE = 'fleet-check.yml';
+// Every setting fleet-workflows reads.
+const SETTINGS = [
+  'fleet', 'working_branch', 'fleet_supervise_every_minutes',
+  'fleet_job_timeout_minutes', 'fleet_check_workflow', 'check_command',
+];
 const ALLOWED_CHECK_MODES = ['', 'fleet', 'own'];
 const EVENT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const PUSH_FILTERS = new Set(['branches', 'branches-ignore', 'tags', 'tags-ignore', 'paths', 'paths-ignore']);
@@ -61,13 +66,6 @@ const HELP = [
 const toLf = (text) => String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 const sha256 = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 
-// Reads the raw string value of a top-level key the same way settings.cjs does.
-function rawKey(text, key) {
-  const line = String(text).split(/\r?\n/).find((l) => l.startsWith(`${key}:`));
-  if (line === undefined) return '';
-  return line.slice(key.length + 1).trimStart().replace(/^#.*$/, '').replace(/\s+#.*$/, '').trimEnd();
-}
-
 function validBranch(name) {
   if (!name || !BRANCH_RE.test(name)) return false;
   if (name.includes('..') || name.includes('//') || name.includes('/.') || name.includes('.lock/')) return false;
@@ -82,31 +80,35 @@ function parseIntSetting(raw, name, fallback) {
 }
 
 function readConfig(rawText) {
-  const text = rawText.replace(/^\uFEFF/, '');
-  const cfg = settings.parse(text);
-  if (cfg.fleet !== 'on') return { fleet: cfg.fleet };
+  const wrong = settings.misspelt(rawText, SETTINGS);
+  if (wrong.length) throw new Error(wrong.join('\n'));
+  const lines = settings.linesOf(rawText);
+  const setting = (key) => settings.value(lines, key);
+  const fleet = setting('fleet') || 'off';
+  if (fleet !== 'on') return { fleet };
 
-  if (!validBranch(cfg.working_branch)) {
-    throw new Error(`Invalid or missing working_branch in delivery.yml: '${cfg.working_branch}'.`);
+  const workingBranch = setting('working_branch');
+  if (!validBranch(workingBranch)) {
+    throw new Error(`Invalid or missing working_branch in delivery.yml: '${workingBranch}'.`);
   }
 
-  const superviseEvery = parseIntSetting(rawKey(text, 'fleet_supervise_every_minutes'), 'fleet_supervise_every_minutes', DEFAULT_INTERVAL);
+  const superviseEvery = parseIntSetting(setting('fleet_supervise_every_minutes'), 'fleet_supervise_every_minutes', DEFAULT_INTERVAL);
   if (!ALLOWED_INTERVALS.includes(superviseEvery)) {
     throw new Error(`Invalid fleet_supervise_every_minutes in delivery.yml: '${superviseEvery}'. Use one of ${ALLOWED_INTERVALS.join(', ')}.`);
   }
 
-  const jobTimeout = parseIntSetting(rawKey(text, 'fleet_job_timeout_minutes'), 'fleet_job_timeout_minutes', DEFAULT_TIMEOUT);
+  const jobTimeout = parseIntSetting(setting('fleet_job_timeout_minutes'), 'fleet_job_timeout_minutes', DEFAULT_TIMEOUT);
   if (jobTimeout < MIN_TIMEOUT || jobTimeout > MAX_TIMEOUT) {
     throw new Error(`Invalid fleet_job_timeout_minutes in delivery.yml: '${jobTimeout}'. Use ${MIN_TIMEOUT} to ${MAX_TIMEOUT}.`);
   }
 
-  const checkWorkflow = rawKey(text, 'fleet_check_workflow');
+  const checkWorkflow = setting('fleet_check_workflow');
   if (!ALLOWED_CHECK_MODES.includes(checkWorkflow)) {
     throw new Error(`Invalid fleet_check_workflow in delivery.yml: '${checkWorkflow}'. Use fleet, own, or leave empty.`);
   }
 
-  const checkCommand = rawKey(text, 'check_command');
-  return { fleet: 'on', workingBranch: cfg.working_branch, superviseEvery, jobTimeout, checkWorkflow, checkCommand };
+  const checkCommand = setting('check_command');
+  return { fleet: 'on', workingBranch, superviseEvery, jobTimeout, checkWorkflow, checkCommand };
 }
 
 function stripYamlComment(line) {
@@ -742,4 +744,4 @@ if (require.main === module) {
   process.exitCode = main();
 }
 
-module.exports = { main, readConfig, renderTemplate, isUnmodified, validBranch, parseWorkflowEvents };
+module.exports = { SETTINGS, main, readConfig, renderTemplate, isUnmodified, validBranch, parseWorkflowEvents };
