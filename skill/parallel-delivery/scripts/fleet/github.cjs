@@ -92,6 +92,8 @@ function connect(root) {
 
   return {
     me: () => json(['api', 'user']).login,
+    // What an account may do here: admin, write, read or none. GitHub tells it only to an account that can push itself.
+    permission: (login) => json(['api', `${REPO}/collaborators/${login}/permission`]).permission,
     openIssues: () => pages(`${REPO}/issues?state=open&per_page=100`),
     comments: (n) => pages(`${REPO}/issues/${n}/comments?per_page=100`),
     issue: (n) => json(['api', `${REPO}/issues/${n}`]),

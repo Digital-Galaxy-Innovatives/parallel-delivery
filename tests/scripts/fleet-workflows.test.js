@@ -450,6 +450,7 @@ describe('drift against act.cjs, board.cjs, rules.cjs, fleet-server.cjs', () => 
       headRuns: [],
       remoteBranches: [],
       lock: null,
+      counts: board.counter('fleet-bot'),
       jobRuns: [
         { id: 101, path: '.github/workflows/fleet-build.yml', display_title: buildTitle, status: 'in_progress', conclusion: null, created_at: h.iso() },
         { id: 102, path: '.github/workflows/fleet-review.yml', display_title: reviewTitle, status: 'in_progress', conclusion: null, created_at: h.iso() },
@@ -545,6 +546,7 @@ describe('drift against act.cjs, board.cjs, rules.cjs, fleet-server.cjs', () => 
         headRuns: [{ id: 1, name: base, path: `.github/workflows/${name}`, status: 'completed', conclusion: 'failure', head_branch: 'dev', event: 'workflow_dispatch' }],
         remoteBranches: [],
         lock: null,
+        counts: board.counter('fleet-bot'),
         jobRuns: [],
       }, h.settings(), h.NOW);
       assert.equal(snap.working.check, 'missing', `${name} is not in board.cjs FLEET_WORKFLOWS`);
@@ -560,6 +562,7 @@ describe('drift against act.cjs, board.cjs, rules.cjs, fleet-server.cjs', () => 
       headRuns: [{ id: 2, name: 'fleet-check', path: '.github/workflows/fleet-check.yml', status: 'completed', conclusion: 'failure', head_branch: 'dev', event: 'push' }],
       remoteBranches: [],
       lock: null,
+      counts: board.counter('fleet-bot'),
       jobRuns: [],
     }, h.settings(), h.NOW);
     assert.notEqual(checkSnap.working.check, 'missing', 'fleet-check.yml must NOT be in board.cjs FLEET_WORKFLOWS');

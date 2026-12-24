@@ -6,15 +6,42 @@ const { runsSince } = require('./rules.cjs');
 
 const STATUS_TITLE = 'Delivery status';
 const FLEET_WORKFLOWS = ['fleet-supervise', 'fleet-build', 'fleet-review', 'fleet-preflight'];
-const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 
 const ms = (v) => (typeof v === 'number' ? v : Date.parse(v) || 0);
-const trusted = (c) => TRUSTED.includes(c.author_association);
 const word = (v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(v);
 const ref = (v) => word(v) && !v.includes('..') && !v.includes('//') && !v.endsWith('/');
 const count = (v) => Number.isInteger(v) && v >= 0;
 
-// Each kind of marked comment: who may write it, and its shape.
+// Tells whether what somebody wrote counts: its author is the account this runs as, or can push to the repository.
+// GitHub's author_association does not say that: a member or a collaborator may have no more than read access. It is
+// asked with permission(login), once per author. When there is no answer this throws, and nothing goes on: to leave the
+// comment out instead could hide a review's findings, or the status issue. An app or a deleted account cannot be asked
+// about, and does not count.
+function counter(me, permission) {
+  const known = new Map();
+  const canPush = (login) => {
+    const unread = (why) => new Error(`could not read whether ${login} can push to this repository, and without that no comment of theirs can be judged: ${why}`);
+    let answer;
+    try {
+      answer = permission(login);
+    } catch (e) {
+      // GitHub knows no such account any more. Another 404 is about the question, not the person: that is no answer.
+      if (/ is not a user \(HTTP 404\)/.test(e.message)) return false;
+      throw unread(e.message);
+    }
+    // GitHub says write for the maintain role too, and read for triage.
+    if (!['admin', 'write', 'read', 'none'].includes(answer)) throw unread(`GitHub answered "${answer}"`);
+    return answer === 'admin' || answer === 'write';
+  };
+  return ({ user }) => {
+    if (user?.login && user.login === me) return true;
+    if (user?.type !== 'User') return false;
+    if (!known.has(user.login)) known.set(user.login, canPush(user.login));
+    return known.get(user.login);
+  };
+}
+
+// Each kind of marked comment: whether only the account this runs as may write it, and its shape.
 const MARKERS = {
   brief: { mine: true, ok: (d) => count(d.issue) && count(d.attempt) && ['build', 'fix', 'update'].includes(d.kind) && ref(d.branch)
     && ref(d.from) && word(d.tool) && word(d.model) && word(d.effort) && Array.isArray(d.runner) && d.runner.every(word)
@@ -28,20 +55,31 @@ const MARKERS = {
 
 const MARKER = /^<!--\s*fleet:([a-z]+)\s+(.*?)\s*-->\s*$/;
 
-function markers(comments, number, me, bad) {
+function markers(comments, number, me, counts, bad) {
   const found = [];
   for (const c of comments) {
     const [first, ...rest] = String(c.body || '').split(/\r?\n/);
     const m = MARKER.exec(first);
     if (!m || !Object.hasOwn(MARKERS, m[1])) continue;
     const [, kind, json] = m;
-    if (MARKERS[kind].mine ? c.user?.login !== me : !trusted(c)) continue;
+    const { mine, ok } = MARKERS[kind];
+    const own = c.user?.login === me;
+    if (mine && !own) continue;
     let data = null;
-    try { data = JSON.parse(json); } catch { bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker is not JSON, so it is ignored.`); continue; }
-    if (!data || typeof data !== 'object' || !MARKERS[kind].ok(data)) {
-      bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker lacks what it needs, so it is ignored.`);
+    let wrong = null;
+    // Anybody may have written this: it can be made so that even the check of its shape throws.
+    try {
+      data = JSON.parse(json);
+      if (!data || typeof data !== 'object' || !ok(data)) wrong = 'lacks what it needs';
+    } catch {
+      wrong = data ? 'lacks what it needs' : 'is not JSON';
+    }
+    if (wrong) {
+      // Nothing is said of somebody else's: whether they count here is not worth asking for a marker nobody can use.
+      if (own) bad.push(`comment ${c.id} on #${number}: its fleet:${kind} marker ${wrong}, so it is ignored.`);
       continue;
     }
+    if (!own && !counts(c)) continue;
     found.push({ kind, data, id: c.id, at: ms(c.created_at), body: c.body, text: rest.join('\n').trim() });
   }
   return found;
@@ -49,10 +87,12 @@ function markers(comments, number, me, bad) {
 
 const plainComments = (comments) => comments.filter((c) => !MARKER.test(String(c.body || '').split(/\r?\n/)[0]));
 
-function claims(comments) {
+function claims(comments, counts) {
   const files = [];
-  for (const c of plainComments(comments).filter(trusted)) {
-    for (const m of String(c.body).matchAll(/Shared files I will change:\s*(.*)/gi)) {
+  for (const c of plainComments(comments)) {
+    const lines = [...String(c.body).matchAll(/Shared files I will change:\s*(.*)/gi)];
+    if (!lines.length || !counts(c)) continue;
+    for (const m of lines) {
       const line = m[1].split(/\.\s+(?:Migration|Branch)\b/i)[0];
       const quoted = [...line.matchAll(/`([^`]+)`/g)].map((q) => q[1]);
       const names = quoted.length ? quoted : line.replace(/\.\s*$/, '').split(',').map((x) => x.trim());
@@ -117,30 +157,29 @@ function jobRun(r) {
   return null;
 }
 
-const ownBriefs = (comments, number, me) => markers(comments, number, me, [])
+const ownBriefs = (comments, number, me) => markers(comments, number, me, () => false, [])
   .filter((m) => m.kind === 'brief' && m.data.issue === number).map((m) => ({ ...m.data, id: m.id }));
 
-// The status issue: titled exactly so, and opened by someone who may write here.
-function statusIssue(issues, me) {
-  return issues.filter((i) => !i.pull_request && i.title === STATUS_TITLE && (i.user?.login === me || trusted(i)))
-    .sort((a, b) => a.number - b.number)[0] || null;
+// The status issue: the first one titled exactly so whose author counts.
+function statusIssue(issues, counts) {
+  return issues.filter((i) => !i.pull_request && i.title === STATUS_TITLE).sort((a, b) => a.number - b.number).find(counts) || null;
 }
 
 // The open issues whose comments can matter: named are those a pull request or a branch points to.
-function wanted(issues, me, named, cfg) {
-  const status = statusIssue(issues, me);
+function wanted(issues, counts, named, cfg) {
+  const status = statusIssue(issues, counts);
   const relevant = ['fleet', 'needs-attention', 'overlap', cfg.labels.ready, ...cfg.labels.decision, ...cfg.labels.person];
   return issues.filter((i) => !i.pull_request && i.comments > 0
     && (i.number === status?.number || named.has(i.number) || i.assignees.length || i.labels.some((l) => relevant.includes(l.name.toLowerCase())))).map((i) => i.number);
 }
 
 function snapshot(raw, cfg, now) {
-  const { me } = raw;
+  const { me, counts } = raw;
   const bad = [];
   const comments = (n) => raw.comments[n] || [];
   const issuesOnly = raw.issues.filter((i) => !i.pull_request);
-  const status = statusIssue(raw.issues, me);
-  const found = new Map(issuesOnly.map((i) => [i.number, markers(comments(i.number), i.number, me, bad)]));
+  const status = statusIssue(raw.issues, counts);
+  const found = new Map(issuesOnly.map((i) => [i.number, markers(comments(i.number), i.number, me, counts, bad)]));
 
   const briefs = [];
   const results = [];
@@ -153,10 +192,10 @@ function snapshot(raw, cfg, now) {
   const storyIn = (p) => storyOf(p.headRefName, p.body, briefs, cfg.branch_pattern);
   const prs = raw.prs.map((p) => {
     const own = comments(p.number).filter((c) => c.user?.login === me).map((c) => c.body);
-    for (const m of markers(comments(p.number), p.number, me, bad)) if (m.kind === 'result') results.push({ ...m.data, id: m.id, on: p.number, at: m.at });
-    const reviews = comments(p.number).filter((c) => trusted(c) || c.user?.login === me).map((c) => {
+    for (const m of markers(comments(p.number), p.number, me, counts, bad)) if (m.kind === 'result') results.push({ ...m.data, id: m.id, on: p.number, at: m.at });
+    const reviews = comments(p.number).map((c) => {
       const m = /^Review: (pass|findings) at ([0-9a-fA-F]{7,40})(?=\s|$)/.exec(String(c.body || '').split(/\r?\n/)[0]);
-      return m ? { id: c.id, verdict: m[1], commit: m[2].toLowerCase(), at: ms(c.created_at), body: c.body } : null;
+      return m && counts(c) ? { id: c.id, verdict: m[1], commit: m[2].toLowerCase(), at: ms(c.created_at), body: c.body } : null;
     }).filter(Boolean);
     return { number: p.number, branch: p.headRefName, head: p.headRefOid, base: p.baseRefName, mergeable: p.mergeable, draft: !!p.isDraft,
       fork: !!p.isCrossRepository, createdAt: ms(p.createdAt),
@@ -175,11 +214,11 @@ function snapshot(raw, cfg, now) {
 
   const issues = issuesOnly.map((i) => {
     const list = comments(i.number);
-    const starting = plainComments(list).filter(trusted).find((c) => /Starting on branch/i.test(c.body));
+    const starting = plainComments(list).find((c) => /Starting on branch/i.test(c.body) && counts(c));
     const firstBrief = briefs.filter((b) => b.issue === i.number).sort((a, b) => a.id - b.id)[0];
     const firstPr = prs.filter((p) => p.story === i.number).map((p) => p.createdAt).sort()[0];
     return { number: i.number, title: i.title, body: i.body || '', labels: i.labels.map((l) => l.name),
-      assignees: i.assignees.map((a) => a.login), createdAt: ms(i.created_at), updatedAt: ms(i.updated_at), claimed: claims(list),
+      assignees: i.assignees.map((a) => a.login), createdAt: ms(i.created_at), updatedAt: ms(i.updated_at), claimed: claims(list, counts),
       claimedAt: (starting && ms(starting.created_at)) || firstBrief?.at || firstPr || null,
       own: list.filter((c) => c.user?.login === me).map((c) => c.body) };
   });
@@ -269,6 +308,7 @@ function readLock(file) {
 function read(gh, cfg, now) {
   gh.fetch();
   const me = gh.me();
+  const counts = counter(me, gh.permission);
   const issues = gh.openIssues();
   const prs = gh.openPrs();
   const remoteBranches = gh.remoteBranches();
@@ -276,9 +316,9 @@ function read(gh, cfg, now) {
   const named = new Set([...prs.map((p) => storyOf(p.headRefName, p.body, [], cfg.branch_pattern)),
     ...remoteBranches.map((b) => Number(pattern.exec(b)?.[1]))]);
   const comments = {};
-  for (const n of [...wanted(issues, me, named, cfg), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
+  for (const n of [...wanted(issues, counts, named, cfg), ...prs.map((p) => p.number)]) comments[n] = gh.comments(n);
   const head = gh.head(cfg.working_branch);
-  const raw = { me, issues, comments, prs, head, merged: gh.mergedPrs(cfg.working_branch), jobRuns: [], headRuns: gh.headRuns(head),
+  const raw = { me, counts, issues, comments, prs, head, merged: gh.mergedPrs(cfg.working_branch), jobRuns: [], headRuns: gh.headRuns(head),
     remoteBranches, lock: readLock(gh.lockFile()) };
   const s = snapshot(raw, cfg, now);
   // Read last: how far back they are needed depends on the briefs and reviews.
@@ -294,4 +334,4 @@ function read(gh, cfg, now) {
   return s;
 }
 
-module.exports = { read, snapshot, storyBranches, ownBriefs, takeLock, dropLock, readLock, STATUS_TITLE };
+module.exports = { read, snapshot, counter, statusIssue, storyBranches, ownBriefs, takeLock, dropLock, readLock, STATUS_TITLE };

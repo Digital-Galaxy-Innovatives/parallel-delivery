@@ -8,6 +8,15 @@ const { NOW, MIN, HOUR, DAY, SHA, HEAD, snapshot, pass, card, tool, ready, issue
 const types = (r) => r.actions.map((a) => a.type);
 const jobs = (r) => r.of('job');
 
+// Who wrote an issue or a comment, as GitHub's REST answers say it, and what each may do here.
+const person = (login, type = 'User') => ({ login, type });
+const PERMISSIONS = { owner: 'admin', writer: 'write', reader: 'read', stranger: 'none' };
+function counting() {
+  const asked = [];
+  const counts = h.load('board').counter('fleet-bot', (login) => { asked.push(login); return PERMISSIONS[login]; });
+  return { counts, asked };
+}
+
 describe('settings', () => {
   test('defaults', () => {
     const cfg = h.load('settings').parse('working_branch: dev\n');
@@ -493,7 +502,7 @@ describe('runners, who merges, and the project\'s label names', () => {
       runner: ['self-hosted', 'one'], counts: true };
     const s = h.load('board').snapshot({ me: 'fleet-bot', head: SHA, issues: [{ number: 12, title: 't', labels: [], assignees: [] }],
       comments: { 12: [{ id: 7, body: `<!-- fleet:brief ${JSON.stringify(data)} -->`, user: { login: 'fleet-bot' } }] }, prs: [], merged: [],
-      jobRuns: [], headRuns: [], remoteBranches: [], lock: null }, h.settings(), NOW);
+      jobRuns: [], headRuns: [], remoteBranches: [], lock: null, counts: h.load('board').counter('fleet-bot') }, h.settings(), NOW);
     assert.equal(s.briefs.length, 0);
     assert.match(s.bad.join(' '), /comment 7 on #12/);
   });
@@ -709,10 +718,10 @@ describe('what an independent review found', () => {
     assert.deepEqual(p.files(), others);
   });
 
-  const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', ...o });
+  const comment = (id, body, o = {}) => ({ id, body, user: person('fleet-bot'), ...o });
   const read = (raw, extra) => h.load('board').snapshot({ me: 'fleet-bot', head: SHA, issues: [], comments: {}, prs: [], merged: [], jobRuns: [],
-    headRuns: [], remoteBranches: [], lock: null, ...raw }, h.settings(extra), NOW);
-  const ghIssue = (number, o = {}) => ({ number, title: 't', labels: [], assignees: [], author_association: 'OWNER', ...o });
+    headRuns: [], remoteBranches: [], lock: null, counts: counting().counts, ...raw }, h.settings(extra), NOW);
+  const ghIssue = (number, o = {}) => ({ number, title: 't', labels: [], assignees: [], user: person('owner'), ...o });
   const ghPr = (number, o = {}) => ({ number, headRefName: `feature/aa-${number}-x`, headRefOid: HEAD, baseRefName: 'dev', body: '', ...o });
 
   const fork = { isCrossRepository: true, body: 'Closes #12' };
@@ -735,7 +744,7 @@ describe('what an independent review found', () => {
   });
 
   test('a marked comment of someone who may not write is dropped before it is read, without a note', () => {
-    const stranger = { user: { login: 'stranger' }, author_association: 'NONE' };
+    const stranger = { user: person('stranger') };
     const s = read({ issues: [ghIssue(12)], comments: { 12: [comment(1, '<!-- fleet:card {broken -->', stranger),
       comment(2, '<!-- fleet:brief {broken -->', stranger)] } });
     assert.deepEqual(s.bad, []);
@@ -763,11 +772,11 @@ describe('what an independent review found', () => {
 });
 
 describe('what GitHub\'s answers become', () => {
-  const comment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', created_at: new Date(NOW - HOUR).toISOString(), ...o });
+  const comment = (id, body, o = {}) => ({ id, body, user: person('fleet-bot'), created_at: new Date(NOW - HOUR).toISOString(), ...o });
   const raw = (o = {}) => ({ me: 'fleet-bot', head: SHA, issues: [], comments: {}, prs: [], merged: [], jobRuns: [], headRuns: [],
-    remoteBranches: ['dev'], lock: null, ...o });
-  const ghIssue = (number, o = {}) => ({ number, title: `Story ${number}`, body: '', labels: [], assignees: [], user: { login: 'owner' },
-    author_association: 'OWNER', created_at: new Date(NOW - DAY).toISOString(), updated_at: new Date(NOW - DAY).toISOString(), ...o });
+    remoteBranches: ['dev'], lock: null, counts: counting().counts, ...o });
+  const ghIssue = (number, o = {}) => ({ number, title: `Story ${number}`, body: '', labels: [], assignees: [], user: person('owner'),
+    created_at: new Date(NOW - DAY).toISOString(), updated_at: new Date(NOW - DAY).toISOString(), ...o });
   const read = (r) => h.load('board').snapshot(r, h.settings(), NOW);
   const marker = (kind, data) => `<!-- fleet:${kind} ${JSON.stringify(data)} -->\ntext`;
   const briefData = { issue: 12, attempt: 1, kind: 'build', branch: 'feature/x-12-a1', from: 'dev', tool: 'claude', model: 'model-a',
@@ -775,13 +784,13 @@ describe('what GitHub\'s answers become', () => {
   const cardData = { server: 'one', jobs: 2, at: new Date(NOW).toISOString(), tools: [{ tool: 'claude', models: ['model-a'], account: 'A' }] };
 
   test('forged_marker_ignored', () => {
-    const outsider = { user: { login: 'stranger' }, author_association: 'NONE' };
+    const outsider = { user: person('stranger') };
     const s = read(raw({
       issues: [ghIssue(1, { title: 'Delivery status' }), ghIssue(12)],
       comments: {
-        1: [comment(1, marker('card', cardData), outsider), comment(2, marker('status', { deployedSha: SHA }), { user: { login: 'other' } }),
+        1: [comment(1, marker('card', cardData), outsider), comment(2, marker('status', { deployedSha: SHA }), { user: person('writer') }),
           comment(3, '<!-- fleet:card {not json} -->')],
-        12: [comment(4, marker('brief', briefData), { user: { login: 'member' }, author_association: 'MEMBER' }),
+        12: [comment(4, marker('brief', briefData), { user: person('writer') }),
           comment(5, marker('result', { brief: 4, outcome: 'done' }), outsider)],
       },
     }));
@@ -789,18 +798,85 @@ describe('what GitHub\'s answers become', () => {
     assert.equal(s.bad.length, 1);
     assert.match(s.bad[0], /comment 3 on #1/);
     const trusted = read(raw({ issues: [ghIssue(1, { title: 'Delivery status' }), ghIssue(12)],
-      comments: { 1: [comment(1, marker('card', cardData), { user: { login: 'other' } })], 12: [comment(4, marker('brief', briefData)),
-        comment(5, marker('result', { brief: 4, outcome: 'done' }), { user: { login: 'runner' } })] } }));
+      comments: { 1: [comment(1, marker('card', cardData), { user: person('writer') })], 12: [comment(4, marker('brief', briefData)),
+        comment(5, marker('result', { brief: 4, outcome: 'done' }), { user: person('owner') })] } }));
     assert.deepEqual([trusted.cards.length, trusted.briefs.length, trusted.results.length], [1, 1, 1]);
   });
 
-  test('a review counts only from a trusted author, and the latest one decides', () => {
+  test('a review counts only from an author who can push, and the latest one decides', () => {
     const ghPr = { number: 34, headRefName: 'feature/x-12-a', headRefOid: HEAD, baseRefName: 'dev', body: 'Closes #12.', mergeable: 'MERGEABLE',
       isDraft: false, isCrossRepository: false, createdAt: new Date(NOW).toISOString(), statusCheckRollup: [] };
     const said = (id, verdict, o) => comment(id, `Review: ${verdict} at ${HEAD.slice(0, 7)}\n\nnone`, o);
-    const s = read(raw({ prs: [ghPr], comments: { 34: [said(1, 'findings'), said(2, 'pass', { user: { login: 'x' }, author_association: 'NONE' })] } }));
+    const s = read(raw({ prs: [ghPr], comments: { 34: [said(1, 'findings'), said(2, 'pass', { user: person('reader') })] } }));
     assert.equal(h.load('rules').verdict(s.prs[0]), 'findings');
     assert.equal(s.prs[0].story, 12);
+    const later = read(raw({ prs: [ghPr], comments: { 34: [said(1, 'findings'), said(2, 'pass', { user: person('writer') })] } }));
+    assert.equal(h.load('rules').verdict(later.prs[0]), 'pass');
+  });
+
+  // GitHub calls them MEMBER or COLLABORATOR all the same.
+  test('somebody with only read access writes no review, result, card, claim or status issue', () => {
+    const reader = { user: person('reader'), author_association: 'MEMBER' };
+    const ghPr = { number: 34, headRefName: 'feature/x-12-a', headRefOid: HEAD, baseRefName: 'dev', body: '', createdAt: new Date(NOW).toISOString() };
+    const board = (who) => read(raw({
+      issues: [ghIssue(1, { title: 'Delivery status', ...who }), ghIssue(12)], prs: [ghPr],
+      comments: { 1: [comment(1, marker('card', cardData), who)],
+        12: [comment(2, marker('brief', briefData)), comment(3, marker('result', { brief: 2, outcome: 'done' }), who),
+          comment(4, 'Starting on branch `x`. Shared files I will change: `README.md`.', { ...who, created_at: new Date(NOW - 5 * HOUR).toISOString() })],
+        34: [comment(5, `Review: pass at ${HEAD}\n\nnone`, who)] } }));
+    const seen = (s) => [s.status.issue, s.cards.length, s.results.length, s.issues.find((i) => i.number === 12).claimed.length,
+      s.issues.find((i) => i.number === 12).claimedAt === NOW - 5 * HOUR, s.prs[0].reviews.length];
+    assert.deepEqual(seen(board(reader)), [null, 0, 0, 0, false, 0]);
+    assert.deepEqual(seen(board({ user: person('writer'), author_association: 'NONE' })), [1, 1, 1, 1, true, 1]);
+  });
+
+  test('GitHub is asked once per author, and only about people whose words would matter', () => {
+    const { counts, asked } = counting();
+    const ghPr = { number: 34, headRefName: 'feature/x-12-a', headRefOid: HEAD, baseRefName: 'dev', body: '', createdAt: new Date(NOW).toISOString() };
+    const by = (login, type) => ({ user: person(login, type) });
+    const s = read(raw({ counts, issues: [ghIssue(1, { title: 'Delivery status', ...by('fleet-bot') }), ghIssue(12, by('nobody'))], prs: [ghPr],
+      comments: { 12: [comment(1, 'Looks good', by('talker')), comment(2, marker('brief', briefData), by('nobody')),
+          comment(3, 'Shared files I will change: `a.js`', by('writer')), comment(4, marker('result', { brief: 2, outcome: 'done' }), by('writer'))],
+        34: [comment(5, 'Review: pass at 1a2b3c4', by('writer')), comment(6, `Review: pass at ${HEAD}`, by('reader')), comment(7, `Review: pass at ${HEAD}`, by('reader')),
+          // An app may bear the name of a person who can push; a deleted account has none.
+          comment(8, `Review: pass at ${HEAD}`, by('owner', 'Bot')), comment(9, `Review: pass at ${HEAD}`, { user: null })] } }));
+    assert.deepEqual(asked.sort(), ['reader', 'writer']);
+    assert.deepEqual(s.prs[0].reviews.map((r) => r.id), [5]);
+  });
+
+  test('a permission that cannot be read stops the pass: a review it left out could be the one with findings', () => {
+    const counts = h.load('board').counter('fleet-bot', () => { throw new Error('gh api failed: gh: Must have push access to view collaborator permission. (HTTP 403)'); });
+    const ghPr = { number: 34, headRefName: 'b', headRefOid: HEAD, baseRefName: 'dev', body: '', createdAt: new Date(NOW).toISOString() };
+    const comments = { 34: [comment(1, `Review: pass at ${HEAD}`), comment(2, `Review: findings at ${HEAD}`, { user: person('ann') })] };
+    assert.throws(() => read(raw({ counts, prs: [ghPr], comments })),
+      { message: 'could not read whether ann can push to this repository, and without that no comment of theirs can be judged: gh api failed: gh: Must have push access to view collaborator permission. (HTTP 403)' });
+    for (const odd of [undefined, '', 'maybe']) assert.throws(() => h.load('board').counter('fleet-bot', () => odd)({ user: person('ann') }), /could not read whether ann can push/);
+  });
+
+  test('a broken marker is dropped without asking about its author, and stops nothing', () => {
+    const broken = ['{broken', '{"server":"one"}', 'null',
+      // Turning this time into a number throws.
+      JSON.stringify({ ...cardData, at: { toString: 1, valueOf: 1 } })];
+    const on = (user) => ({ 1: broken.map((text, i) => comment(i + 1, `<!-- fleet:card ${text} -->`, { user })) });
+    const issues = [ghIssue(1, { title: 'Delivery status', user: person('fleet-bot') })];
+    const { counts, asked } = counting();
+    for (const login of ['stranger', 'writer']) {
+      const s = read(raw({ counts, issues, comments: on(person(login)) }));
+      assert.deepEqual([s.cards, s.bad], [[], []]);
+    }
+    assert.deepEqual(asked, []);
+    // The pass's own are named, so that somebody can look.
+    const own = read(raw({ counts, issues, comments: on(person('fleet-bot')) }));
+    assert.deepEqual(own.cards, []);
+    assert.deepEqual(own.bad.map((line) => /^comment (\d) on #1: /.exec(line)?.[1]), ['1', '2', '3', '4']);
+  });
+
+  test('an account GitHub does not know any more does not count, and stops nothing', () => {
+    const counts = h.load('board').counter('fleet-bot', () => { throw new Error('gh api failed: gh: ann is not a user (HTTP 404)'); });
+    assert.equal(counts({ user: person('ann') }), false);
+    // Any other 404 is about the question, not about the person: no answer.
+    const lost = h.load('board').counter('fleet-bot', () => { throw new Error('gh api failed: gh: Not Found (HTTP 404)'); });
+    assert.throws(() => lost({ user: person('ann') }), /could not read whether ann can push/);
   });
 
   test('own_workflow_run_is_not_a_check', () => {
@@ -835,7 +911,9 @@ describe('what GitHub\'s answers become', () => {
 
   test('the claim of a story that only a pull request names is read, and a branch git cannot compare is passed over', () => {
     const asked = [];
-    const gh = { fetch() {}, me: () => 'fleet-bot', openIssues: () => [ghIssue(12, { comments: 1 }), ghIssue(14, { comments: 1 })],
+    const people = [];
+    const gh = { fetch() {}, me: () => 'fleet-bot', openIssues: () => [ghIssue(1, { title: 'Delivery status', comments: 1 }), ghIssue(12, { comments: 1 }), ghIssue(14, { comments: 1 })],
+      permission: (login) => { people.push(login); return 'admin'; },
       openPrs: () => [{ number: 34, headRefName: 'feature/aa-12-x', headRefOid: HEAD, baseRefName: 'dev', body: '' },
         { number: 35, headRefName: 'other', headRefOid: HEAD, baseRefName: 'dev', body: 'Fixes #14' }],
       comments: (n) => { asked.push(n); return []; }, head: () => SHA, mergedPrs: () => [], jobRuns: () => [], headRuns: () => [],
@@ -845,6 +923,8 @@ describe('what GitHub\'s answers become', () => {
     assert.ok(asked.includes(12) && asked.includes(14), asked.join());
     assert.deepEqual(s.changes, [{ story: 12, branch: 'feature/aa-12-x', files: ['a.js'] }]);
     assert.match(s.bad.join(' '), /#14/);
+    assert.equal(s.status.issue, 1);
+    assert.deepEqual(people, ['owner'], 'one question for the whole pass');
   });
 
   test('a file claimed on the issue is read from the claim comment, not from the pass\'s own briefs', () => {

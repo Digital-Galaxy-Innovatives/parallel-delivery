@@ -110,15 +110,21 @@ What the project can do about it today:
    for the organisation and for the repository. Read cannot push and cannot set labels (that needs Triage or higher).
    A private repository owned by a personal account has no such role. Every collaborator can push, so this way needs
    an organisation.
-   **A limit today:** the scripts trust a comment by its author's GitHub label: `OWNER`, `MEMBER` (belongs to the
-   organisation) or `COLLABORATOR` (was invited). None of the three says anything about write access. So with only
-   the Read role, a person's comment counts: `Review: pass at <commit>` is a review record for the pass and for
-   `wait-and-merge`, and a `Shared files I will change:` line, a job result and a server card count too. Someone who
-   cannot push can still pass a review. The pass never merges a fork's pull request, but `wait-and-merge` run by hand
-   on one would accept a pass written by its own author. So never run it on a fork's pull request because of such a
-   comment alone, and look at who wrote it. A required approving review in GitHub's protection of the working branch
-   closes this, since GitHub counts only approvals from people with write access; but then the fleet cannot merge by
-   itself either, and a person approves every pull request.
+   **Whose comments count:** a comment counts only when its author can push to the repository, or is the account the script runs as.
+   This holds for a review record (`Review: pass at <commit>`), for the pass and for `wait-and-merge`, and for a
+   `Shared files I will change:` line, a job result, a server card and the `Delivery status` issue. With the Read or
+   Triage role a person can write all of these, and none of them counts. So nobody without push access can pass a
+   review, of their own fork's pull request or of any other. The scripts ask GitHub for each author's permission, once
+   per author: Admin, Maintain and Write can push. Being a member of the organisation or an invited collaborator is not
+   enough. A comment by an app, such as a review bot, does not count, unless the script itself runs as that app.
+   GitHub answers this question only to an account that can push itself, so the fleet's account needs the Write role
+   (it needs that for its work anyway). When GitHub does not answer, nothing is taken on trust: `wait-and-merge` does
+   not merge and names the account it could not ask about; the pass and the pre-flight job stop with that message
+   before they write anything, and the next pass tries again. Only an account that GitHub says does not exist any more
+   does not stop them: its comments do not count.
+   What stays open: somebody with push access can pass their own pull request. A required approving review in GitHub's
+   protection of the working branch closes that, since GitHub does not let authors approve their own; but then the
+   fleet cannot merge by itself either, and a person approves every pull request.
 3. What the fleet does with a fork's pull request: nothing on its own. The pass lists it under the owner's section.
    It neither reviews, updates nor merges it. `fleet-review` refuses it. `fleet-check` does not run for it here,
    because a push to a fork is not a push to this repository. A person with push access reads it, and merges it or

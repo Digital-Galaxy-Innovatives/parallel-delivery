@@ -28,8 +28,8 @@ Exit codes: 0 done, 1 refused or failed, 2 health check failed, 3 merged but the
 4 merged but the working branch was not checked, so nothing was deployed; also 4 when the check could not run
 (for example spawn UNKNOWN on a busy machine), with or without -Deploy.
 
-Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment by the repository's owner,
-a member, a collaborator or the account this runs as, unless review_record is off). Never use this for the release branch.
+Merge only after the pull request has been reviewed (expects a "Review: pass at <commit>" comment by an account that can push to
+this repository, or the one this runs as, unless review_record is off). Never use this for the release branch.
 '@
   if ($Help) { exit 0 } else { exit 1 }
 }
@@ -74,7 +74,10 @@ $reviewRecord = Get-Setting 'review_record'; if (-not $reviewRecord) { $reviewRe
 if ($reviewRecord -cnotin 'required', 'off') { Stop-With "review_record in delivery.yml is '$reviewRecord': use required or off." }
 $timeoutMin = 60; $t = Get-Setting 'checks_timeout_minutes'; if ($t -match '^\d+$') { $timeoutMin = [int]$t }
 
-$view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid' | ConvertFrom-Json
+$view = Invoke-Gh pr view $Pr --json 'state,baseRefName,headRefOid,url' | ConvertFrom-Json
+# Where the pull request is, for gh api: left to itself that asks github.com, also for a project on another host.
+if ("$($view.url)" -notmatch '^https://([^/]+)/([^/]+)/([^/]+)/') { Stop-With "Could not read #$Pr." }
+$ghHost, $owner, $repo = $Matches[1], $Matches[2], $Matches[3]
 $head = $view.headRefOid
 if ($view.state -ne 'OPEN') { Stop-With "#$Pr is $($view.state), not open." }
 if ($view.baseRefName -eq $release) { Stop-With "#$Pr goes into the release branch ${release}: only $(Get-Setting 'release_branch_by') merges that." }
@@ -128,23 +131,45 @@ if ($now.mergeable -eq 'CONFLICTING') { Stop-With "#$Pr conflicts with ${working
 if ($reviewRecord -eq 'off') {
   'Review record was not checked (review_record: off in delivery.yml).'
 } else {
-  $comments = @((Invoke-Gh pr view $Pr --json comments | ConvertFrom-Json).comments)
+  # Each first line comes after GitHub's word on who wrote it: whether the account this runs as did, and the login, or "-"
+  # for an app or a deleted account. Asked with GraphQL: gh pr view gives an app the same name as a person's account.
+  $comments = @(& gh api graphql --hostname $ghHost --paginate -f "owner=$owner" -f "repo=$repo" -F "pr=$Pr" `
+    -f 'query=query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { viewerDidAuthor author { __typename login } body } } } } }' `
+    --jq '.data.repository.pullRequest.comments.nodes[] | "\(.viewerDidAuthor) \(if .author.__typename == "User" then .author.login else "-" end) " + (.body + "\n" | gsub("\r"; "") | split("\n")[0])' 2>$null)
+  if ($LASTEXITCODE -ne 0) { Stop-With "Could not read comments of #$Pr." }
+  # Whether an account can push here: yes, no, or unread when GitHub does not say. Its association with the repository
+  # does not tell: a member or a collaborator may have no more than read access. GitHub says write for the maintain role
+  # too, and read for triage. gh prints GitHub's error text as an answer, so its exit code counts first.
+  function Get-CanPush([string]$Login) {
+    $answer = "$(& gh api --hostname $ghHost "repos/$owner/$repo/collaborators/$Login/permission" --jq .permission)"
+    if ($LASTEXITCODE -ne 0) { return 'unread' }
+    if ($answer -cin 'admin', 'write') { return 'yes' }
+    if ($answer -cin 'read', 'none') { return 'no' }
+    return 'unread'
+  }
   $headLc = $head.ToLowerInvariant()
-  $reviewOk = $false; $untrusted = $false
-  foreach ($comment in $comments) {
-    $first = (("$($comment.body)" -split "`r?`n")[0]).TrimEnd()
+  $reviewOk = $false; $untrusted = $false; $unread = @(); $asked = @()
+  foreach ($line in $comments) {
+    $own, $by, $first = "$line" -split ' ', 3
+    $first = "$first".TrimEnd()
     if ($first -cmatch '^Review: pass at +([0-9a-fA-F]{7,})(?:\s|$)') {
       $c = $Matches[1].ToLowerInvariant()
       if ($headLc.StartsWith($c)) {
-        # Anyone can comment on a public repository: GitHub says who wrote it.
-        if ($comment.authorAssociation -cin 'OWNER', 'MEMBER', 'COLLABORATOR' -or $comment.viewerDidAuthor -eq $true) { $reviewOk = $true; break }
+        if ($own -ceq 'true') { $reviewOk = $true; break }
         $untrusted = $true
+        # Each author is asked for once.
+        if ($by -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_-]*$' -or $asked -ccontains $by) { continue }
+        $asked += $by
+        $can = Get-CanPush $by
+        if ($can -ceq 'yes') { $reviewOk = $true; break }
+        if ($can -ceq 'unread') { $unread += $by }
       }
     }
   }
   if (-not $reviewOk) {
     $shortHead = if ($head.Length -gt 7) { $head.Substring(0, 7) } else { $head }
-    if ($untrusted) { Stop-With "Not merging #${Pr}: every `"Review: pass at $shortHead`" comment is by an account that does not count. Only the repository's owner, a member, a collaborator or the account this runs as counts. Review it, post the result as one of them, then run this again." }
+    if ($unread) { Stop-With "Not merging #${Pr}: could not read whether $($unread -join ', ') can push to this repository, so a `"Review: pass at $shortHead`" comment is not counted. GitHub answers that only to an account that can push here itself: check who gh is signed in as (gh auth status), then run this again." }
+    if ($untrusted) { Stop-With "Not merging #${Pr}: every `"Review: pass at $shortHead`" comment is by an account that does not count. Only an account that can push to this repository, or the one this runs as, counts: being a member or a collaborator is not enough. Review it, post the result as one that counts, then run this again." }
     Stop-With "Not merging #${Pr}: no `"Review: pass at $shortHead`" comment for its head commit $shortHead. Review it, post the result, then run this again."
   }
 }

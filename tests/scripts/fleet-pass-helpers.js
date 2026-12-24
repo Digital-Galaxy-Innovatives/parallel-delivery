@@ -71,9 +71,9 @@ const INSTALLED = '.claude/skills/parallel-delivery/scripts';
 const posix = (p) => p.replace(/\\/g, '/');
 const iso = (ago = 0) => new Date(Date.now() - ago).toISOString();
 const marker = (kind, data, text = '') => `<!-- fleet:${kind} ${JSON.stringify(data)} -->\n${text}`;
-const ghComment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot' }, author_association: 'COLLABORATOR', created_at: iso(HOUR), ...o });
+const ghComment = (id, body, o = {}) => ({ id, body, user: { login: 'fleet-bot', type: 'User' }, author_association: 'NONE', created_at: iso(HOUR), ...o });
 const ghIssue = (number, o = {}) => ({ number, title: `Story ${number}`, body: 'Do the thing.', labels: [], assignees: [], comments: 0,
-  user: { login: 'owner' }, author_association: 'OWNER', created_at: iso(2 * DAY), updated_at: iso(DAY), ...o });
+  user: { login: 'owner', type: 'User' }, author_association: 'OWNER', created_at: iso(2 * DAY), updated_at: iso(DAY), ...o });
 const ghPr = (number, head, o = {}) => ({ number, headRefName: `feature/x-${number}-thing`, headRefOid: head, baseRefName: 'dev', body: '',
   mergeable: 'MERGEABLE', isDraft: false, isCrossRepository: false, createdAt: iso(DAY),
   statusCheckRollup: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'ci', detailsUrl: 'https://example.invalid/1' }], ...o });
@@ -92,6 +92,7 @@ else {
 `;
 
 // board: { issues, comments: { n: [] }, prs, merged, jobRuns, laterRuns, headRuns, reread: { n: issue } }. The status issue is #1.
+// permissions: { login: 'write' }, null where GitHub refuses to say.
 // jobRuns is the first page of the run list, laterRuns the second; requested, waiting, pending, queued and in_progress are the lists by status.
 function ghRules(sha, board) {
   const repo = String.raw`repos/\{owner\}/\{repo\}`;
@@ -104,6 +105,8 @@ function ghRules(sha, board) {
     { match: /^api -X (POST|DELETE|PATCH) /, out: '{}' },
     { match: /^(workflow run|pr close|run cancel) /, code: board.workflowFails ? 1 : 0 },
     { match: /^api user$/, out: '{"login":"fleet-bot"}' },
+    ...Object.entries({ owner: 'admin', ...board.permissions }).map(([login, permission]) => ({ match: new RegExp(`^api ${repo}/collaborators/${login}/permission$`),
+      code: permission ? 0 : 1, out: JSON.stringify(permission ? { permission } : { message: 'Must have push access to view collaborator permission.', status: '403' }) })),
     listed(`^api --paginate --slurp ${repo}/issues\\?state=open`, issues),
     ...Object.entries(comments).map(([n, list]) => listed(`^api --paginate --slurp ${repo}/issues/${n}/comments`, list)),
     listed(`^api --paginate --slurp ${repo}/issues/\\d+/comments`, []),

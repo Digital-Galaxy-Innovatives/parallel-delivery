@@ -304,7 +304,8 @@ describe('references/fleet.md matches the repository', () => {
     assert.match(s, /setup_command/);
     assert.match(s, /check_command/);
     assert.match(s, /\bRead\b[\s\S]*organisation/i);
-    assert.match(s, /Read role[^.]*\bcomment\b[^.]*\bcounts?\b[^.]*\breview record\b/i);
+    assert.match(s, /counts only when its author can push to the repository, or is the account the script runs as/);
+    assert.doesNotMatch(s, /A limit today|can still pass a review/i);
     assert.match(s, /Run workflows from fork pull requests[^\n.]*\bOFF\b/i);
     assert.match(s, /\bend\b[^\n.]*sign-ins/i);
   });

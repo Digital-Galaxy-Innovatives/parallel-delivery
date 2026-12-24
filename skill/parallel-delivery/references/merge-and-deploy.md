@@ -16,8 +16,10 @@ the same for theirs, and pre-flight reports them all.
    GitHub takes a few seconds to work that out: the script waits up to 15 seconds for its answer;
 4. unless `review_record` in `delivery.yml` is `off`, reads the pull request's comments and refuses if none has
    `Review: pass at <commit>` on its first line matching the head commit (full or at least 7 characters). A line counts
-   only when its author is the repository's owner, a member or a collaborator, as GitHub reports it, or the account the
-   script runs as: on a public repository anyone can comment. When only other accounts wrote one, the refusal says so;
+   only when its author can push to the repository (GitHub's roles Write, Maintain and Admin), or is the account the
+   script runs as. Being a member or an invited collaborator is not enough, and an app's line does not count. When only
+   other accounts wrote one, the refusal says so. When GitHub does not say what an author may do, the script refuses and
+   names the author: GitHub tells it only to an account that can push itself;
 5. merges exactly the commit whose checks passed (`--match-head-commit`), by `merge_method` (default `squash`), and
    deletes the branch. If gh reports an error after GitHub has merged (deleting a local branch a worktree still holds),
    the script carries on; the branch may then still be on GitHub, to delete there. A branch that

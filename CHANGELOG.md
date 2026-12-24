@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Scripts:** a comment counts only when its author can push to the repository, or is the account the script runs as.
+  `wait-and-merge` and `fleet-pass.cjs` ask GitHub for the author's permission, once per author, instead of going by
+  "member" or "collaborator", which GitHub also says of people with only the Read role: such a person could pass a
+  review, of their own fork's pull request too. The same holds for a job result, a server card, a
+  `Shared files I will change:` line and the author of the `Delivery status` issue. An app's comment does not count,
+  unless the script runs as that app. When GitHub does not say what an author may do, `wait-and-merge` refuses and names
+  the author, and the pass and the fleet's pre-flight job stop before they write anything. A broken `fleet:` marker is
+  dropped without a line in the pass's output, unless the pass's own account wrote it. **To do when updating:** run
+  these scripts with an account that can push, and have reviews recorded by one.
 - **Scripts:** `fleet-pass.cjs`, `work-on.cjs` and `fleet-server.cjs check` refuse a line of `delivery.yml` that has one
   of the settings they read, or a label name they read under `labels:`, in other letter case or with a space or tab
   before the colon, in the same words as `wait-and-merge`. They exit 1 before anything is claimed, merged or run. They
@@ -16,8 +25,8 @@
   `review_record : off` skipped the review there, and bash passed over it without a word. Bash now also reads a setting
   on the first line of a file saved with a byte order mark, as PowerShell did. **To do when updating:** run pre-flight,
   and correct the lines it names.
-- **Scripts:** `wait-and-merge` counts a `Review: pass at <commit>` comment only when its author is the repository's
-  owner, a member or a collaborator, or the account the script runs as, and says so when only other accounts wrote one.
+- **Scripts:** `wait-and-merge` no longer counts a `Review: pass at <commit>` comment by just anyone, and says so when only
+  accounts that do not count wrote one (who counts: the first entry above).
   Both versions refuse an unknown option, or a second pull request number, before `gh` is called; the bash version used
   to drop an option it did not know when the number came after it. The PowerShell version reads `review_record` with its
   letter case, as the bash version does: `OFF` is refused as an unknown value and no longer skips the review.

@@ -145,6 +145,29 @@ describe('fleet-job', () => {
     assert.ok(!rest.includes('acct1'), 'account name must not appear in readable text');
   });
 
+  test('card_goes_on_a_status_issue_only_when_its_author_can_push', (t) => {
+    const status = (number, login) => ({ number, title: 'Delivery status', user: { login, type: 'User' }, author_association: 'MEMBER', labels: [] });
+    const p = setupJob(t, {
+      ghState: { openIssues: [status(3, 'reader'), status(7, 'writer'), status(9, ME)], permissions: { reader: 'read', writer: 'write' } },
+      bashCfg: { preflightOut: 'OK   agent claude:model-a: installed (1.0), signed in, probe passed\n', preflightCode: 0 },
+    });
+    const r = p.runCli('preflight', { FLEET_INPUT_SERVER: 'one', FLEET_INPUT_JOBS: '2', FLEET_INPUT_ACCOUNTS: '' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(p.state().postedComments.map((c) => c.issue), [7]);
+  });
+
+  test('card_is_not_posted_when_the_permission_cannot_be_read', (t) => {
+    const p = setupJob(t, {
+      ghState: { openIssues: [{ number: 3, title: 'Delivery status', user: { login: 'ann', type: 'User' }, author_association: 'OWNER', labels: [] }] },
+      bashCfg: { preflightOut: 'OK   agent claude:model-a: installed (1.0), signed in, probe passed\n', preflightCode: 0 },
+    });
+    const r = p.runCli('preflight', { FLEET_INPUT_SERVER: 'one', FLEET_INPUT_JOBS: '2', FLEET_INPUT_ACCOUNTS: '' });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /could not read whether ann can push to this repository/);
+    assert.equal(p.state().postedComments, undefined);
+    assert.equal(p.state().createdIssues, undefined, 'no second status issue');
+  });
+
   test('card_accepted_by_the_board and result_accepted_by_the_board and brief_from_the_pass_accepted', async (t) => {
     // 1. Run preflight to produce a real card comment.
     const p = setupJob(t, {
@@ -183,6 +206,7 @@ describe('fleet-job', () => {
       headRuns: [],
       remoteBranches: ['dev'],
       lock: null,
+      counts: board.counter(ME),
     }, cfg, now);
     assert.deepEqual(cardSnap.bad, []);
     assert.equal(cardSnap.cards.length, 1);
@@ -255,6 +279,7 @@ describe('fleet-job', () => {
       headRuns: [],
       remoteBranches: ['dev'],
       lock: null,
+      counts: board.counter(ME),
     }, cfg, now + 2000);
     assert.deepEqual(finalSnap.bad, []);
     assert.equal(finalSnap.briefs.length, 1);
